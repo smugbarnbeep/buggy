@@ -64,6 +64,7 @@ pub mod rr;
 pub(crate) mod mip_bias;
 pub mod ffx;
 pub mod fsr;
+mod fgbars;
 mod fgcar;
 pub mod fgrecord;
 pub mod xess;
