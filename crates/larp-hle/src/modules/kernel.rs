@@ -343,6 +343,8 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::xgamesave::written();
         super::gameinput::shutdown();
+        // The log lines queued so far are written first (at most 2 s).
+        larp_core::logging::flush();
     }
     host::terminate_process(process, code)
 }
