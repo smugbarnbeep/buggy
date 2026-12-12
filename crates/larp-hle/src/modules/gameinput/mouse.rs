@@ -1927,6 +1927,32 @@ pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     bound_keys_of(&cfg)
 }
 
+/// [`bound_keys`] on the game's menus: a menu key ([`menu_keys`]) first for
+/// the button it presses there, and not for its play action.
+pub fn menu_bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    menu_bound_keys_of(&load_config())
+}
+
+fn menu_bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as C;
+    let mut bound = bound_keys_of(cfg);
+    for (_, keys) in &mut bound {
+        keys.retain(|vk| !cfg.menu.iter().any(|&(menu_vk, _)| menu_vk == *vk));
+    }
+    for &(vk, bit) in cfg.menu.iter().rev() {
+        let control = match bit {
+            B => C::B,
+            LEFT_SHOULDER => C::LeftShoulder,
+            RIGHT_SHOULDER => C::RightShoulder,
+            _ => continue,
+        };
+        if let Some((_, keys)) = bound.iter_mut().find(|(c, _)| *c == control) {
+            keys.insert(0, vk);
+        }
+    }
+    bound
+}
+
 fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     use larp_core::pad::PadControl as C;
     // Virtual keys of the mouse buttons, as `prompts::key_label` names them.
@@ -3209,6 +3235,20 @@ mod tests {
         assert!(key_is(&key(0x27, b'M'), b'M'));
         assert!(key_is(&key(0x2A, 0xA0), 0x10));
         assert!(key_is(&key(0, b'Q'), b'Q'));
+    }
+
+    #[test]
+    fn menu_prompts_name_the_menu_keys() {
+        use larp_core::pad::PadControl as C;
+        let cfg = build_bindings(&HashMap::new());
+        let menu = menu_bound_keys_of(&cfg);
+        assert_eq!(keys_of(&menu, C::B)[0], 0x1B, "Esc is back");
+        assert_eq!(keys_of(&menu, C::LeftShoulder)[0], b'Q');
+        assert_eq!(keys_of(&menu, C::RightShoulder)[0], b'E');
+        assert!(!keys_of(&menu, C::Menu).contains(&0x1B), "Esc is not Start on a menu");
+        assert!(!keys_of(&menu, C::Right).contains(&b'E'), "E is not interact on a menu");
+        // In play they keep their own.
+        assert!(keys_of(&bound_keys_of(&cfg), C::Menu).contains(&0x1B));
     }
 
     #[test]
