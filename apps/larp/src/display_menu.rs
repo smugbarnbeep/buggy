@@ -5,9 +5,18 @@
 //! unknown builds or mismatched prologues, [`install`] refuses cleanly and
 //! leaves the title's UI untouched.
 //!
-//! Every option surfaced here is read from and persisted through the existing
-//! `larp_hle::settings` (`settings.ini`) path so changes stay synchronized
-//! across tab switches, the F10 overlay, and restarts.
+//! Two parts: larp's Display options in `Settings -> Display`, and the mouse and
+//! keyboard keys (`controls.ini`) in `Settings -> Controller` (or the tab
+//! `LARP_MNK_MENU_TAB` names, a tab ID as the log's `display_menu: tab` lines give
+//! them), a group per context.
+//!
+//! Every Display option is read from and persisted through the existing
+//! `larp_hle::settings` (`settings.ini`) path, and every key through the
+//! `controls.ini` store F10's Controls tab and the launcher edit
+//! (`larp_hle` `gameinput::mouse`), so changes stay synchronized across tab
+//! switches, the F10 overlay, the launcher and restarts.
+//!
+//! The menu injection is ported from larpcity/larp pull request 4099.
 
 use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
@@ -23,8 +32,20 @@ use larp_game::settings::{SETTINGS, Setting};
 /// forwarded directly to the title's original `CTextDatabase::Lookup`.
 const SYNTH_HASH_BASE: u32 = 0xAB10_0000;
 const SYNTH_HASH_END: u32 = SYNTH_HASH_BASE + 0x0100;
-const GROUP_HASH: u32 = SYNTH_HASH_BASE;
-const GROUP_TITLE: &str = "LARP DISPLAY";
+
+/// Which Settings tab a group goes in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Display,
+    /// The keys: `LARP_MNK_MENU_TAB`, else the Controller tab.
+    MouseAndKeyboard,
+}
+
+struct Group {
+    title: &'static str,
+    tab: Tab,
+    entries: &'static [DisplayEntry],
+}
 
 /// Larp-owned Display settings surfaced in `Settings -> Display`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,7 +60,50 @@ enum WidgetKind {
     /// Displays the active value name in the row label (e.g. `Frame-rate cap: 60`)
     /// and the full numbered legend in the right-pane description.
     Stepper,
+    /// A key of `controls.ini` ([`Binding`]): a native toggle row whose label names the
+    /// key; pressing it waits for the next key (`larp_hle` `gameinput::mouse`).
+    Binding,
 }
+
+/// What a [`WidgetKind::Binding`] row changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Binding {
+    /// The `controls.ini` row at this index (`gameinput::mouse::binding_rows`).
+    Action(usize),
+    /// Every key back to its default.
+    Reset,
+}
+
+/// A binding row's label changed (a key was taken, or a wait began): the title is
+/// asked to sync the page from its UI thread at the next text lookup.
+static NEEDS_SYNC: AtomicBool = AtomicBool::new(false);
+
+/// `"<label>: <key>"` for a binding row, kept for the title to read (each text once).
+fn binding_label(label: &str, binding: Binding) -> *const c_char {
+    static TEXTS: std::sync::Mutex<Vec<(String, &'static std::ffi::CStr)>> = std::sync::Mutex::new(Vec::new());
+    let text = match binding {
+        Binding::Action(index) => {
+            format!("{label}: {}", larp_hle::modules::gameinput::mouse::binding_key_name(index))
+        }
+        Binding::Reset => label.to_owned(),
+    };
+    let mut texts = TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, c)) = texts.iter().find(|(t, _)| *t == text) {
+        return c.as_ptr();
+    }
+    let Ok(c) = CString::new(text.clone()) else { return std::ptr::null() };
+    let leaked: &'static std::ffi::CStr = Box::leak(c.into_boxed_c_str());
+    texts.push((text, leaked));
+    leaked.as_ptr()
+}
+
+/// The groups the keys are shown in, after [`GROUPS`].
+const BINDING_GROUPS: [(&str, &str); 4] = [
+    ("ON FOOT", "KEYS: ON FOOT"),
+    ("DRIVING", "KEYS: DRIVING"),
+    ("FLYING", "KEYS: FLYING"),
+    ("MENUS", "KEYS: MENUS"),
+];
 
 #[derive(Clone, Copy, Debug)]
 struct DisplayEntry {
@@ -67,8 +131,43 @@ const DISPLAY_ENTRIES: &[DisplayEntry] = &[
     },
 ];
 
+const GROUPS: &[Group] = &[
+    Group { title: "LARP DISPLAY", tab: Tab::Display, entries: DISPLAY_ENTRIES },
+];
+
+/// A group as built: its title's text hash and the tab it goes in.
+struct BuiltGroup {
+    hash: u32,
+    tab: Tab,
+}
+
+/// The tab ID in `LARP_MNK_MENU_TAB` (`0x8CB118F1` or decimal), if set.
+fn mnk_tab_from_env(text: Option<&str>) -> Option<u32> {
+    let t = text?.trim();
+    let n = match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(&hex.replace('_', ""), 16).ok(),
+        None => t.parse::<u32>().ok(),
+    };
+    n.filter(|&n| n != 0)
+}
+
+/// The tab ID a group goes in.
+fn group_tab(tab: Tab, meta: &DisplayMenu, mnk_tab: Option<u32>) -> u32 {
+    match tab {
+        Tab::Display => meta.display_tab_id,
+        Tab::MouseAndKeyboard => mnk_tab.unwrap_or(meta.controller_tab_id),
+    }
+}
+
 struct ItemSpec {
+    /// Index into the built groups ([`GROUPS`], then [`BINDING_GROUPS`]).
+    group: usize,
+    /// The setting (`""` for a binding row).
     key: &'static str,
+    /// What a binding row changes.
+    binding: Option<Binding>,
+    /// A binding row's label without its key.
+    binding_label: &'static str,
     kind: WidgetKind,
     item_id: u32,
     label_hash: u32,
@@ -88,18 +187,41 @@ struct HookState {
     base: usize,
     meta: DisplayMenu,
     texts: HashMap<u32, CString>,
+    groups: Vec<BuiltGroup>,
     items: Vec<ItemSpec>,
+    /// `LARP_MNK_MENU_TAB`.
+    mnk_tab: Option<u32>,
 }
+
+/// Tab IDs already logged.
+static TABS_SEEN: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 
 static STATE: OnceLock<HookState> = OnceLock::new();
 static ORIG_LOAD_CATEGORY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TEXT_LOOKUP: AtomicUsize = AtomicUsize::new(0);
+/// The template of the Control Scheme tab's rows that carry no value (the item dump:
+/// class 0x061C6460, no inner object): tried for rows that are only pressed.
+/// The Control Scheme tab's switch-free row: pressing it does not reach the row.
+#[allow(dead_code)]
+const BUTTON_ROW_TEMPLATE: u32 = 0x9933_7444;
+
+/// The UI template binding rows use: the toggle's (with its switch), or one set in
+/// `LARP_BIND_ROW_TEMPLATE` (hex) to try another of the title's row kinds.
+fn bind_row_template(toggle: u32) -> u32 {
+    static T: std::sync::LazyLock<Option<u32>> = std::sync::LazyLock::new(|| {
+        let v = std::env::var("LARP_BIND_ROW_TEMPLATE").ok()?;
+        u32::from_str_radix(v.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok()
+    });
+    T.unwrap_or(toggle)
+}
 
 static VTABLES_INIT: AtomicBool = AtomicBool::new(false);
 static mut CUSTOM_TOGGLE_MAIN_VT: [usize; 10] = [0; 10];
 static mut CUSTOM_TOGGLE_INNER_VT: [usize; 2] = [0; 2];
 static mut CUSTOM_INT_MAIN_VT: [usize; 10] = [0; 10];
 static mut CUSTOM_INT_INNER_VT: [usize; 2] = [0; 2];
+static mut CUSTOM_BIND_MAIN_VT: [usize; 10] = [0; 10];
+static mut CUSTOM_BIND_INNER_VT: [usize; 2] = [0; 2];
 
 type LoadCategoryFn = unsafe extern "C" fn(*mut c_void, *const u32);
 type TextLookupFn = unsafe extern "C" fn(*mut c_void, u32, u8) -> *const c_char;
@@ -172,7 +294,7 @@ fn localized_about(def: &Setting) -> String {
 fn format_description(def: &Setting, kind: WidgetKind) -> String {
     let about = localized_about(def);
     match kind {
-        WidgetKind::Toggle { .. } => about,
+        WidgetKind::Toggle { .. } | WidgetKind::Binding => about,
         WidgetKind::Stepper => {
             let default_word = larp_core::i18n::text("menu.value.default");
             let mut choices = Vec::with_capacity(def.choices.len() + 1);
@@ -192,13 +314,9 @@ fn format_description(def: &Setting, kind: WidgetKind) -> String {
 
 /// Builds the immutable text table and item specs from `SETTINGS` using the
 /// active `larp_core::i18n` locale.
-fn build_catalog() -> (HashMap<u32, CString>, Vec<ItemSpec>) {
+fn build_catalog() -> (HashMap<u32, CString>, Vec<BuiltGroup>, Vec<ItemSpec>) {
     let mut texts = HashMap::new();
-    if let Ok(c) = CString::new(GROUP_TITLE) {
-        texts.insert(GROUP_HASH, c);
-    }
-
-    let mut next_hash = SYNTH_HASH_BASE + 1;
+    let mut next_hash = SYNTH_HASH_BASE;
     let mut alloc_text = |s: &str| -> u32 {
         let h = next_hash;
         next_hash += 1;
@@ -209,8 +327,16 @@ fn build_catalog() -> (HashMap<u32, CString>, Vec<ItemSpec>) {
     };
 
     let default_label = format_choice_name(larp_core::i18n::text("menu.value.default"));
-    let mut items = Vec::with_capacity(DISPLAY_ENTRIES.len());
-    for (idx, entry) in DISPLAY_ENTRIES.iter().enumerate() {
+    let groups: Vec<BuiltGroup> = GROUPS
+        .iter()
+        .map(|g| BuiltGroup { hash: alloc_text(g.title), tab: g.tab })
+        .collect();
+    let mut items = Vec::new();
+    let entries = GROUPS
+        .iter()
+        .enumerate()
+        .flat_map(|(gi, g)| g.entries.iter().map(move |e| (gi, e)));
+    for (idx, (group, entry)) in entries.enumerate() {
         let Some(def) = SETTINGS.iter().find(|s| s.key == entry.key) else {
             continue;
         };
@@ -220,7 +346,7 @@ fn build_catalog() -> (HashMap<u32, CString>, Vec<ItemSpec>) {
         let desc = format_description(def, entry.kind);
         let desc_hash = alloc_text(&desc);
         let value_labels = match entry.kind {
-            WidgetKind::Toggle { .. } => Vec::new(),
+            WidgetKind::Toggle { .. } | WidgetKind::Binding => Vec::new(),
             WidgetKind::Stepper => {
                 let mut v = Vec::with_capacity(def.choices.len() + 1);
                 if let Ok(c) = CString::new(format!("{label}: {default_label}")) {
@@ -237,7 +363,10 @@ fn build_catalog() -> (HashMap<u32, CString>, Vec<ItemSpec>) {
             }
         };
         items.push(ItemSpec {
+            group,
             key: entry.key,
+            binding: None,
+            binding_label: "",
             kind: entry.kind,
             item_id: SYNTH_HASH_BASE + 0x1000 + idx as u32,
             label_hash,
@@ -249,7 +378,46 @@ fn build_catalog() -> (HashMap<u32, CString>, Vec<ItemSpec>) {
         });
     }
 
-    (texts, items)
+    // The keys, a group per context; a reset row first.
+    let mut groups = groups;
+    let first_binding_group = groups.len();
+    for (_, title) in BINDING_GROUPS {
+        groups.push(BuiltGroup { hash: alloc_text(title), tab: Tab::MouseAndKeyboard });
+    }
+    let binding_desc = alloc_text(
+        "Mouse and keyboard. Press Enter, then the key you want; Esc keeps the old one. A row of the same group with that key takes the old one. The same keys as F10's Controls tab and the launcher (controls.ini).",
+    );
+    let reset_desc = alloc_text("Press to put every key back to its default (the Classic profile), as F10's Reset to defaults.");
+    // The reset row first.
+    let mut rows: Vec<(usize, Binding, &'static str, u32)> =
+        vec![(first_binding_group, Binding::Reset, "Reset all keys to default", reset_desc)];
+    for row in larp_hle::modules::gameinput::mouse::binding_rows() {
+        let Some(g) = BINDING_GROUPS.iter().position(|(name, _)| *name == row.group) else { continue };
+        rows.push((first_binding_group + g, Binding::Action(row.index), row.label, binding_desc));
+    }
+    // Rows in their groups' order (a stable sort: the reset row stays first).
+    rows.sort_by_key(|row| row.0);
+    let first_id = items.len();
+    for (n, (group, binding, label, desc_hash)) in rows.into_iter().enumerate() {
+        let label_hash = alloc_text(label);
+        let alt_label_hash = alloc_text(label);
+        items.push(ItemSpec {
+            group,
+            key: "",
+            binding: Some(binding),
+            binding_label: label,
+            kind: WidgetKind::Binding,
+            item_id: SYNTH_HASH_BASE + 0x1000 + (first_id + n) as u32,
+            label_hash,
+            alt_label_hash,
+            desc_hash,
+            max_choice: 1,
+            last_label_state: AtomicU64::new(u64::MAX),
+            value_labels: Vec::new(),
+        });
+    }
+
+    (texts, groups, items)
 }
 
 /// Maps a `larp_hle::settings` choice index to a native toggle boolean.
@@ -272,7 +440,8 @@ pub fn install(blake3_hex: &str, base: usize) {
         return;
     }
 
-    let (texts, items) = build_catalog();
+    let (texts, groups, items) = build_catalog();
+    let mnk_tab = mnk_tab_from_env(std::env::var("LARP_MNK_MENU_TAB").ok().as_deref());
     if items.is_empty() {
         return;
     }
@@ -316,15 +485,19 @@ pub fn install(blake3_hex: &str, base: usize) {
         return;
     }
 
+    let count = items.len();
     let _ = STATE.set(HookState {
         base,
         meta,
         texts,
+        groups,
         items,
+        mnk_tab,
     });
     tracing::info!(
-        "display_menu: hooked Settings -> Display ({} larp options)",
-        DISPLAY_ENTRIES.len()
+        "display_menu: hooked Settings ({count} larp options; mouse and keyboard in tab {:#010x}{})",
+        group_tab(Tab::MouseAndKeyboard, &meta, mnk_tab),
+        if mnk_tab.is_some() { ", LARP_MNK_MENU_TAB" } else { ", the Display tab" }
     );
 }
 
@@ -344,6 +517,10 @@ fn lookup_synthetic_text(
         .iter()
         .find(|it| it.label_hash == hash || it.alt_label_hash == hash)
     {
+        if let Some(binding) = spec.binding {
+            let text = binding_label(spec.binding_label, binding);
+            return (!text.is_null()).then_some(text);
+        }
         if !spec.value_labels.is_empty() {
             let idx = choice_for_key(spec.key)
                 .unwrap_or(0)
@@ -382,6 +559,20 @@ unsafe extern "C" fn hook_text_lookup(ctx: *mut c_void, hash: u32, flag: u8) -> 
             std::ptr::null()
         }
     };
+    if larp_hle::modules::gameinput::mouse::take_bindings_changed() {
+        NEEDS_SYNC.store(true, Ordering::Release);
+    }
+    if NEEDS_SYNC.load(Ordering::Relaxed)
+        && !larp_hle::modules::gameinput::mouse::rebinding()
+        && NEEDS_SYNC.swap(false, Ordering::AcqRel)
+        && let Some(st) = STATE.get()
+    {
+        // SAFETY: the title's UI thread (its text lookup), as for a native change.
+        unsafe {
+            let post_sync: PostSettingsSyncFn = std::mem::transmute(st.base + st.meta.post_settings_sync);
+            post_sync(std::ptr::null_mut());
+        }
+    }
     if (SYNTH_HASH_BASE..SYNTH_HASH_END).contains(&hash) {
         if let Some(st) = STATE.get() {
             return dispatch_text_lookup(
@@ -426,7 +617,8 @@ unsafe extern "C" fn custom_sync_stepper(this: *mut c_void, ctx: *mut c_void) {
         };
         let min_v = ((addr + 0x6C) as *const i32).read_unaligned();
         let max_v = ((addr + 0x70) as *const i32).read_unaligned().max(min_v);
-        let cur = larp_hle::settings::get_setting_choice(spec.key)
+        let choice = larp_hle::settings::get_setting_choice(spec.key);
+        let cur = choice
             .map(|v| (v as i32).clamp(min_v, max_v))
             .unwrap_or_else(|| ((addr + 0x68) as *const i32).read_unaligned().clamp(min_v, max_v));
         let idx = (cur - min_v).max(0);
@@ -469,6 +661,60 @@ unsafe extern "C" fn on_custom_toggle(inner: *mut c_void) {
             let target = if val { on_idx } else { off_idx };
             let _ = larp_hle::settings::set_setting_choice(spec.key, target);
         }
+    }
+}
+
+/// A binding row's `Sync`: its label is re-asked when the key it names changed, and
+/// its switch is kept off.
+unsafe extern "C" fn custom_sync_binding(this: *mut c_void, ctx: *mut c_void) {
+    if this.is_null() {
+        return;
+    }
+    let Some(st) = STATE.get() else { return };
+    // SAFETY: `this` is a synthesized binding slot (a toggle's layout).
+    unsafe {
+        let addr = this as usize;
+        let item_id = ((addr + 0x58) as *const u32).read_unaligned();
+        let Some(spec) = st.items.iter().find(|it| it.item_id == item_id) else { return };
+        let Some(binding) = spec.binding else { return };
+        ((addr + 0x68) as *mut u8).write(0);
+        let text = binding_label(spec.binding_label, binding) as u64;
+        let prev = spec.last_label_state.swap(text, Ordering::AcqRel);
+        if prev != u64::MAX && prev != text {
+            let cur_hash = ((addr + 0x1C) as *const u32).read_unaligned();
+            let next_hash = if cur_hash == spec.label_hash { spec.alt_label_hash } else { spec.label_hash };
+            let notify_int: NotifyIntFn = std::mem::transmute(st.base + st.meta.notify_int);
+            notify_int((addr + 0x1C) as *mut i32, next_hash as i32, ctx, PROP_LABEL_HASH);
+        }
+    }
+}
+
+/// A binding row pressed: wait for its key (or reset them all).
+unsafe extern "C" fn on_custom_binding(inner: *mut c_void) {
+    if inner.is_null() {
+        return;
+    }
+    let Some(st) = STATE.get() else { return };
+    // SAFETY: `inner` is `item + 0x60`; `item + 0x58` holds our `item_id`.
+    let item_id = unsafe { (((inner as usize).wrapping_sub(0x60) + 0x58) as *const u32).read_unaligned() };
+    let Some(binding) = st.items.iter().find(|it| it.item_id == item_id).and_then(|it| it.binding) else {
+        return;
+    };
+    NEEDS_SYNC.store(true, Ordering::Release);
+    if binding == Binding::Reset {
+        // The labels change now: they are re-read at the next text lookup,
+        // outside this press (a sync from here is not drawn, and would leave
+        // the rows believing they show the new keys).
+        larp_hle::modules::gameinput::mouse::reset_bindings();
+        return;
+    }
+    if let Binding::Action(index) = binding {
+        larp_hle::modules::gameinput::mouse::start_rebind(index);
+    }
+    // SAFETY: called on the UI thread, as the native toggle's change is.
+    unsafe {
+        let post_sync: PostSettingsSyncFn = std::mem::transmute(st.base + st.meta.post_settings_sync);
+        post_sync(std::ptr::null_mut());
     }
 }
 
@@ -522,6 +768,15 @@ unsafe fn init_custom_vtables(base: usize, meta: &DisplayMenu) {
         CUSTOM_TOGGLE_INNER_VT[0] = src_t_inner.add(0).read();
         CUSTOM_TOGGLE_INNER_VT[1] = on_custom_toggle as *const () as usize;
 
+        for i in 0..10 {
+            CUSTOM_BIND_MAIN_VT[i] = src_t_main.add(i).read();
+        }
+        CUSTOM_BIND_MAIN_VT[7] = custom_noop_init as *const () as usize;
+        CUSTOM_BIND_MAIN_VT[8] = custom_always_visible as *const () as usize;
+        CUSTOM_BIND_MAIN_VT[9] = custom_sync_binding as *const () as usize;
+        CUSTOM_BIND_INNER_VT[0] = src_t_inner.add(0).read();
+        CUSTOM_BIND_INNER_VT[1] = on_custom_binding as *const () as usize;
+
         let src_i_main = (base + meta.vt_int_main) as *const usize;
         let src_i_inner = (base + meta.vt_int_inner) as *const usize;
         for i in 0..10 {
@@ -533,6 +788,7 @@ unsafe fn init_custom_vtables(base: usize, meta: &DisplayMenu) {
 
         CUSTOM_INT_INNER_VT[0] = src_i_inner.add(0).read();
         CUSTOM_INT_INNER_VT[1] = on_custom_stepper as *const () as usize;
+
     }
 }
 
@@ -595,6 +851,11 @@ unsafe fn pool_alloc_from_header(
     }
 }
 
+/// A line of this module's findings in the log.
+fn note(text: &str) {
+    tracing::info!("display_menu: {text}");
+}
+
 unsafe fn pool_alloc_item(base: usize, meta: &DisplayMenu) -> Option<*mut u8> {
     // SAFETY: reads the title's global `CSettingsItem` pool pointer and
     // delegates to `pool_alloc_from_header` with its allocation tracker hook.
@@ -634,6 +895,22 @@ unsafe fn build_item(base: usize, meta: &DisplayMenu, spec: &ItemSpec) -> Option
                 ((addr + 0x60) as *mut usize)
                     .write(std::ptr::addr_of!(CUSTOM_TOGGLE_INNER_VT) as usize);
                 ((addr + 0x68) as *mut u8).write(is_on);
+                ((addr + 0x69) as *mut u8).write(0);
+                ((addr + 0x6A) as *mut u8).write(1);
+                ((addr + 0x6B) as *mut u8).write(1);
+                ((addr + 0x6C) as *mut u8).write(0);
+                ((addr + 0x6D) as *mut u8).write(1);
+            }
+            WidgetKind::Binding => {
+                ((addr + 0x00) as *mut usize).write(std::ptr::addr_of!(CUSTOM_BIND_MAIN_VT) as usize);
+                // The toggle's row: its press reaches `on_custom_binding`. The
+                // Control Scheme tab's switch-free row (`BUTTON_ROW_TEMPLATE`) draws
+                // no switch, but its press is handled by that page, not the row, so
+                // a row of ours there cannot be pressed (tried on the reset row).
+                let template = bind_row_template(meta.toggle_type_hash);
+                ((addr + 0x34) as *mut u32).write(template);
+                ((addr + 0x60) as *mut usize).write(std::ptr::addr_of!(CUSTOM_BIND_INNER_VT) as usize);
+                ((addr + 0x68) as *mut u8).write(0);
                 ((addr + 0x69) as *mut u8).write(0);
                 ((addr + 0x6A) as *mut u8).write(1);
                 ((addr + 0x6B) as *mut u8).write(1);
@@ -755,36 +1032,48 @@ unsafe extern "C" fn hook_load_category(list: *mut c_void, tab_id: *const u32) {
     let Some(st) = STATE.get() else { return };
     // SAFETY: `tab_id` is non-null, passed by the title's `LoadCategory` caller.
     let tid = unsafe { tab_id.read_unaligned() };
-    if tid != st.meta.display_tab_id {
-        return;
+    {
+        let mut seen = TABS_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !seen.contains(&tid) && seen.len() < 64 {
+            seen.push(tid);
+            tracing::info!("display_menu: tab {tid:#010x} opened (LARP_MNK_MENU_TAB={tid:#010x} puts mouse and keyboard there)");
+        }
     }
 
     // SAFETY: we are on the UI thread immediately after the title finished
-    // populating `list` for the Display tab.
+    // populating `list` for this tab.
     unsafe {
         init_custom_vtables(st.base, &st.meta);
         let find_or_create: FindOrCreateGroupFn =
             std::mem::transmute(st.base + st.meta.find_or_create_group);
-        let desc = [GROUP_HASH, 0u32];
-        let grp = find_or_create(list, &desc);
-        if grp.is_null() {
-            return;
-        }
-        // Guard against duplicate injection if `LoadCategory` is ever re-entered
-        // on a group that already holds items.
-        if ((grp as usize + 4) as *const u32).read_unaligned() != 0 {
-            return;
-        }
-
         let mut added = 0u32;
-        for spec in &st.items {
-            if try_append_built_item(st.base, &st.meta, grp, || {
-                build_item(st.base, &st.meta, spec)
-            }) {
-                added += 1;
+        for (gi, group) in st.groups.iter().enumerate() {
+            if group_tab(group.tab, &st.meta, st.mnk_tab) != tid {
+                continue;
+            }
+            let desc = [group.hash, 0u32];
+            let grp = find_or_create(list, &desc);
+            if grp.is_null() {
+                tracing::warn!("display_menu: the title gave no group for {} in tab {tid:#010x}", GROUPS[gi].title);
+                continue;
+            }
+            // Guard against duplicate injection if `LoadCategory` is ever re-entered
+            // on a group that already holds items.
+            if ((grp as usize + 4) as *const u32).read_unaligned() != 0 {
+                tracing::debug!("display_menu: group {gi} already filled in tab {tid:#010x}");
+                continue;
+            }
+            for spec in st.items.iter().filter(|it| it.group == gi) {
+                if try_append_built_item(st.base, &st.meta, grp, || {
+                    build_item(st.base, &st.meta, spec)
+                }) {
+                    added += 1;
+                }
             }
         }
         if added > 0 {
+            tracing::info!("display_menu: {added} larp rows added to tab {tid:#010x}");
+            note(&format!("tab {tid:#010x}: {added} larp rows added"));
             let count_fn: CountVisibleRowsFn =
                 std::mem::transmute(st.base + st.meta.count_visible_rows);
             let set_rows_fn: SetRowCountFn = std::mem::transmute(st.base + st.meta.set_row_count);
@@ -815,10 +1104,18 @@ mod tests {
         let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = larp_core::i18n::language();
         larp_core::i18n::set_language(Some("en"));
-        let (texts, items) = build_catalog();
+        let (texts, groups, items) = build_catalog();
         larp_core::i18n::set_language(Some(prev));
-        assert_eq!(items.len(), DISPLAY_ENTRIES.len());
-        assert!(texts.contains_key(&GROUP_HASH));
+        let settings_rows = items.iter().filter(|it| it.binding.is_none()).count();
+        assert_eq!(settings_rows, GROUPS.iter().map(|g| g.entries.len()).sum::<usize>());
+        assert_eq!(groups.len(), GROUPS.len() + BINDING_GROUPS.len());
+        // Every rebindable key has a row, and there is one reset row.
+        let bindings = items.iter().filter(|it| matches!(it.binding, Some(Binding::Action(_)))).count();
+        assert_eq!(bindings, larp_hle::modules::gameinput::mouse::binding_rows().len());
+        assert_eq!(items.iter().filter(|it| it.binding == Some(Binding::Reset)).count(), 1);
+        for g in &groups {
+            assert!(texts.contains_key(&g.hash));
+        }
         for item in &items {
             let label = texts.get(&item.label_hash).expect("label registered");
             let desc = texts.get(&item.desc_hash).expect("desc registered");
@@ -835,6 +1132,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mouse_and_keyboard_group_follows_its_tab_variable() {
+        let meta = larp_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.display_menu)
+            .expect("1.0.2.1 has the menu");
+        assert_eq!(mnk_tab_from_env(None), None);
+        assert_eq!(mnk_tab_from_env(Some("0x1234_ABCD")), Some(0x1234_ABCD));
+        assert_eq!(mnk_tab_from_env(Some(" 4660 ")), Some(4660));
+        assert_eq!(mnk_tab_from_env(Some("0")), None);
+        assert_eq!(mnk_tab_from_env(Some("controls")), None);
+        // Unset: mouse and keyboard in the Controller tab; set: it moves, Display stays.
+        assert_eq!(group_tab(Tab::MouseAndKeyboard, &meta, None), meta.controller_tab_id);
+        assert_eq!(group_tab(Tab::MouseAndKeyboard, &meta, Some(0x1234_ABCD)), 0x1234_ABCD);
+        assert_eq!(group_tab(Tab::Display, &meta, Some(0x1234_ABCD)), meta.display_tab_id);
+    }
+
+    #[test]
+    fn binding_rows_name_their_key_and_sit_in_their_context_group() {
+        let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (texts, groups, items) = build_catalog();
+        let title = |g: usize| texts.get(&groups[g].hash).unwrap().to_str().unwrap().to_owned();
+        let left = items.iter().find(|it| it.binding_label == "Move left / Steer left").expect("move left row");
+        assert_eq!(title(left.group), "KEYS: ON FOOT");
+        // The label names the key the player's controls.ini has now.
+        let text = lookup_synthetic_text(&texts, &items, left.label_hash, |_| None).unwrap();
+        let text = unsafe { std::ffi::CStr::from_ptr(text) }.to_str().unwrap();
+        assert!(text.starts_with("Move left / Steer left: ") && text.len() > "Move left / Steer left: ".len(), "{text}");
+        let horn = items.iter().find(|it| it.binding_label == "Horn (in vehicle)").expect("horn row");
+        assert_eq!(title(horn.group), "KEYS: DRIVING");
+        let tab = items.iter().find(|it| it.binding_label == "Menu: next tab (RB)").expect("next tab row");
+        assert_eq!(title(tab.group), "KEYS: MENUS");
+        // Groups keep their rows together, in order.
+        let order: Vec<usize> = items.iter().map(|it| it.group).collect();
+        assert!(order.windows(2).all(|w| w[0] <= w[1]), "{order:?}");
     }
 
     #[test]
@@ -869,11 +1202,13 @@ mod tests {
     #[test]
     fn build_catalog_assigns_unique_synthetic_hashes_without_collisions() {
         use std::collections::HashSet;
-        let (texts, items) = build_catalog();
+        let (texts, groups, items) = build_catalog();
         let mut seen_text_hashes = HashSet::new();
         let mut seen_item_ids = HashSet::new();
 
-        assert!(seen_text_hashes.insert(GROUP_HASH));
+        for g in &groups {
+            assert!(seen_text_hashes.insert(g.hash));
+        }
         for item in &items {
             assert!((SYNTH_HASH_BASE..SYNTH_HASH_END).contains(&item.label_hash));
             assert!((SYNTH_HASH_BASE..SYNTH_HASH_END).contains(&item.alt_label_hash));
@@ -889,8 +1224,9 @@ mod tests {
                 "duplicate alt_label_hash for {}",
                 item.key
             );
+            // The binding rows share one description.
             assert!(
-                seen_text_hashes.insert(item.desc_hash),
+                seen_text_hashes.insert(item.desc_hash) || item.binding.is_some(),
                 "duplicate desc_hash for {}",
                 item.key
             );
@@ -909,7 +1245,7 @@ mod tests {
         let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = larp_core::i18n::language();
         larp_core::i18n::set_language(Some("en"));
-        let (texts, items) = build_catalog();
+        let (texts, groups, items) = build_catalog();
         larp_core::i18n::set_language(Some(prev));
 
         // Native GXT2 hashes (< SYNTH_HASH_BASE) must fall back (None).
@@ -918,10 +1254,12 @@ mod tests {
         // Unknown synthetic hashes must also fall back (None).
         assert!(lookup_synthetic_text(&texts, &items, SYNTH_HASH_BASE + 0xFFFF, |_| None).is_none());
 
-        // Group header resolves to GROUP_TITLE.
-        let grp = lookup_synthetic_text(&texts, &items, GROUP_HASH, |_| None)
-            .expect("group hash resolves");
-        assert_eq!(unsafe { CStr::from_ptr(grp) }.to_str().unwrap(), GROUP_TITLE);
+        // Group headers resolve to their titles.
+        for (g, built) in GROUPS.iter().zip(&groups) {
+            let grp = lookup_synthetic_text(&texts, &items, built.hash, |_| None)
+                .expect("group hash resolves");
+            assert_eq!(unsafe { CStr::from_ptr(grp) }.to_str().unwrap(), g.title);
+        }
 
         // Stepper label dynamically reflects active choice index (0 = Default, 3 = 60).
         let fps = items.iter().find(|it| it.key == "frame_rate").expect("frame_rate item");
@@ -1047,7 +1385,7 @@ mod tests {
         let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = larp_core::i18n::language();
         larp_core::i18n::set_language(Some("de"));
-        let (texts, items) = build_catalog();
+        let (texts, _groups, items) = build_catalog();
         larp_core::i18n::set_language(Some(prev));
 
         let fps = items.iter().find(|it| it.key == "frame_rate").expect("frame_rate");
@@ -1065,7 +1403,7 @@ mod tests {
     fn native_hash_above_synth_range_is_forwarded_to_original() {
         use std::ffi::CStr;
         let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (texts, items) = build_catalog();
+        let (texts, _groups, items) = build_catalog();
         let native_sentinel = CString::new("NATIVE_GXT2_STRING").unwrap();
 
         // Native hashes at or above SYNTH_HASH_END (and unallocated hashes in-range)

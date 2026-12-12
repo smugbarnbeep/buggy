@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use super::{
@@ -1314,6 +1314,159 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
     save_atomic(&path, &text)
         .map(|()| path)
         .map_err(|e| e.to_string())
+}
+
+/// One `controls.ini` key row of the title's own Settings menu (`apps/larp`
+/// `display_menu`), the same rows F10's Controls tab and the launcher edit.
+pub struct BindingRow {
+    /// Its index, for [`binding_key_name`] and [`start_rebind`].
+    pub index: usize,
+    pub label: &'static str,
+    /// The context it is under: `ON FOOT`, `DRIVING`, `FLYING` or `MENUS`.
+    pub group: &'static str,
+}
+
+/// The context a control's row is shown under.
+fn binding_group(key: &str) -> &'static str {
+    if key.starts_with("menu_") {
+        "MENUS"
+    } else if key.starts_with("flight_") {
+        "FLYING"
+    } else if matches!(key, "handbrake" | "horn" | "radio_wheel" | "headlights") {
+        "DRIVING"
+    } else {
+        "ON FOOT"
+    }
+}
+
+/// Every key row of [`CONTROLS`], in its order.
+pub fn binding_rows() -> Vec<BindingRow> {
+    CONTROLS
+        .iter()
+        .enumerate()
+        .map(|(index, m)| BindingRow { index, label: m.label, group: binding_group(m.key) })
+        .collect()
+}
+
+/// The keys a row has now (as F10 names them), or the prompt while it waits for one.
+pub fn binding_key_name(index: usize) -> String {
+    if SETTINGS_REBIND.load(Ordering::Relaxed) == index + 1 {
+        return "press a key (Esc cancels)".to_owned();
+    }
+    CONTROLS.get(index).map(|m| format_binding(m.key)).unwrap_or_default()
+}
+
+/// The next key pressed (once every key is up) becomes row `index`'s; Esc keeps
+/// what it had. The keys drive nothing meanwhile.
+pub fn start_rebind(index: usize) {
+    SETTINGS_REBIND_ARMED.store(false, Ordering::Relaxed);
+    SETTINGS_REBIND.store(index + 1, Ordering::Relaxed);
+    set_capturing_rebind(true);
+}
+
+/// Whether a Settings row waits for its key.
+pub fn rebinding() -> bool {
+    SETTINGS_REBIND.load(Ordering::Relaxed) != 0
+}
+
+/// Every key back to its default (F10's Reset to defaults).
+pub fn reset_bindings() {
+    if let Err(e) = reset_defaults() {
+        tracing::warn!("controls: reset failed: {e}");
+    }
+    BINDINGS_CHANGED.store(true, Ordering::Release);
+}
+
+/// Whether the keys changed since the last call (for the Settings rows' labels).
+pub fn take_bindings_changed() -> bool {
+    BINDINGS_CHANGED.swap(false, Ordering::AcqRel)
+}
+
+/// The Settings row waiting for a key, plus one (0: none).
+static SETTINGS_REBIND: AtomicUsize = AtomicUsize::new(0);
+/// Every key has been up since the wait began (the Enter that began it is not taken).
+static SETTINGS_REBIND_ARMED: AtomicBool = AtomicBool::new(false);
+/// A key was just taken (or Esc cancelled): nothing drives the pad until every key is up.
+static SETTINGS_REBIND_HELD: AtomicBool = AtomicBool::new(false);
+static BINDINGS_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// While a Settings row waits, the key that comes down takes it; then the keys
+/// do nothing until all are up. `true`: the pad stays idle this poll.
+pub(super) fn take_settings_rebind_key(keys: &[KeyState]) -> bool {
+    let waiting = SETTINGS_REBIND.load(Ordering::Relaxed);
+    if waiting == 0 {
+        if SETTINGS_REBIND_HELD.load(Ordering::Relaxed) {
+            if keys.is_empty() {
+                SETTINGS_REBIND_HELD.store(false, Ordering::Relaxed);
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+    if !SETTINGS_REBIND_ARMED.load(Ordering::Relaxed) {
+        if keys.is_empty() {
+            SETTINGS_REBIND_ARMED.store(true, Ordering::Relaxed);
+        }
+        let _ = take_rebind_mouse_vk();
+        return true;
+    }
+    // A key at a letter place is the US letter there, as the bindings read it.
+    let key = keys.first().map(|k| {
+        larp_core::pad::LETTER_POSITIONS
+            .iter()
+            .find(|(scan, _)| *scan == k.scan_code)
+            .map_or(k.virtual_key, |&(_, letter)| letter)
+    });
+    let Some(vk) = key.or_else(take_rebind_mouse_vk) else {
+        return true;
+    };
+    if vk != 0x1B
+        && let Some(meta) = CONTROLS.get(waiting - 1)
+    {
+        match rebind_swapping(meta.key, vk) {
+            Ok(()) => BINDINGS_CHANGED.store(true, Ordering::Release),
+            Err(e) => tracing::warn!("controls: rebinding {} failed: {e}", meta.key),
+        }
+    }
+    SETTINGS_REBIND.store(0, Ordering::Relaxed);
+    set_capturing_rebind(false);
+    SETTINGS_REBIND_HELD.store(true, Ordering::Relaxed);
+    true
+}
+
+/// The one key a control has, if it has exactly one.
+fn single_key(control_key: &str) -> Option<u8> {
+    let text = binding_text(control_key)?;
+    let mut keys = text.split(',').map(|p| parse_vk(p.trim()));
+    match (keys.next(), keys.next()) {
+        (Some(Some(vk)), None) => Some(vk),
+        _ => None,
+    }
+}
+
+/// The control under `control_key`'s context ([`binding_group`]) that has
+/// `vk` as its one key, other than `control_key`.
+fn swap_partner(control_key: &str, vk: u8, key_of: impl Fn(&str) -> Option<u8>) -> Option<&'static str> {
+    let group = binding_group(control_key);
+    let vk = normalize_rebind_vk(vk);
+    CONTROLS
+        .iter()
+        .filter(|m| m.key != control_key && binding_group(m.key) == group)
+        .find(|m| key_of(m.key).map(normalize_rebind_vk) == Some(vk))
+        .map(|m| m.key)
+}
+
+/// [`rebind_control`], and the control of the same context that had the key
+/// takes the old one (D onto move left: move right gets A).
+fn rebind_swapping(control_key: &str, vk: u8) -> Result<(), String> {
+    let old = single_key(control_key);
+    let partner = swap_partner(control_key, vk, single_key);
+    rebind_control(control_key, vk)?;
+    if let (Some(partner), Some(old)) = (partner, old) {
+        rebind_control(partner, old)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn controls_path() -> PathBuf {
@@ -3249,6 +3402,35 @@ mod tests {
         assert!(!keys_of(&menu, C::Right).contains(&b'E'), "E is not interact on a menu");
         // In play they keep their own.
         assert!(keys_of(&bound_keys_of(&cfg), C::Menu).contains(&0x1B));
+    }
+
+    #[test]
+    fn settings_rows_cover_every_control_in_its_context() {
+        let rows = binding_rows();
+        assert_eq!(rows.len(), CONTROLS.len());
+        let group = |key: &str| rows[CONTROLS.iter().position(|m| m.key == key).unwrap()].group;
+        assert_eq!(group("move_left"), "ON FOOT");
+        assert_eq!(group("handbrake"), "DRIVING");
+        assert_eq!(group("flight_gear"), "FLYING");
+        assert_eq!(group("menu_back"), "MENUS");
+    }
+
+    #[test]
+    fn a_key_taken_from_a_row_of_the_same_context_swaps() {
+        let key_of = |k: &str| match k {
+            "move_left" => Some(b'A'),
+            "move_right" => Some(b'D'),
+            "menu_next_tab" => Some(b'E'),
+            "interact" => Some(b'E'),
+            "sprint" => Some(0x10),
+            _ => None,
+        };
+        assert_eq!(swap_partner("move_left", b'D', key_of), Some("move_right"));
+        // Another context keeps its key (E stays the next tab on menus).
+        assert_eq!(swap_partner("jump", b'E', key_of), Some("interact"));
+        assert_eq!(swap_partner("menu_prev_tab", b'D', key_of), None);
+        // Left Shift is the Shift binding.
+        assert_eq!(swap_partner("jump", 0xA0, key_of), Some("sprint"));
     }
 
     #[test]

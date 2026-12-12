@@ -399,6 +399,10 @@ trait Source: Send {
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
 fn fallback(keys: &[KeyState]) -> PadState {
+    // A key row of the title's Settings waits for its key (`mouse::start_rebind`).
+    if mouse::take_settings_rebind_key(keys) {
+        return PadState::default();
+    }
     if mouse::mnk_enabled() {
         return mouse::mnk_pad(keys);
     }
