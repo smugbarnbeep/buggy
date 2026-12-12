@@ -246,6 +246,7 @@ options: {}
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::camera_turn_limit(&hash, image.base());
+    crate::hooks::camera_vignettes(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;

@@ -2898,3 +2898,35 @@ mod backbuffer_budget_tests {
         }
     }
 }
+
+/// The exposure meter applies two independent dark-edge effects before compositing.
+pub fn camera_vignettes(hash: &str, base: usize) {
+    let disabled = ["LARP_AIM_VIGNETTE", "LARP_SPEED_VIGNETTE"]
+        .map(|name| std::env::var_os(name).is_some_and(|v| v == "0"));
+    if !disabled.contains(&true) {
+        return;
+    }
+    let Some(spec) = larp_game::hooks::hooks(hash).and_then(|h| h.aim_vignette) else {
+        tracing::warn!("camera vignette controls unavailable for this build");
+        return;
+    };
+    for (i, (rva, guard)) in spec.guards.into_iter().enumerate() {
+        if !disabled[i] {
+            continue;
+        }
+        let effect = ["aim", "speed"][i];
+        let mut skip = guard.to_vec();
+        let jump = spec.jumps()[i] - rva;
+        if skip.get(jump) != Some(&0x75) || jump + 2 != skip.len() {
+            tracing::warn!(effect, "unexpected vignette guard");
+            continue;
+        }
+        skip[jump] = 0xeb;
+        // SAFETY: the mapped image matches the table hash and has not started yet.
+        // Verify the entire guard and retain the original forward branch destination.
+        match unsafe { larp_loader::patch(base + rva, guard, &skip) } {
+            Ok(()) => tracing::info!(effect, "camera vignette disabled"),
+            Err(error) => tracing::warn!(effect, %error, "camera vignette left enabled"),
+        }
+    }
+}
