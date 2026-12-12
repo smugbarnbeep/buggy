@@ -287,6 +287,27 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "V",
     },
     ControlMeta {
+        key: "menu_back",
+        aliases: &["menuback"],
+        label: "Menu: back (B)",
+        about: "On the game's menus (the pause menu and its map, the front end): back (presses B). In play the key keeps its own action; a key held when a menu opens or closes keeps its meaning until released.",
+        default_text: "Esc",
+    },
+    ControlMeta {
+        key: "menu_prev_tab",
+        aliases: &["menuprevtab"],
+        label: "Menu: previous tab (LB)",
+        about: "On the game's menus: the previous tab (presses LB). In play the key keeps its own action.",
+        default_text: "Q",
+    },
+    ControlMeta {
+        key: "menu_next_tab",
+        aliases: &["menunexttab"],
+        label: "Menu: next tab (RB)",
+        about: "On the game's menus: the next tab (presses RB). In play the key keeps its own action.",
+        default_text: "E",
+    },
+    ControlMeta {
         key: "dpad_up",
         aliases: &["dpadup"],
         label: "D-pad Up (Phone)",
@@ -540,6 +561,9 @@ struct Bindings {
     right_drag_vks: Vec<u8>,
     /// Pilot-seat keys. None by default.
     flight: FlightBinds,
+    /// Keys that act otherwise on the game's menus ([`menu_keys`]): virtual
+    /// key and the pad button it presses there.
+    menu: Vec<(u8, u32)>,
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -738,13 +762,18 @@ pub(crate) fn decode_controls(bytes: &[u8]) -> String {
 }
 
 fn key_held(keys: &[KeyState], vk: u8) -> bool {
+    keys.iter().any(|k| key_is(k, vk))
+}
+
+/// Whether the held key `k` is the key a binding `vk` names.
+fn key_is(k: &KeyState, vk: u8) -> bool {
     // `gameinput::host::keys()` intentionally omits generic VK_SHIFT/CONTROL/MENU
     // (0x10..=0x12) and reports left/right virtual keys (0xA0..=0xA5) instead.
     match vk {
-        0x10 => keys.iter().any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1)),
-        0x11 => keys.iter().any(|k| matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3)),
-        0x12 => keys.iter().any(|k| matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5)),
-        _ => keys.iter().any(|k| k.virtual_key == vk),
+        0x10 => matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1),
+        0x11 => matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3),
+        0x12 => matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5),
+        _ => k.virtual_key == vk,
     }
 }
 
@@ -979,6 +1008,14 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             fire: optional_keys(&["flight_fire", "flightfire"]),
             gear: optional_keys(&["flight_gear", "flightgear"]),
         },
+        menu: [
+            (&["menu_back", "menuback"][..], 0x1B, B),
+            (&["menu_prev_tab", "menuprevtab"][..], b'Q', LEFT_SHOULDER),
+            (&["menu_next_tab", "menunexttab"][..], b'E', RIGHT_SHOULDER),
+        ]
+        .into_iter()
+        .flat_map(|(names, default, bit)| key_for(names, default).into_iter().filter(|&vk| vk != 0).map(move |vk| (vk, bit)))
+        .collect(),
     }
 }
 
@@ -2823,16 +2860,50 @@ fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
 }
 
+/// Each held menu key's binding and whether it went down on a menu: a key
+/// keeps that meaning until it is released ([`menu_keys`]).
+static MENU_LATCH: Mutex<Vec<(u8, bool)>> = Mutex::new(Vec::new());
+
+/// Whether one of the game's menus is open for the keys (the pause menu and
+/// its map, the front end), not the F10 overlay.
+fn game_menu_open() -> bool {
+    !crate::settings::is_open() && crate::vehicle::on_game_menu()
+}
+
+/// The pad buttons the menu keys press now, and the keys they take from
+/// their play bindings. A key that went down on a menu is its menu action
+/// there, and nothing after the menu closes until it is let go (so the Esc
+/// that closes the pause menu does not also open it again); a key that went
+/// down in play keeps its play action on a menu until it is let go (the Esc
+/// that opens the pause menu does not also back out of it).
+fn menu_keys(cfg: &Bindings, keys: &[KeyState], mb: u32, on_menu: bool, latch: &mut Vec<(u8, bool)>) -> (u32, Vec<u8>) {
+    latch.retain(|&(vk, _)| bound_vk_held(keys, mb, vk) && cfg.menu.iter().any(|&(bound, _)| bound == vk));
+    let mut buttons = 0;
+    let mut taken = Vec::new();
+    for &(vk, bit) in &cfg.menu {
+        if !bound_vk_held(keys, mb, vk) {
+            continue;
+        }
+        let went_down_on_menu = match latch.iter().find(|(held, _)| *held == vk) {
+            Some(&(_, menu)) => menu,
+            None => {
+                latch.push((vk, on_menu));
+                on_menu
+            }
+        };
+        if went_down_on_menu {
+            taken.push(vk);
+            if on_menu {
+                buttons |= bit;
+            }
+        }
+    }
+    (buttons, taken)
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
-    let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
 
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
@@ -2845,6 +2916,25 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
+    };
+    // The menu keys first: what they take is not also their play action.
+    let (menu_buttons, taken) = {
+        let mut latch = MENU_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+        menu_keys(&cfg, keys, mb, game_menu_open(), &mut latch)
+    };
+    let play_keys: Vec<KeyState>;
+    let keys = if taken.is_empty() {
+        keys
+    } else {
+        play_keys = keys.iter().filter(|k| !taken.iter().any(|&vk| key_is(k, vk))).copied().collect();
+        &play_keys[..]
+    };
+    let on = |vk: u8| -> f32 {
+        if key_held(keys, vk) {
+            1.0
+        } else {
+            0.0
+        }
     };
     let on_any = |vks: &[u8]| -> f32 {
         if any_bound_vk_held(keys, mb, vks) {
@@ -2892,6 +2982,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
+
+    buttons |= menu_buttons;
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     if wheel > 0 {
@@ -3073,6 +3165,36 @@ mod tests {
             virtual_key: vk,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn menu_keys_act_on_menus_and_keep_their_meaning_while_held() {
+        let cfg = build_bindings(&HashMap::new());
+        let mut latch = Vec::new();
+        let esc = [ks(0x1B)];
+        // Esc that opened the pause menu stays Start while held there.
+        assert_eq!(menu_keys(&cfg, &esc, 0, false, &mut latch), (0, vec![]));
+        assert_eq!(menu_keys(&cfg, &esc, 0, true, &mut latch), (0, vec![]));
+        // Let go, then pressed on the menu: back.
+        assert_eq!(menu_keys(&cfg, &[], 0, true, &mut latch), (0, vec![]));
+        assert_eq!(menu_keys(&cfg, &esc, 0, true, &mut latch), (B, vec![0x1B]));
+        // The menu closed while it is held: nothing (not Start again) until let go.
+        assert_eq!(menu_keys(&cfg, &esc, 0, false, &mut latch), (0, vec![0x1B]));
+        assert_eq!(menu_keys(&cfg, &[], 0, false, &mut latch), (0, vec![]));
+        assert!(latch.is_empty());
+        // Q and E are the tabs on a menu; in play they keep their own actions.
+        assert_eq!(menu_keys(&cfg, &[ks(b'Q'), ks(b'E')], 0, true, &mut latch), (LEFT_SHOULDER | RIGHT_SHOULDER, vec![b'Q', b'E']));
+        assert_eq!(menu_keys(&cfg, &[], 0, false, &mut latch), (0, vec![]));
+        assert_eq!(menu_keys(&cfg, &[ks(b'Q')], 0, false, &mut latch), (0, vec![]));
+    }
+
+    #[test]
+    fn menu_keys_follow_controls_ini() {
+        let mut custom = HashMap::new();
+        custom.insert("menu_back".to_owned(), "BACKSPACE".to_owned());
+        custom.insert("menu_next_tab".to_owned(), "none".to_owned());
+        let cfg = build_bindings(&custom);
+        assert_eq!(cfg.menu, vec![(0x08, B), (b'Q', LEFT_SHOULDER)]);
     }
 
     #[test]
@@ -3483,6 +3605,7 @@ mod tests {
             left_drag_vks: Vec::new(),
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),
+            menu: vec![(0x1B, B), (b'Q', LEFT_SHOULDER), (b'E', RIGHT_SHOULDER)],
         }
     }
 
