@@ -97,6 +97,7 @@ mod finals;
 pub mod cardzones;
 mod fillclose;
 mod formatviews;
+mod hairtables;
 mod halves;
 mod half_probe;
 pub(crate) mod hudless;
