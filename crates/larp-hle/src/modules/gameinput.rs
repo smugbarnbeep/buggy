@@ -553,7 +553,18 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
             }
         }
     }
-    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    // A letter at one of the letter places is the US letter there (as the
+    // bindings read it, `mouse::key_is`), so F10 records the key a rebind
+    // will match on any layout.
+    let raw_vks: Vec<u8> = keys
+        .iter()
+        .map(|k| {
+            larp_core::pad::LETTER_POSITIONS
+                .iter()
+                .find(|(scan, _)| *scan == k.scan_code)
+                .map_or(k.virtual_key, |&(_, letter)| letter)
+        })
+        .collect();
     let pad_buttons = pads.iter().flatten().fold(0u32, |all, p| all | p.buttons);
     (held, pad_buttons, raw_vks)
 }

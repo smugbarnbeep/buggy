@@ -765,8 +765,16 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
     keys.iter().any(|k| key_is(k, vk))
 }
 
-/// Whether the held key `k` is the key a binding `vk` names.
+/// Whether the held key `k` is the key a binding `vk` names. A key at one of
+/// the letter places (`larp_core::pad::LETTER_POSITIONS`) is the letter a US
+/// layout prints there, whatever the layout prints: on AZERTY the key printed
+/// Q is `A` (move left) and the key printed A is `Q`, so the keys under the
+/// fingers are the same on every layout. Other keys go by what the layout
+/// prints.
 fn key_is(k: &KeyState, vk: u8) -> bool {
+    if let Some(&(_, letter)) = larp_core::pad::LETTER_POSITIONS.iter().find(|(scan, _)| *scan == k.scan_code) {
+        return letter == vk;
+    }
     // `gameinput::host::keys()` intentionally omits generic VK_SHIFT/CONTROL/MENU
     // (0x10..=0x12) and reports left/right virtual keys (0xA0..=0xA5) instead.
     match vk {
@@ -3186,6 +3194,21 @@ mod tests {
         assert_eq!(menu_keys(&cfg, &[ks(b'Q'), ks(b'E')], 0, true, &mut latch), (LEFT_SHOULDER | RIGHT_SHOULDER, vec![b'Q', b'E']));
         assert_eq!(menu_keys(&cfg, &[], 0, false, &mut latch), (0, vec![]));
         assert_eq!(menu_keys(&cfg, &[ks(b'Q')], 0, false, &mut latch), (0, vec![]));
+    }
+
+    #[test]
+    fn letters_at_their_places_match_by_place() {
+        let key = |scan_code, vk: u8| KeyState { scan_code, virtual_key: vk, ..Default::default() };
+        // AZERTY: printed Q at the US A place, printed A at the US Q place, Z at the US W place.
+        assert!(key_is(&key(0x1E, b'Q'), b'A'));
+        assert!(!key_is(&key(0x1E, b'Q'), b'Q'));
+        assert!(key_is(&key(0x10, b'A'), b'Q'));
+        assert!(key_is(&key(0x11, b'Z'), b'W'));
+        // A letter outside the places goes by what the layout prints (AZERTY M);
+        // Shift either side; a key without a scan code by its virtual key.
+        assert!(key_is(&key(0x27, b'M'), b'M'));
+        assert!(key_is(&key(0x2A, 0xA0), 0x10));
+        assert!(key_is(&key(0, b'Q'), b'Q'));
     }
 
     #[test]
