@@ -2447,6 +2447,18 @@ pub fn handle_window_message(
             MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
         }
     }
+    // A game menu the menu pointer has (`crate::menupointer`): the mouse is let
+    // go for it (taken back once the menu closes, as after F10) and its
+    // messages go to the pointer; the title still gets them.
+    let pointer_menu = !menu_open && !on_map && super::maps_keys() && crate::menupointer::menu_up();
+    if pointer_menu {
+        if CAPTURED.load(Ordering::Relaxed) {
+            set_capture(hwnd, false);
+            MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
+            crate::menupointer::let_go();
+        }
+        crate::menupointer::on_message(hwnd, message, wparam, lparam);
+    }
     if on_map {
         let route = map_route(crate::mapmouse::wheel_only(), message);
         if route.let_go && CAPTURED.load(Ordering::Relaxed) {
@@ -2461,6 +2473,7 @@ pub fn handle_window_message(
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
         && !menu_open
+        && !pointer_menu
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -2500,7 +2513,8 @@ pub fn handle_window_message(
             false
         }
         wm::WM_LBUTTONDOWN => {
-            if menu_open || REBIND_CAPTURING.load(Ordering::Relaxed) {
+            // On a game menu the pointer's click is the menu's, not "capture the mouse".
+            if menu_open || pointer_menu || REBIND_CAPTURING.load(Ordering::Relaxed) {
                 return false;
             }
             if !CAPTURED.load(Ordering::Relaxed) && super::maps_keys() {
