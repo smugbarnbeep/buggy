@@ -1,7 +1,17 @@
-# Vice City UI 1.5.2 for LARP AMD 4.7.3
+# Vice City UI 1.5.3 for LARP AMD 4.7.3
 
 An optional Windows launcher for the [AMD 4.7.3 Windows package](https://github.com/iceboerg00/larp-amd/releases/tag/amd-4.7.3). Installation preserves existing controls and keeps `bin\larp.exe` in place.
 
+
+## Ray tracing input checks
+
+Under **Experimental → Rendering**, enable **Ray tracing input checks**, save and restart. This tests a proposed workaround for [#1150](https://github.com/iceboerg00/larp-amd/issues/1150). It skips rays with non-finite coordinates or a zero direction vector at 23 inline ray queries across three replacement shaders. It needs the stock AMD 4.7.3 shader set. The launcher checks those files and creates an isolated copy in the cache. A switch may trigger a pipeline reload. Turn it off and restart to return to the original shader folder.
+
+Keep **GPU crash data** on when collecting crash evidence. To measure its overhead, leave the ray checks off and run the same benchmark with crash data on and off. You can compare the selected modes in the system log. A successful drive cannot establish a fix for intermittent crashes.
+
+Thanks to [amarovndres](https://github.com/larpcity/larp/issues/5420#issuecomment-7657979145) for the validation idea and [Kovcsvok](https://github.com/iceboerg00/larp-amd/issues/1150#issuecomment-7673438772), dvdtiago and yebiwaka for crash reports and tests.
+
+[Benchmark results and limits](https://github.com/bizzlebug/larp-vice-city-ui/blob/v1.5.3/benchmarks/1150.md)
 
 ## Audio and weather
 
@@ -23,12 +33,13 @@ Use the standard data location. Custom DATA_DIR settings and linked save folders
 
 ## Experimental
 
-All five experiments default to off. Save the settings and restart the game after each change. **Turn all off** turns off all five experiments. The choices persist in `launcher.ini` until you turn them off.
+All six experiments default to off. Save the settings and restart the game after each change. **Turn all off** turns off all six experiments. The choices persist in `launcher.ini` until you turn them off.
 
-For a comparison, first try the same spot or benchmark route with all five off. Select just one change and repeat the route. Choose **mine** in Benchmark to test frame generation. The fixed benchmark disables frame generation. F9 shows performance in game. The next launch replaces `logs\play.log` and `logs\system.log`, so save the logs after each run.
+For a comparison, first try the same spot or benchmark route with all six off. Select just one change and repeat the route. Choose **mine** in Benchmark to test frame generation. The fixed benchmark disables frame generation. F9 shows performance in game. The next launch replaces `logs\play.log` and `logs\system.log`, so save the logs after each run.
 
 | Option | What to check |
 | --- | --- |
+| [Ray tracing input checks](https://github.com/iceboerg00/larp-amd/issues/1150) | Test repeated entries into the world with GPU crash data on. Watch for device loss, missing reflections or broken lighting. |
 | [Asynchronous audio processing](https://github.com/iceboerg00/larp-amd/issues/1161) | Listen for crackling, latency or missing audio during a busy drive. |
 | [Night window flicker fix](https://github.com/iceboerg00/larp-amd/pull/1127) | Pan the camera across a skyline at night. Check whether a building's lit windows flicker or change colour. |
 | [Pipeline stutter reduction](https://github.com/iceboerg00/larp-amd/pull/1126) | Compare short freezes while driving. An eligible draw can be skipped for one frame. A saved numeric **Pipeline wait** is respected. Full becomes 8 ms for this run only. Set 8 ms manually for both runs if you want to isolate the change to indirect draws. |
@@ -38,6 +49,12 @@ For a comparison, first try the same spot or benchmark route with all five off. 
 These are experimental builds. Save before testing. If a change causes a crash, turn it off and restart. A change of executable can trigger a pipeline cache check. Keep your cache.
 
 ## Build and install
+
+The 1.5.3 launcher uses the existing 1.5.2 runtime. Set the DXC environment variable to the path of dxc.exe from Windows SDK 10.0.26100.0. Use DXC 1.8.2502.11 to build the separate optional ray checks from the unmodified shader sources. Supply a clean, unpacked 4.7.3 release. The builder checks every original target against the shipped bytes, verifies the shader interfaces and counts all 23 guarded queries after optimisation. Include the generated folder alongside `ray-guard.ps1` in the launcher package.
+
+~~~powershell
+python tools/vice-city/build_ray_guard.py C:/LARP/stock473 tools/vice-city/ray-guard --dxc "$env:DXC"
+~~~
 
 Use the project's Windows build prerequisites, including Rust, MSVC, the Windows SDK and DXC. Save Manager runs entirely in the launcher. From the root of this source checkout, build the companion and copy it into the theme folder.
 
@@ -92,7 +109,7 @@ Pattern 2 sends Xbox X for headlights while driving. The default layout uses B. 
 - **Graphics → Camera effects** has independent **Speed vignette** and **Aim vignette** switches. Both default to On. Disabling either is experimental and may change exposure or trigger shader rebuilding.
 - The shader compilation thread selector offers **4** and **2** for systems where pipeline preparation stalls. Fewer threads may slow a full build.
 
-By default the launcher uses the stock executable. Enabling an experiment or Pattern 2, or disabling either vignette, selects `larp-vice.exe` for play, shader preparation and benchmarks. Clear conflicting advanced switches before comparing settings.
+By default the launcher uses the stock executable. The ray tracing input checks work with either runtime. Enabling another experiment or Pattern 2, or disabling either vignette, selects `larp-vice.exe` for play, shader preparation and benchmarks. Clear conflicting advanced switches before comparing settings.
 
 ## Restore before upgrading
 
@@ -114,8 +131,9 @@ python tools\vice-city\tests\standard.py 'C:\path\to\stock-4.7.3' tools\vice-cit
 python tools\vice-city\tests\controls_migration.py 'C:\path\to\stock-4.7.3' tools\vice-city\larp-vice.exe
 powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File tools\vice-city\tests\save_manager.ps1
 cargo test --release --locked -p larp-hle --lib -- modules::apu:: modules::dsp:: modules::audio::
-python tools\vice-city\tests\experimental152.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.2.zip'
-python tools\vice-city\tests\save_ui.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.2.zip'
+python tools\vice-city\tests\experimental153.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.3.zip'
+python tools\vice-city\tests\experimental152.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.3.zip'
+python tools\vice-city\tests\save_ui.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.3.zip'
 ```
 
 ## Credits
