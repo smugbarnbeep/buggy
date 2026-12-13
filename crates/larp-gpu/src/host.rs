@@ -15645,6 +15645,9 @@ impl Host {
             }
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
+                // `LARP_PRESENT_PACING=1`: presents one interval apart (before the
+                // present's own time is taken, which the hitch counts as the layer's).
+                crate::frame::before_present();
                 let called = std::time::Instant::now();
                 crate::xefg::before_present();
                 #[cfg(windows)]
