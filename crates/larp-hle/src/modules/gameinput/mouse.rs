@@ -533,8 +533,11 @@ struct Bindings {
     horn_vks: Vec<u8>,
     /// Held while driving: radio / vehicle menu (presses D-pad Left). None by default.
     radio_vks: Vec<u8>,
-    /// Held while driving: headlights (presses B). None by default.
+    /// Standard layout only. Pattern 2 routes the lights through vehicle_x_vks.
     headlights_vks: Vec<u8>,
+    /// Pattern 2 uses contextual X for both lights and the vehicle action.
+    vehicle_x_vks: Vec<u8>,
+    dedicated_horn: bool,
     /// Held: the mouse places the left / right stick (puzzle drag). None by default.
     left_drag_vks: Vec<u8>,
     right_drag_vks: Vec<u8>,
@@ -868,6 +871,11 @@ fn key_list(custom: &HashMap<String, String>, names: &[&str], default: u8) -> Ve
 }
 
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
+    let pattern2 = std::env::var("LARP_VEHICLE_LAYOUT").is_ok_and(|v| v.trim() == "2");
+    bindings_for_layout(custom, pattern2)
+}
+
+fn bindings_for_layout(custom: &HashMap<String, String>, pattern2: bool) -> Bindings {
     let key_for = |names: &[&str], default: u8| -> Vec<u8> {
         for &name in names {
             if let Some(raw) = custom.get(name) {
@@ -950,6 +958,13 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         key_for(names, 0).into_iter().filter(|&vk| vk != 0).collect()
     };
 
+    let horn_vks = optional_keys(&["horn"]);
+    let mut headlights_vks = optional_keys(&["headlights"]);
+    let mut vehicle_x_vks = Vec::new();
+    if pattern2 {
+        vehicle_x_vks = std::mem::take(&mut headlights_vks);
+        vehicle_x_vks.extend(optional_keys(&["vehicle_action"]));
+    }
     Bindings {
         buttons,
         focus_vks: key_for(&["focus"], 0x14),
@@ -962,9 +977,11 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
         walk_vks: walk_keys(custom),
-        horn_vks: optional_keys(&["horn"]),
+        dedicated_horn: pattern2 && !horn_vks.is_empty(),
+        horn_vks,
         radio_vks: optional_keys(&["radio_wheel"]),
-        headlights_vks: optional_keys(&["headlights"]),
+        headlights_vks,
+        vehicle_x_vks,
         left_drag_vks: optional_keys(&["left_stick_drag"]),
         right_drag_vks: optional_keys(&["right_stick_drag"]),
         flight: FlightBinds {
@@ -1186,6 +1203,14 @@ fn store() -> &'static Mutex<LiveStore> {
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
 
         let bindings = Arc::new(build_bindings(&custom));
+        if !bindings.vehicle_x_vks.is_empty() || bindings.dedicated_horn {
+            tracing::info!(
+                keyboard_driving,
+                vehicle_x = ?bindings.vehicle_x_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
+                dedicated_horn = bindings.dedicated_horn,
+                "mouse & keyboard: vehicle layout Pattern 2"
+            );
+        }
         if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
             tracing::info!(
                 lmb_melee,
@@ -1704,7 +1729,7 @@ fn binding_key_names() -> Vec<&'static str> {
         names.push(m.key);
         names.extend(m.aliases.iter().copied());
     }
-    names.extend(["melee", "confirm", "cancel", "pause", "map"]);
+    names.extend(["melee", "confirm", "cancel", "pause", "map", "vehicle_action"]);
     names
 }
 
@@ -2529,6 +2554,35 @@ fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
 }
 
+/// Consume the physical input before lean, camera, triggers and on-foot aliases
+/// are evaluated. Never change the host's keys or the flight / on-foot paths.
+fn take_vehicle_x<'a>(
+    cfg: &Bindings,
+    driving: bool,
+    keys: &'a [KeyState],
+    mut mb: u32,
+) -> (std::borrow::Cow<'a, [KeyState]>, u32, u32) {
+    use std::borrow::Cow;
+    let binds = &cfg.vehicle_x_vks;
+    if !driving || binds.is_empty() || !any_bound_vk_held(keys, mb, binds) {
+        return (Cow::Borrowed(keys), mb, 0);
+    }
+    for (vk, bit) in [(1, MB_LEFT), (2, MB_RIGHT), (4, MB_MIDDLE), (5, MB_X1), (6, MB_X2)] {
+        if binds.contains(&vk) {
+            mb &= !bit;
+        }
+    }
+    let claimed = |k: &KeyState| {
+        binds.contains(&k.virtual_key) || binds.contains(&normalize_rebind_vk(k.virtual_key))
+    };
+    let rest = if keys.iter().any(claimed) {
+        Cow::Owned(keys.iter().copied().filter(|k| !claimed(k)).collect())
+    } else {
+        Cow::Borrowed(keys)
+    };
+    (rest, mb, X)
+}
+
 fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
@@ -2548,8 +2602,9 @@ fn eval_buttons(
     let mut buttons = cfg
         .buttons
         .iter()
-        .filter(|&&(vk, _)| {
+        .filter(|&&(vk, bit)| {
             !(driving && lean_key(vk))
+                && !(driving && cfg.dedicated_horn && bit == LEFT_STICK)
                 && !(handbrake_active && vk == cfg.handbrake_vk)
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
                 && !(in_vehicle
@@ -2776,13 +2831,6 @@ fn stronger(key: f32, mouse: f32) -> f32 {
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
-    let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
 
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
@@ -2796,14 +2844,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         0
     };
-    let on_any = |vks: &[u8]| -> f32 {
-        if any_bound_vk_held(keys, mb, vks) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
     let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
@@ -2812,6 +2852,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         crate::vehicle::Seat::None
     };
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
+    let (remaining, mb, vehicle_buttons) = take_vehicle_x(&cfg, driving, keys, mb);
+    let keys = remaining.as_ref();
+    let on = |vk: u8| if key_held(keys, vk) { 1.0f32 } else { 0.0 };
+    let on_any = |vks: &[u8]| if any_bound_vk_held(keys, mb, vks) { 1.0f32 } else { 0.0 };
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
@@ -2840,7 +2884,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        vehicle_buttons | eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
@@ -3240,6 +3284,82 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
     }
 
+    // Exercise the same ordering as mnk_pad, without reading a live seat or mouse.
+    fn driving_input(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (u32, f32, f32, f32) {
+        let (rest, mb, x) = take_vehicle_x(cfg, true, keys, mb);
+        let mut buttons = x | eval_buttons(cfg, &rest, mb, true, false, false);
+        let (mut lt, mut rt, mut y) = (0.0, 0.0, 0.0);
+        apply_driving_overrides(cfg, &rest, mb, false, false, &mut buttons, &mut lt, &mut rt, &mut y);
+        (buttons, lt, rt, y)
+    }
+
+    #[test]
+    fn pattern2_uses_launcher_selection_with_custom_controls() {
+        let mut text = String::from(
+            "profile=custom\nkeyboard_driving=1\njump=J\nheadlights=M\ncrouch=C\nlook_behind=Z\nhorn=Mouse3\nvehicle_action=Shift\n",
+        );
+        let mut entries = parse_ini_text(&text);
+        assert_eq!(load_profile(&mut text, &mut entries), Profile::Custom);
+        let cfg = build_bindings(&entries);
+        let pattern2 = std::env::var("LARP_VEHICLE_LAYOUT").as_deref() == Ok("2");
+        let key = |vk| driving_input(&cfg, &[ks(vk)], 0);
+        assert_eq!(key(b'M').0, if pattern2 { X } else { B });
+        assert_eq!(key(b'C').0, if pattern2 { 0 } else { LEFT_STICK });
+        assert_eq!(key(0xA0).0, if pattern2 { X } else { 0 });
+        assert_eq!(key(b'J').0, X);
+        assert_eq!(driving_input(&cfg, &[], MB_MIDDLE).0, LEFT_STICK);
+    }
+
+    #[test]
+    fn pattern2_routes_lights_and_horn_only_at_the_wheel() {
+        let ini = parse_ini_text(
+            "jump=J\nheadlights=M\nmap=M\ncrouch=C\nlook_behind=Z\nhorn=Mouse3\n",
+        );
+        let cfg = bindings_for_layout(&ini, true);
+        let press = |vk| driving_input(&cfg, &[ks(vk)], 0).0;
+        assert_eq!(press(b'M'), X);
+        assert_eq!(press(b'H'), 0);
+        assert_eq!(press(b'J'), X);
+        assert_eq!(press(b'C'), 0);
+        assert_eq!(driving_input(&cfg, &[], MB_MIDDLE).0, LEFT_STICK);
+        let keys = [ks(b'M'), ks(b'C')];
+        let (rest, mb, x) = take_vehicle_x(&cfg, false, &keys, 0);
+        assert_eq!(x, 0);
+        assert_eq!(eval_buttons(&cfg, &rest, mb, false, false, false), MENU | LEFT_STICK);
+        let fallback = bindings_for_layout(&parse_ini_text("crouch=C\nlook_behind=Z\nhorn=none"), true);
+        assert_eq!(driving_input(&fallback, &[ks(b'C')], 0).0, LEFT_STICK);
+    }
+
+    #[test]
+    fn pattern2_shift_overrides_lean_without_swallowing_other_inputs() {
+        let ini = parse_ini_text("jump=Shift\nvehicle_action=Shift\nheadlights=H\n");
+        let cfg = bindings_for_layout(&ini, true);
+        assert_eq!(driving_input(&cfg, &[ks(b'H')], 0).0, X);
+        for vk in [0xA0, 0xA1] {
+            let keys = [ks(vk), ks(b'W'), ks(0x20)];
+            assert_eq!(driving_input(&cfg, &keys, 0), (X | A, 0.0, 1.0, 0.0));
+        }
+        assert_eq!(driving_input(&cfg, &[ks(0xA2)], 0).3, -1.0);
+        let ordinary = bindings_for_layout(&ini, false);
+        assert_eq!(driving_input(&ordinary, &[ks(b'H')], 0).0, B);
+        assert_eq!(driving_input(&ordinary, &[ks(0xA0)], 0), (0, 0.0, 0.0, 1.0));
+        let no_action = bindings_for_layout(&parse_ini_text("vehicle_action=none"), true);
+        assert_eq!(driving_input(&no_action, &[ks(0xA0)], 0).3, 1.0);
+    }
+
+    #[test]
+    fn pattern2_mouse_and_side_specific_modifiers_preserve_unclaimed_keys() {
+        let cfg = bindings_for_layout(
+            &parse_ini_text("headlights=Mouse4\nvehicle_action=LShift, Mouse1\n"), true,
+        );
+        assert_eq!(driving_input(&cfg, &[], MB_X1 | MB_LEFT).0, X);
+        assert_eq!(driving_input(&cfg, &[ks(0xA0)], 0).3, 0.0);
+        assert_eq!(driving_input(&cfg, &[ks(0xA1)], 0).3, 1.0);
+        let (rest, mb, x) = take_vehicle_x(&cfg, false, &[], MB_X1);
+        assert_eq!((mb, x), (MB_X1, 0));
+        assert_eq!(eval_flight_buttons(&cfg, &rest, mb, false), LEFT_SHOULDER);
+    }
+
     /// W / S drive only with keyboard_driving on (#2278); their help says so.
     #[test]
     fn the_gas_and_brake_rows_name_the_keyboard_driving_toggle() {
@@ -3412,6 +3532,8 @@ mod tests {
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
             headlights_vks: Vec::new(),
+            vehicle_x_vks: Vec::new(),
+            dedicated_horn: false,
             left_drag_vks: Vec::new(),
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),
