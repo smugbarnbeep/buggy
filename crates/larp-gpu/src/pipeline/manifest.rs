@@ -101,6 +101,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OVERLAY_THEME",
     "LARP_DLSS_PRESET",
     "LARP_XESS_FG",
+    "LARP_EXP_INDIRECT_DRAW_BUDGET",
+    "LARP_EXP_WINDOW_CULL_ORDER",
+    "LARP_EXP_MVFG",
+    "LARP_EXP_FRAME_PACING",
     // Input and prompts. Keep these exact so an unrelated new switch
     // still participates in the identity by default.
     "LARP_MOUSE_RAW_THREAD",
@@ -718,6 +722,7 @@ mod tests {
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_SUBRENDER_WORKERS",
             "LARP_ASYNC_COMPUTE",
+            "LARP_EXP_WINDOW_CULL_ORDER", "LARP_EXP_INDIRECT_DRAW_BUDGET", "LARP_EXP_FRAME_PACING", "LARP_EXP_MVFG",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));

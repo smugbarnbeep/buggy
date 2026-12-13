@@ -697,7 +697,7 @@ pub(crate) fn ready_in_full(p: &Arc<Pending>) -> Option<&HostPipeline> {
     made
 }
 
-/// `LARP_EXP_INDIRECT_DRAW_BUDGET` (on; `0` or `off`: every indirect
+/// `LARP_EXP_INDIRECT_DRAW_BUDGET` (opt in with 1 or on; `0` or `off`: every indirect
 /// execution waits for its pipeline in full, as before): with
 /// `LARP_PIPELINE_WAIT_MS` set, an indirect draw whose programs write no
 /// memory ([`Pending::writes_nothing`]) is held to the frame's budget as any
@@ -716,7 +716,7 @@ fn indirect_draw_under_budget(p: &Pending) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| {
         let on = std::env::var("LARP_EXP_INDIRECT_DRAW_BUDGET")
-            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"));
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"));
         tracing::info!(
             on,
             "pipelines: indirect draws that write no memory are held to the wait budget \

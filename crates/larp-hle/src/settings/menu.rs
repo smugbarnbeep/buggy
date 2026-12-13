@@ -634,8 +634,8 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 && !special(o) {
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-            Some(var) => {
+        match s.opts[o].fixed_by() {
+            Some((var, _)) => {
                 s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
             }
             None => s.menu.edit = Some(index(s.opts[o].wanted)),
@@ -1456,11 +1456,11 @@ fn show_classic(s: &State) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
     let (effect, effect_tone, state_line) = match selected {
-        Some(o) => match (&o.env, o.def.env) {
-            (Some((text, _)), Some(var)) => (
-                larp_core::i18n::format("menu.effect.env", &[&var, text]),
+        Some(o) => match o.fixed_by() {
+            Some((var, text)) => (
+                larp_core::i18n::format("menu.effect.env", &[&var, &text]),
                 Tone::Fixed,
-                String::new(),
+                if var == "LARP_EXP_MVFG" { super::ours_status(o.def.target) } else { String::new() },
             ),
             _ => {
                 let when = o.when(s.live);

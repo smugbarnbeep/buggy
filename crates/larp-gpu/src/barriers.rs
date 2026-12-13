@@ -1270,12 +1270,12 @@ pub(crate) enum Wait {
 pub(crate) const WINDOW_CULL: &str = "a1f6cdf8874960a9";
 
 /// Whether the window cull's writes are ordered before later work
-/// (`LARP_EXP_WINDOW_CULL_ORDER`, on unless `0` or `off`).
+/// (`LARP_EXP_WINDOW_CULL_ORDER`, opt in with `1` or `on`).
 pub(crate) fn window_cull_order() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var("LARP_EXP_WINDOW_CULL_ORDER")
-            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"));
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"));
         tracing::info!(on, "window cull: its writes ordered before later work (LARP_EXP_WINDOW_CULL_ORDER)");
         on
     })
@@ -1290,7 +1290,11 @@ impl Wait {
     /// before it was all there (larpcity/larp pull request 5243, issue
     /// 3622).
     pub(crate) fn after_dispatch(hash: &str) -> Option<Self> {
-        (hash == WINDOW_CULL && window_cull_order()).then_some(Wait::WindowCull)
+        Self::after_dispatch_if(hash, window_cull_order)
+    }
+
+    fn after_dispatch_if(hash: &str, enabled: impl FnOnce() -> bool) -> Option<Self> {
+        (hash == WINDOW_CULL && enabled()).then_some(Wait::WindowCull)
     }
 
     /// The global barrier it is: from the accesses that may have written
@@ -2227,8 +2231,8 @@ mod tests {
 
     #[test]
     fn the_window_cull_alone_orders_its_writes_for_everything_after() {
-        // LARP_EXP_WINDOW_CULL_ORDER is not set in the tests: on.
-        let wait = Wait::after_dispatch(WINDOW_CULL).expect("the window cull waits");
+        assert!(Wait::after_dispatch_if(WINDOW_CULL, || false).is_none());
+        let wait = Wait::after_dispatch_if(WINDOW_CULL, || true).expect("the window cull waits");
         assert!(wait == Wait::WindowCull);
         let g = wait.global();
         assert!(g.global_takes() && g.orders_indirect());

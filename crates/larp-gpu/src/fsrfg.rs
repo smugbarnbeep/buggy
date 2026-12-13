@@ -284,7 +284,10 @@ const SWAP_CHAIN_VERSION: u32 = 4 << 22;
 /// AMD's swap chain was asked for (`LARP_FSR_FG_PROXY=1`).
 pub(crate) fn proxy_asked() -> bool {
     static ASKED: OnceLock<bool> = OnceLock::new();
-    *ASKED.get_or_init(|| std::env::var("LARP_FSR_FG_PROXY").is_ok_and(|v| v.trim() == "1"))
+    *ASKED.get_or_init(|| {
+        crate::dlssfg::experimental_mvfg().is_none()
+            && std::env::var("LARP_FSR_FG_PROXY").is_ok_and(|v| v.trim() == "1")
+    })
 }
 
 /// The context of AMD's swap chain, once [`wrap`] made it (0: none). Kept

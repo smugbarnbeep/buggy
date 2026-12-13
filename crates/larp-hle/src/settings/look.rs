@@ -471,8 +471,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::set_keyboard_driving(s, to != 0);
                 }
             }
-            Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-                Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
+            Some(&Item::Opt(o)) => match s.opts[o].fixed_by() {
+                Some((var, _)) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
                     let count = s.opts[o].def.choices.len() + 1;
@@ -884,8 +884,13 @@ fn view(s: &State) -> View {
                     notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
                 }
             }
-            match (&opt.env, opt.def.env) {
-                (Some((text, _)), Some(var)) => notes.push(larp_core::i18n::format("menu.effect.env", &[&var, text])),
+            match opt.fixed_by() {
+                Some((var, text)) => {
+                    notes.push(larp_core::i18n::format("menu.effect.env", &[&var, &text]));
+                    if var == "LARP_EXP_MVFG" {
+                        notes.push(super::ours_status(opt.def.target));
+                    }
+                }
                 _ => {
                     let when = opt.when(s.live);
                     let soon = matches!(when, When::Now | When::Reset);

@@ -1,6 +1,6 @@
-//! Frame generation between the title's presented frames, by one of two
-//! generators: NVIDIA's DLSS frame generation, or AMD's FSR frame
-//! generation ([`crate::fsrfg`]). How many frames are generated to each of
+//! Frame generation between the title's presented frames, by NVIDIA's DLSS,
+//! AMD's FSR ([`crate::fsrfg`]) or the opt-in MVFG ([`crate::mvfg`]).
+//! How many frames are generated to each of
 //! the title's (none, or one, two or three: 2x to 4x) and by which
 //! generator are asked for at any time ([`ask`], [`ask_generator`], from the
 //! layer's settings: at the start and from its menu), within what the
@@ -71,6 +71,9 @@
 //! can. A feature a generator refuses to make is not asked of it again
 //! for the same picture, render size and flags; it steps aside meanwhile,
 //! and the other does not take over.
+
+mod experiments;
+pub use experiments::experimental_mvfg;
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -243,7 +246,8 @@ pub fn ask(count: u32) -> u32 {
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ 1..=6) => n,
+            Some(6) if experimental_mvfg().is_some() => 6,
+            Some(n @ 1..=5) => n,
             _ => 0,
         },
         Relaxed,
@@ -424,7 +428,13 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
 /// each generator's answer, and what frame generation starts with.
 pub fn prepare() -> Vec<String> {
     let mut lines = Vec::new();
+    if experiments::pacing_enabled() {
+        lines.push("Experimental frame pacing enabled for layer-paced frames (PR #1103)".to_owned());
+    }
     for generator in Generator::ALL {
+        if generator == Generator::Mvfg && experimental_mvfg().is_none() {
+            continue;
+        }
         let found = OFFERED[generator.index()]
             .get_or_init(|| match generator {
                 Generator::Dlss => available_dlss(),
@@ -447,8 +457,13 @@ pub fn prepare() -> Vec<String> {
     }
     let ((generator, start), asked) = (wanted(), asked());
     let name = generator.name();
+    let control = if experimental_mvfg().is_some() {
+        "fixed for this run by LARP_EXP_MVFG (PR #1102)"
+    } else {
+        "changed in the layer's menu, made at the first present it is on for"
+    };
     lines.push(format!(
-        "frame generation {}; changed in the layer's menu, made at the first present it is on for",
+        "frame generation {}; {control}",
         match start {
             0 => "off at the start".to_owned(),
             n if n < asked => format!("by {name} at the start, {n} generated to each frame ({}x; asked {}x)", n + 1, asked + 1),
@@ -1337,6 +1352,7 @@ impl Presenting {
     fn drop_waiting(&mut self) {
         DROPPED.fetch_add(self.waiting.len() as u64, Relaxed);
         self.waiting.clear();
+        self.last_due = None;
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
@@ -1693,6 +1709,7 @@ fn switch(
         Some(p) => {
             p.anew = true;
             p.earlier = None;
+            p.last_due = None;
             p.failures = 0;
         }
         None => {
@@ -2144,6 +2161,7 @@ fn queue_shown(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
+        p.last_due = None;
         p.waiting.push_back((Instant::now(), Shown::Kept));
         drop(presenting);
         WAITING.notify_one();
@@ -2159,26 +2177,22 @@ fn queue_shown(
     // picture is presented at once (by the pacer, which alone presents) and
     // nothing else waits for it.
     if generator == Generator::Fsr && crate::fsrfg::proxy() {
+        p.last_due = None;
         p.waiting.push_back((Instant::now(), Shown::Kept));
         drop(presenting);
         WAITING.notify_one();
         return true;
     }
-    // The generated frames and the title's own at even steps of its frame
-    // time, the first no sooner than three quarters of a step after the
-    // last picture queued and no later than a step from now. The title's
-    // frame times vary by a step and more where its CPU work is the limit
-    // (30 to 55 ms a frame in a city): started at once, an early frame put
-    // the last frame's picture and its own first one on the screen back to
-    // back, and the gap after them showed as a jump at speed.
+    // Both modes keep the generated pictures and the title's own one step apart.
     let step = p.interval / (each + 1);
-    let start = p.last_due.map_or(now, |last| (last + step * 3 / 4).clamp(now, now + step));
+    let paced = experiments::pacing_enabled();
+    let start = experiments::first_due(now, step, p.last_due, paced);
     p.waiting.push_back((start, Shown::Generated(0)));
     for k in 1..each {
         p.waiting.push_back((start + step * k, Shown::Generated(k as usize)));
     }
     p.waiting.push_back((start + step * each, Shown::Kept));
-    p.last_due = Some(start + step * each);
+    p.last_due = paced.then_some(start + step * each);
     drop(presenting);
     WAITING.notify_one();
     true

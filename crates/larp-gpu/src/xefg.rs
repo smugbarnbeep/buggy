@@ -148,6 +148,7 @@ static VERSION: OnceLock<String> = OnceLock::new();
 fn by_env() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
     *ASKED.get_or_init(|| match std::env::var("LARP_XESS_FG") {
+        _ if crate::dlssfg::experimental_mvfg().is_some() => 0,
         Ok(v) if !v.trim().is_empty() => v
             .trim()
             .trim_end_matches(['x', 'X'])

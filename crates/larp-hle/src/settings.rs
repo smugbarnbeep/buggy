@@ -62,6 +62,22 @@ struct Opt {
 }
 
 impl Opt {
+    /// The launcher can override both frame generation rows with one switch.
+    /// F10 should name that switch, while displaying each row's actual value.
+    fn fixed_by(&self) -> Option<(&'static str, &str)> {
+        let (text, _) = self.env.as_ref()?;
+        if matches!(self.def.target, Target::FrameGenerator | Target::FrameGeneration) {
+            if let Some(n) = larp_gpu::dlssfg::experimental_mvfg() {
+                return Some(("LARP_EXP_MVFG", match n {
+                    2 => "2",
+                    3 => "3",
+                    _ => "4",
+                }));
+            }
+        }
+        Some((self.def.env?, text))
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
@@ -257,9 +273,22 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// A session override only. The saved generator and multiplier remain the
+/// user's choices and become effective again on the next ordinary launch.
+fn mvfg_override(target: Target, multiplier: u32) -> Option<(String, f64)> {
+    match target {
+        Target::FrameGenerator => Some(("MVFG".to_owned(), 6.0)),
+        Target::FrameGeneration => Some((format!("{multiplier}x"), f64::from(multiplier - 1))),
+        _ => None,
+    }
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
+    if let Some(fixed) = larp_gpu::dlssfg::experimental_mvfg().and_then(|n| mvfg_override(s.target, n)) {
+        return Some(fixed);
+    }
     let text = if matches!(s.target, Target::OutputSize { .. }) {
         ["LARP_NATIVE_OUTPUT", "LARP_NATIVE_SIZE", var]
             .into_iter()
@@ -294,7 +323,6 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "3" => Some(3.0),
             "4" if s.target == Target::FrameGenerator => Some(4.0),
             "5" if s.target == Target::FrameGenerator => Some(5.0),
-            "6" if s.target == Target::FrameGenerator => Some(6.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -742,7 +770,7 @@ pub fn load(path: PathBuf) {
         .filter_map(|o| {
             o.env
                 .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.fixed_by().map_or("", |(var, _)| var)))
         })
         .collect();
     let _ = SUMMARY.set(set.join(", "));
@@ -1233,6 +1261,19 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mvfg_overrides_only_the_two_frame_settings_without_adding_a_saved_choice() {
+        let generator = SETTINGS.iter().find(|s| s.target == Target::FrameGenerator).unwrap();
+        assert_eq!(parse(generator, "mvfg"), None);
+        assert_eq!(parse(generator, "6"), None);
+        assert_eq!(parse(generator, "xess"), Some(Some(2)));
+        for n in 2..=4 {
+            assert_eq!(mvfg_override(Target::FrameGenerator, n), Some(("MVFG".into(), 6.0)));
+            assert_eq!(mvfg_override(Target::FrameGeneration, n), Some((format!("{n}x"), f64::from(n - 1))));
+            assert_eq!(mvfg_override(Target::Upscaler, n), None);
+        }
+    }
 
     #[test]
     fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {
