@@ -4737,8 +4737,9 @@ const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
-/// One of our passes, `source` compiled for a root signature of `shape`.
-fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
+/// `source` compiled as one of our passes (compute, `cs_5_1`, entry `main`), or the compiler's
+/// messages.
+fn compile_pass(source: &str) -> Result<ID3DBlob, String> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -4757,16 +4758,27 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
             Some(&mut errors),
         )
     };
-    if compiled.is_err() {
-        let text = errors.map(|e| {
-            // SAFETY: the blob's own bytes.
-            let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
-            String::from_utf8_lossy(b).into_owned()
-        });
-        tracing::warn!(what, errors = text.unwrap_or_default(), "host ray tracing: a pass of ours does not compile");
-        return None;
+    match (compiled, code) {
+        (Ok(()), Some(code)) => Ok(code),
+        _ => Err(errors
+            .map(|e| {
+                // SAFETY: the blob's own bytes.
+                let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
+                String::from_utf8_lossy(b).into_owned()
+            })
+            .unwrap_or_default()),
     }
-    let code = code?;
+}
+
+/// One of our passes, `source` compiled for a root signature of `shape`.
+fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
+    let code = match compile_pass(source) {
+        Ok(code) => code,
+        Err(errors) => {
+            tracing::warn!(what, errors, "host ray tracing: a pass of ours does not compile");
+            return None;
+        }
+    };
     let mut params = vec![crate::host::root_param_constants(0, shape.constants)];
     params.extend((0..shape.srvs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, r)));
     params.extend((0..shape.uavs).map(|r| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, r)));
@@ -4797,29 +4809,42 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// The console's packed index buffer (DXGI format 53) as 16-bit
 /// indices (R16_UINT, what the title's prebuilds are told; an index is one of the buffer's
 /// 16-bit values), in triangle order, one pair of triangles a thread: the pair's six indices are
-/// three whole dwords at 12 bytes a pair, so no two threads write one dword (a store to a
-/// `RWByteAddressBuffer` is of dwords). The last pair of an odd count has a second triangle of
+/// three whole dwords at 12 bytes a pair, so no two threads write one dword (u0 is written a
+/// dword at a time). The last pair of an odd count has a second triangle of
 /// 0 0 0, past the build's index count. At `bias` bytes into t0: a 12-byte header (dword 0 bits
 /// 16:0 the block records, dword 1 the triangle dwords), the 16-byte block records, a dword per
 /// triangle (corners in bits 6:0, 13:7, 20:14, block in 31:21), then the 16-bit indices; a
 /// block's base in indices is its record's dword 0 bit 14 << 16 | dword 1 bits 15:0. A triangle
 /// past the triangle dwords is 0 0 0. `swap`: corners 0 and 2 change places (the geometry's
 /// stride bit 15).
+///
+/// Every pass below reads and writes its buffers as structured buffers of dwords, a byte
+/// address `a` being dword `a >> 2` (what a byte-address load or store does with the address's
+/// low two bits): under Wine `D3DCompile` is vkd3d-shader's, which has no
+/// `ByteAddressBuffer`/`RWByteAddressBuffer` methods (larp-amd issue 898), and root SRVs and
+/// UAVs take either kind of buffer alike ([`crate::indirect`] is written so too).
 const DECODE: &str = r"
 cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint vertex_count; uint ib_bytes; };
-ByteAddressBuffer ib : register(t0);
-RWByteAddressBuffer outb : register(u0);
+StructuredBuffer<uint> ib : register(t0);
+RWStructuredBuffer<uint> outb : register(u0);
+uint ld(uint a) { return ib[a >> 2]; }
 uint u16at(uint o) {
     uint a = bias + o;
-    uint w = ib.Load(a & ~3u);
+    uint w = ld(a);
     return (w >> ((a & 2u) * 8u)) & 0xFFFFu;
+}
+void put3(uint a, uint3 v) {
+    uint i = a >> 2;
+    outb[i] = v.x;
+    outb[i + 1u] = v.y;
+    outb[i + 2u] = v.z;
 }
 uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
     if (t >= triangles || t >= words) return uint3(0u, 0u, 0u);
-    uint tri = ib.Load(bias + first + 4u * t);
+    uint tri = ld(bias + first + 4u * t);
     uint id = tri >> 21;
     if (id >= blocks) return uint3(0u, 0u, 0u);
-    uint2 rec = ib.Load2(bias + 12u + 16u * id);
+    uint2 rec = uint2(ld(bias + 12u + 16u * id), ld(bias + 16u + 16u * id));
     uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
     uint c0 = tri & 0x7Fu;
     uint c1 = (tri >> 7) & 0x7Fu;
@@ -4839,17 +4864,17 @@ uint3 corners(uint t, uint first, uint words, uint blocks, uint at) {
 void main(uint3 id : SV_DispatchThreadID) {
     uint p = id.x;
     if (2u * p >= triangles) return;
-    uint blocks = ib.Load(bias) & 0x1FFFFu;
-    uint words = ib.Load(bias + 4u);
+    uint blocks = ld(bias) & 0x1FFFFu;
+    uint words = ld(bias + 4u);
     uint first = 12u + 16u * blocks;
     if (vertex_count == 0u || first > ib_bytes || words > ((ib_bytes - first) >> 2)) {
-        outb.Store3(12u * p, uint3(0u, 0u, 0u));
+        put3(12u * p, uint3(0u, 0u, 0u));
         return;
     }
     uint at = first + 4u * words;
     uint3 a = corners(2u * p, first, words, blocks, at);
     uint3 b = corners(2u * p + 1u, first, words, blocks, at);
-    outb.Store3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
+    put3(12u * p, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
 }
 ";
 
@@ -4880,16 +4905,18 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// 0 (p2, p1, p0), 1 (p1, p2, p0), any other (p0, p1, p2).
 const POSITIONS: &str = r"
 cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint unused; };
-ByteAddressBuffer vb : register(t0);
-RWByteAddressBuffer outb : register(u0);
+StructuredBuffer<uint> vb : register(t0);
+RWStructuredBuffer<uint> outb : register(u0);
+uint ld(uint a) { return vb[a >> 2]; }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint v = id.x;
     if (v >= vertices) return;
-    uint4 head = vb.Load4(bias);
+    uint4 head = uint4(ld(bias), ld(bias + 4u), ld(bias + 8u), ld(bias + 12u));
     float3 offset = asfloat(head.xyz);
-    float3 scale = asfloat(vb.Load3(bias + 16u));
-    uint2 d = vb.Load2(bias + 32u + stride * v);
+    float3 scale = asfloat(uint3(ld(bias + 16u), ld(bias + 20u), ld(bias + 24u)));
+    uint a = bias + 32u + stride * v;
+    uint2 d = uint2(ld(a), ld(a + 4u));
     float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
     float3 p = q * scale + offset;
     float3 o = head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
@@ -4899,7 +4926,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
         u = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
     }
-    outb.Store3(12u * v, u);
+    outb[3u * v] = u.x;
+    outb[3u * v + 1u] = u.y;
+    outb[3u * v + 2u] = u.z;
 }
 ";
 
@@ -4914,22 +4943,32 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
 const INSTANCES: &str = r"
 cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
-ByteAddressBuffer src : register(t0);
-ByteAddressBuffer table : register(t1);
-RWByteAddressBuffer outb : register(u0);
-RWByteAddressBuffer misses : register(u1);
-ByteAddressBuffer copies : register(t2);
-RWByteAddressBuffer arrayb : register(u2);
+StructuredBuffer<uint> src : register(t0);
+StructuredBuffer<uint> table : register(t1);
+RWStructuredBuffer<uint> outb : register(u0);
+RWStructuredBuffer<uint> misses : register(u1);
+StructuredBuffer<uint> copies : register(t2);
+RWStructuredBuffer<uint> arrayb : register(u2);
+uint4 src4(uint a) { uint i = a >> 2; return uint4(src[i], src[i + 1u], src[i + 2u], src[i + 3u]); }
+uint2 table2(uint a) { uint i = a >> 2; return uint2(table[i], table[i + 1u]); }
+uint4 table4(uint a) { uint i = a >> 2; return uint4(table[i], table[i + 1u], table[i + 2u], table[i + 3u]); }
+void put4(uint a, uint4 d) {
+    uint i = a >> 2;
+    outb[i] = d.x;
+    outb[i + 1u] = d.y;
+    outb[i + 2u] = d.z;
+    outb[i + 3u] = d.w;
+}
 bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint i = id.x;
     if (i >= count) return;
     uint at = bias + 64u * i;
-    uint4 d0 = src.Load4(at);
-    uint4 d1 = src.Load4(at + 16u);
-    uint4 d2 = src.Load4(at + 32u);
-    uint4 d3 = src.Load4(at + 48u);
+    uint4 d0 = src4(at);
+    uint4 d1 = src4(at + 16u);
+    uint4 d2 = src4(at + 32u);
+    uint4 d3 = src4(at + 48u);
     // Of the flags byte only the four D3D12 instance flags: the title's can hold 0xC0.
     d3.y &= 0x0FFFFFFFu;
     uint2 blas = d3.zw;
@@ -4939,30 +4978,30 @@ void main(uint3 id : SV_DispatchThreadID) {
         uint hi = entries;
         while (lo < hi) {
             uint mid = (lo + hi) / 2u;
-            if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
+            if (before(table2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
         }
         bool found = false;
         uint2 found_gpu = uint2(0u, 0u);
         if (lo < entries) {
-            uint4 entry = table.Load4(16u * lo);
+            uint4 entry = table4(16u * lo);
             found = entry.x == blas.x && entry.y == blas.y;
             found_gpu = entry.zw;
         }
         if (found) {
             d3.zw = found_gpu;
-            copy = copies.Load(4u * lo);
+            copy = copies[lo];
         } else {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
             uint was;
-            misses.InterlockedAdd(0, 1u, was);
+            InterlockedAdd(misses[0], 1u, was);
         }
     }
-    outb.Store4(64u * i, d0);
-    outb.Store4(64u * i + 16u, d1);
-    outb.Store4(64u * i + 32u, d2);
-    outb.Store4(64u * i + 48u, d3);
-    arrayb.Store(4u * i, copy);
+    put4(64u * i, d0);
+    put4(64u * i + 16u, d1);
+    put4(64u * i + 32u, d2);
+    put4(64u * i + 48u, d3);
+    arrayb[i] = copy;
 }
 ";
 
@@ -4982,19 +5021,27 @@ cbuffer C : register(b0) {
     uint index_size; uint ibias; uint transform; uint tbias;
     uint threads; uint unused0; uint unused1; uint unused2;
 };
-ByteAddressBuffer vb : register(t0);
-ByteAddressBuffer ib : register(t1);
-ByteAddressBuffer tf : register(t2);
-RWByteAddressBuffer outb : register(u0);
-uint byte_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
-uint half_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu; }
+StructuredBuffer<uint> vb : register(t0);
+StructuredBuffer<uint> ib : register(t1);
+StructuredBuffer<uint> tf : register(t2);
+RWStructuredBuffer<uint> outb : register(u0);
+uint byte_at(uint a) { return (vb[a >> 2] >> ((a & 3u) * 8u)) & 0xFFu; }
+uint half_at(uint a) { return (vb[a >> 2] >> ((a & 2u) * 8u)) & 0xFFFFu; }
+float4 tf4(uint a) { uint i = a >> 2; return asfloat(uint4(tf[i], tf[i + 1u], tf[i + 2u], tf[i + 3u])); }
+void put3(uint a, float3 p) {
+    uint i = a >> 2;
+    uint3 w = asuint(p);
+    outb[i] = w.x;
+    outb[i + 1u] = w.y;
+    outb[i + 2u] = w.z;
+}
 float unorm16(uint h) { return float(h) / 65535.0; }
 float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0); }
 float unorm8(uint b) { return float(b) / 255.0; }
 float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
 float3 vertex(uint v) {
     uint a = vbias + stride * min(v, vertices - 1u);
-    if (format == 6u) return asfloat(vb.Load3(a));
+    if (format == 6u) return asfloat(uint3(vb[a >> 2], vb[(a >> 2) + 1u], vb[(a >> 2) + 2u]));
     if (format == 10u) return f16tof32(uint3(half_at(a), half_at(a + 2u), half_at(a + 4u)));
     if (format == 34u) return float3(f16tof32(uint2(half_at(a), half_at(a + 2u))), 0.0);
     if (format == 13u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), snorm16(half_at(a + 4u)));
@@ -5002,7 +5049,7 @@ float3 vertex(uint v) {
     if (format == 11u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), unorm16(half_at(a + 4u)));
     if (format == 35u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), 0.0);
     if (format == 24u) {
-        uint w = vb.Load(a);
+        uint w = vb[a >> 2];
         return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
     }
     if (format == 28u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), unorm8(byte_at(a + 2u)));
@@ -5015,9 +5062,9 @@ uint index_of(uint k) {
     if (index_size == 0u) return k;
     if (index_size == 2u) {
         uint a = ibias + 2u * k;
-        return (ib.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu;
+        return (ib[a >> 2] >> ((a & 2u) * 8u)) & 0xFFFFu;
     }
-    return ib.Load(ibias + 4u * k);
+    return ib[(ibias + 4u * k) >> 2];
 }
 float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
     if (transform == 0u) return p;
@@ -5026,17 +5073,17 @@ float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x == 0u) {
-        if (geometry == 0u) outb.Store(0u, geometries);
-        outb.Store(4u + 4u * geometry, first);
-        if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
+        if (geometry == 0u) outb[0] = geometries;
+        outb[1u + geometry] = first;
+        if (geometry + 1u == geometries) outb[2u + geometry] = first + triangles;
     }
     float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
     float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
     if (transform != 0u && id.x < triangles) {
-        r0 = asfloat(tf.Load4(tbias));
-        r1 = asfloat(tf.Load4(tbias + 16u));
-        r2 = asfloat(tf.Load4(tbias + 32u));
+        r0 = tf4(tbias);
+        r1 = tf4(tbias + 16u);
+        r2 = tf4(tbias + 32u);
     }
     uint area = 4u * (geometries + 2u);
     for (uint t = id.x; t < triangles; t += threads) {
@@ -5044,9 +5091,9 @@ void main(uint3 id : SV_DispatchThreadID) {
         float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
         float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
         uint at = area + 36u * (first + t);
-        outb.Store3(at, asuint(p0));
-        outb.Store3(at + 12u, asuint(p1));
-        outb.Store3(at + 24u, asuint(p2));
+        put3(at, p0);
+        put3(at + 12u, p1);
+        put3(at + 24u, p2);
     }
 }
 ";
@@ -5055,11 +5102,17 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// `dest` of u0, the threads stepping by `threads`.
 const COPY: &str = r"
 cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
-RWByteAddressBuffer pool : register(u0);
+RWStructuredBuffer<uint> pool : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     for (uint q = id.x; q < quads; q += threads) {
-        pool.Store4(dest + 16u * q, pool.Load4(source + 16u * q));
+        uint s = (source >> 2) + 4u * q;
+        uint d = (dest >> 2) + 4u * q;
+        uint4 w = uint4(pool[s], pool[s + 1u], pool[s + 2u], pool[s + 3u]);
+        pool[d] = w.x;
+        pool[d + 1u] = w.y;
+        pool[d + 2u] = w.z;
+        pool[d + 3u] = w.w;
     }
 }
 ";
@@ -6176,6 +6229,35 @@ mod live_parts_tests {
 }
 
 #[cfg(test)]
+mod pass_source_tests {
+    use super::{COPY, DECODE, INSTANCES, POSITIONS, TRIANGLES, compile_pass};
+
+    const PASSES: [(&str, &str); 5] =
+        [("DECODE", DECODE), ("POSITIONS", POSITIONS), ("INSTANCES", INSTANCES), ("TRIANGLES", TRIANGLES), ("COPY", COPY)];
+
+    /// No pass may use a byte-address buffer, whichever compiler runs the tests: Microsoft's
+    /// takes them, but under Wine `D3DCompile` is vkd3d-shader's, which has no
+    /// `ByteAddressBuffer` methods, and host ray tracing stayed off there (larp-amd issue 898).
+    #[test]
+    fn no_pass_uses_byte_address_buffers() {
+        for (name, source) in PASSES {
+            assert!(!source.contains("ByteAddressBuffer"), "{name} uses a byte-address buffer");
+        }
+    }
+
+    /// Every pass compiles with the `D3DCompile` this process links: under Wine without a native
+    /// `d3dcompiler_47`, vkd3d-shader's.
+    #[test]
+    fn every_pass_compiles_with_d3dcompile() {
+        let failed: Vec<String> = PASSES
+            .into_iter()
+            .filter_map(|(name, source)| compile_pass(source).err().map(|e| format!("{name}: {e}")))
+            .collect();
+        assert!(failed.is_empty(), "passes that do not compile:\n{}", failed.join("\n"));
+    }
+}
+
+#[cfg(test)]
 mod meshlet_bounds_tests {
     #[test]
     fn decode_and_positions_shaders_compile() {
@@ -6536,8 +6618,8 @@ mod triangles_shader_tests {
         let loop_pos = TRIANGLES.find("for (uint t = id.x;").expect("triangle loop present");
         let (before_loop, in_loop) = TRIANGLES.split_at(loop_pos);
         assert!(before_loop.contains("if (transform != 0u && id.x < triangles)"));
-        assert_eq!(before_loop.matches("tf.Load4(").count(), 3);
-        assert_eq!(in_loop.matches("tf.Load4(").count(), 0);
+        assert_eq!(before_loop.matches("= tf4(").count(), 3);
+        assert_eq!(in_loop.matches("tf4(").count(), 0);
 
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
