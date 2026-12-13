@@ -970,10 +970,17 @@ function Show-Play {
     # the head: what a start would run with
     $up = if ((Real 'settings:upscaler') -eq 'off') { 'the game''s own upscaler' } else { ((Real 'settings:upscaler') -replace '^default$', 'auto').ToUpper() + ' ' + (Show-Name $rowsById['settings:upscaler_mode'] (Real 'settings:upscaler_mode')) }
     $fg = if ((Real 'settings:frame_generation') -eq 'off') { 'no frame generation' } else { 'frame generation ' + (Real 'settings:frame_generation') }
+    if ($values['launcher:exp_mvfg'] -in '2','3','4') { $fg = "MVFG $($values['launcher:exp_mvfg'])x" }
     $lineText = @($(if ($values['state:console'] -eq 's') { 'Series S' } else { 'Series X' }), (Show-Name $rowsById['settings:resolution'] (Real 'settings:resolution')), $up, "cap $(Real 'settings:frame_rate') fps", $fg) -join $dot
     $left = New-Object Windows.Controls.StackPanel
     [void]$left.Children.Add((Text $(if ($found) { 'Ready' } else { 'Choose the game''s folder' }) 26 $null 'SemiBold'))
     [void]$left.Children.Add((Text $lineText 14 $muted))
+    $testing = @($expRows | Where-Object { $values[(Row-Id $_)] -ne 'off' } | ForEach-Object { '#' + $expPRs[$_.k] })
+    if ($testing.Count) {
+        $badge = Text ("Experimental  " + ($testing -join $dot)) 13 $accent 'Medium'
+        $badge.Margin = '0,5,0,0'
+        [void]$left.Children.Add($badge)
+    }
     $go = Btn 'Play' $null { Start-Game }; $go.Background = $accent; $go.BorderBrush = $accent; $go.Foreground = Brush '#171124'; $go.FontWeight = 'SemiBold'; $go.FontSize = 17; $go.MinHeight = 52; $go.Padding = '48,0'
     $headRow = Frame-Row $left $go '0,22,0,18'; $headRow.BorderThickness = 0; [void]$c.Children.Add($headRow)
     if (-not $found -or $script:showFirst) {
