@@ -136,6 +136,8 @@ pub fn run(
         // The key caps name the keys the player bound (the LarpCity input layer's `controls.ini`).
         if larp_hle::modules::gameinput::mouse::mnk_enabled() {
             larp_game::prompts::use_bound_keys(larp_hle::modules::gameinput::mouse::bound_keys());
+            // On the game's menus the menu keys (Esc back, Q / E tabs).
+            larp_game::prompts::use_menu_keys(larp_hle::modules::gameinput::mouse::menu_bound_keys());
         }
         let style = match env_lc.as_deref() {
             Some("xbox") => None,
@@ -153,11 +155,21 @@ pub fn run(
         use larp_game::prompts::{self, Style};
         let dynamic = matches!(env_lc.as_deref(), Some("last_used" | "auto") | None);
         if let Some(b) = build {
-            let (styles, pick): (Vec<Style>, prompts::hook::Pick) = if dynamic {
+            let (mut styles, pick): (Vec<Style>, prompts::hook::Pick) = if dynamic {
                 prompts::follow_input(style);
                 (vec![Style::KeyCaps, Style::PlayStation], Box::new(prompts::input_style))
             } else {
                 (style.into_iter().collect(), Box::new(move || style))
+            };
+            // Key caps on a menu name the menu keys.
+            let pick: prompts::hook::Pick = if prompts::has_menu_keys() && styles.contains(&Style::KeyCaps) {
+                styles.push(Style::KeyCapsMenu);
+                Box::new(move || match pick() {
+                    Some(Style::KeyCaps) if larp_hle::vehicle::on_game_menu() => Some(Style::KeyCapsMenu),
+                    other => other,
+                })
+            } else {
+                pick
             };
             if !styles.is_empty() {
                 match unsafe { prompts::hook::install(&image, b.key_prompts, styles, pick) } {
@@ -244,6 +256,9 @@ options: {}
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    if std::env::var("LARP_NATIVE_SETTINGS").as_deref() == Ok("1") {
+        crate::display_menu::install(&hash, image.base());
+    }
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::camera_turn_limit(&hash, image.base());
     crate::hooks::camera_vignettes(&hash, image.base());
@@ -262,6 +277,12 @@ options: {}
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
+    // The mouse on the menus' items (`larp_hle::menupointer`, after Nicolas Ferreira's
+    // larpcity/larp#2371..#2377, #2379), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    if std::env::var("LARP_MENU_POINTER").as_deref() == Ok("1") {
+        unsafe { larp_hle::menupointer::install(image.base()) };
+    }
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };

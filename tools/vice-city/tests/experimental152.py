@@ -100,7 +100,7 @@ def check_mode(root, trainer):
         check('saved; changed now: 0' in result, f'Could not save {test}')
 
     def route(*args, weather=False, audio=None, graphics=False, layout=False, late=None, log=None):
-        runtime = 'larp-vice.exe' if audio or graphics or layout or log else 'larp.exe'
+        runtime = 'larp-vice.exe'
         if trainer and not args:
             runtime = 'larp-trainer-menu.exe'
         apu, dsp, buffer = audio or (None, None, None)

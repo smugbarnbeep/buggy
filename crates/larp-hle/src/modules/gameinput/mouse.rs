@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use super::{
@@ -71,6 +71,11 @@ static MNK_LIVE_ENABLED: AtomicBool = AtomicBool::new(true);
 static REBIND_CAPTURING: AtomicBool = AtomicBool::new(false);
 static REBIND_MOUSE_VK: AtomicU8 = AtomicU8::new(0);
 static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
+
+/// Invalidates cached prompt keys on initial load and every live controls edit.
+pub(super) fn bindings_revision() -> u64 {
+    CONFIG_REV.load(Ordering::Acquire)
+}
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
@@ -287,6 +292,27 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "V",
     },
     ControlMeta {
+        key: "menu_back",
+        aliases: &["menuback"],
+        label: "Menu: back (B)",
+        about: "On the game's menus (the pause menu and its map, the front end): back (presses B). In play the key keeps its own action; a key held when a menu opens or closes keeps its meaning until released.",
+        default_text: "Esc",
+    },
+    ControlMeta {
+        key: "menu_prev_tab",
+        aliases: &["menuprevtab"],
+        label: "Menu: previous tab (LB)",
+        about: "On the game's menus: the previous tab (presses LB). In play the key keeps its own action.",
+        default_text: "Q",
+    },
+    ControlMeta {
+        key: "menu_next_tab",
+        aliases: &["menunexttab"],
+        label: "Menu: next tab (RB)",
+        about: "On the game's menus: the next tab (presses RB). In play the key keeps its own action.",
+        default_text: "E",
+    },
+    ControlMeta {
         key: "dpad_up",
         aliases: &["dpadup"],
         label: "D-pad Up (Phone)",
@@ -367,7 +393,14 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "headlights",
         aliases: &[],
         label: "Headlights (in vehicle)",
-        about: "While driving (keyboard_driving): toggles headlights (presses B; also duck if held). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        about: "While driving, toggles headlights with B on the default layout or X on Pattern 2. Replaces that key's on-foot action in a vehicle.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "vehicle_action",
+        aliases: &[],
+        label: "Vehicle interaction (X)",
+        about: "Pattern 2 with keyboard driving enabled. Sends X in the driver's seat and replaces the key's normal driving action, including lean.",
         default_text: "none",
     },
     ControlMeta {
@@ -543,6 +576,9 @@ struct Bindings {
     right_drag_vks: Vec<u8>,
     /// Pilot-seat keys. None by default.
     flight: FlightBinds,
+    /// Keys that act otherwise on the game's menus ([`menu_keys`]): virtual
+    /// key and the pad button it presses there.
+    menu: Vec<(u8, u32)>,
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -741,13 +777,26 @@ pub(crate) fn decode_controls(bytes: &[u8]) -> String {
 }
 
 fn key_held(keys: &[KeyState], vk: u8) -> bool {
+    keys.iter().any(|k| key_is(k, vk))
+}
+
+/// Whether the held key `k` is the key a binding `vk` names. A key at one of
+/// the letter places (`larp_core::pad::LETTER_POSITIONS`) is the letter a US
+/// layout prints there, whatever the layout prints: on AZERTY the key printed
+/// Q is `A` (move left) and the key printed A is `Q`, so the keys under the
+/// fingers are the same on every layout. Other keys go by what the layout
+/// prints.
+fn key_is(k: &KeyState, vk: u8) -> bool {
+    if let Some(&(_, letter)) = larp_core::pad::LETTER_POSITIONS.iter().find(|(scan, _)| *scan == k.scan_code) {
+        return letter == vk;
+    }
     // `gameinput::host::keys()` intentionally omits generic VK_SHIFT/CONTROL/MENU
     // (0x10..=0x12) and reports left/right virtual keys (0xA0..=0xA5) instead.
     match vk {
-        0x10 => keys.iter().any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1)),
-        0x11 => keys.iter().any(|k| matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3)),
-        0x12 => keys.iter().any(|k| matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5)),
-        _ => keys.iter().any(|k| k.virtual_key == vk),
+        0x10 => matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1),
+        0x11 => matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3),
+        0x12 => matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5),
+        _ => k.virtual_key == vk,
     }
 }
 
@@ -996,6 +1045,14 @@ fn bindings_for_layout(custom: &HashMap<String, String>, pattern2: bool) -> Bind
             fire: optional_keys(&["flight_fire", "flightfire"]),
             gear: optional_keys(&["flight_gear", "flightgear"]),
         },
+        menu: [
+            (&["menu_back", "menuback"][..], 0x1B, B),
+            (&["menu_prev_tab", "menuprevtab"][..], b'Q', LEFT_SHOULDER),
+            (&["menu_next_tab", "menunexttab"][..], b'E', RIGHT_SHOULDER),
+        ]
+        .into_iter()
+        .flat_map(|(names, default, bit)| key_for(names, default).into_iter().filter(|&vk| vk != 0).map(move |vk| (vk, bit)))
+        .collect(),
     }
 }
 
@@ -1045,6 +1102,24 @@ fn save_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = path.with_extension("ini.new");
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path)
+}
+
+/// Retain the exact old file (including comments and encoding) beside the
+/// active profile. Refuse the reset if an existing file cannot be backed up.
+fn backup_controls(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    let mut source = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".pre-reset-{stamp}.bak"));
+    let backup = PathBuf::from(name);
+    let mut out = std::fs::File::create_new(&backup)?;
+    std::io::copy(&mut source, &mut out)?;
+    out.sync_all()?;
+    Ok(Some(backup))
 }
 
 fn sync_atomics(s: &LiveStore) {
@@ -1284,16 +1359,181 @@ fn load_config() -> Arc<Bindings> {
 }
 
 fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
-    let (path, text) = {
-        let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
-        f(&mut guard);
-        guard.bindings = Arc::new(build_bindings(&guard.entries));
-        sync_atomics(&guard);
-        (guard.path.clone(), guard.raw_text.clone())
-    };
-    save_atomic(&path, &text)
-        .map(|()| path)
+    edit_controls(false, f)
+}
+
+fn edit_controls(backup: bool, f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
+    let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    if backup && let Some(path) = backup_controls(&guard.path).map_err(|e| format!("controls backup failed: {e}"))? {
+        tracing::info!("controls: pre-reset backup saved to {}", path.display());
+    }
+    f(&mut guard);
+    guard.bindings = Arc::new(build_bindings(&guard.entries));
+    sync_atomics(&guard);
+    save_atomic(&guard.path, &guard.raw_text)
+        .map(|()| guard.path.clone())
         .map_err(|e| e.to_string())
+}
+
+/// One `controls.ini` key row of the title's own Settings menu (`apps/larp`
+/// `display_menu`), the same rows F10's Controls tab and the launcher edit.
+pub struct BindingRow {
+    /// Its index, for [`binding_key_name`] and [`start_rebind`].
+    pub index: usize,
+    pub label: &'static str,
+    /// The context it is under: `ON FOOT`, `DRIVING`, `FLYING` or `MENUS`.
+    pub group: &'static str,
+}
+
+/// The context a control's row is shown under.
+fn binding_group(key: &str) -> &'static str {
+    if key.starts_with("menu_") {
+        "MENUS"
+    } else if key.starts_with("flight_") {
+        "FLYING"
+    } else if matches!(key, "handbrake" | "horn" | "radio_wheel" | "headlights" | "vehicle_action") {
+        "DRIVING"
+    } else {
+        "ON FOOT"
+    }
+}
+
+/// Every key row of [`CONTROLS`], in its order.
+pub fn binding_rows() -> Vec<BindingRow> {
+    CONTROLS
+        .iter()
+        .enumerate()
+        .map(|(index, m)| BindingRow { index, label: m.label, group: binding_group(m.key) })
+        .collect()
+}
+
+/// The keys a row has now (as F10 names them), or the prompt while it waits for one.
+pub fn binding_key_name(index: usize) -> String {
+    if SETTINGS_REBIND.load(Ordering::Relaxed) == index + 1 {
+        return "press a key (Esc cancels)".to_owned();
+    }
+    CONTROLS.get(index).map(|m| format_binding(m.key)).unwrap_or_default()
+}
+
+/// The next key pressed (once every key is up) becomes row `index`'s; Esc keeps
+/// what it had. The keys drive nothing meanwhile.
+pub fn start_rebind(index: usize) {
+    SETTINGS_REBIND_ARMED.store(false, Ordering::Relaxed);
+    SETTINGS_REBIND.store(index + 1, Ordering::Relaxed);
+    set_capturing_rebind(true);
+}
+
+/// Whether a Settings row waits for its key.
+pub fn rebinding() -> bool {
+    SETTINGS_REBIND.load(Ordering::Relaxed) != 0
+}
+
+/// The native Settings row resets keys only. Keep the player's sensitivity,
+/// inversion, keyboard driving and other non-binding preferences.
+pub fn reset_bindings() {
+    if let Err(e) = edit_controls(true, |s| {
+        apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
+        s.profile = Profile::Classic;
+    }) {
+        tracing::warn!("controls: reset failed: {e}");
+    }
+    BINDINGS_CHANGED.store(true, Ordering::Release);
+}
+
+/// Whether the keys changed since the last call (for the Settings rows' labels).
+pub fn take_bindings_changed() -> bool {
+    BINDINGS_CHANGED.swap(false, Ordering::AcqRel)
+}
+
+/// The Settings row waiting for a key, plus one (0: none).
+static SETTINGS_REBIND: AtomicUsize = AtomicUsize::new(0);
+/// Every key has been up since the wait began (the Enter that began it is not taken).
+static SETTINGS_REBIND_ARMED: AtomicBool = AtomicBool::new(false);
+/// A key was just taken (or Esc cancelled): nothing drives the pad until every key is up.
+static SETTINGS_REBIND_HELD: AtomicBool = AtomicBool::new(false);
+static BINDINGS_CHANGED: AtomicBool = AtomicBool::new(false);
+
+/// While a Settings row waits, the key that comes down takes it; then the keys
+/// do nothing until all are up. `true`: the pad stays idle this poll.
+pub(super) fn take_settings_rebind_key(keys: &[KeyState]) -> bool {
+    let waiting = SETTINGS_REBIND.load(Ordering::Relaxed);
+    if waiting == 0 {
+        if SETTINGS_REBIND_HELD.load(Ordering::Relaxed) {
+            if keys.is_empty() {
+                SETTINGS_REBIND_HELD.store(false, Ordering::Relaxed);
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+    if !SETTINGS_REBIND_ARMED.load(Ordering::Relaxed) {
+        if keys.is_empty() {
+            SETTINGS_REBIND_ARMED.store(true, Ordering::Relaxed);
+        }
+        let _ = take_rebind_mouse_vk();
+        return true;
+    }
+    // A key at a letter place is the US letter there, as the bindings read it.
+    let key = keys.first().map(|k| {
+        larp_core::pad::LETTER_POSITIONS
+            .iter()
+            .find(|(scan, _)| *scan == k.scan_code)
+            .map_or(k.virtual_key, |&(_, letter)| letter)
+    });
+    let Some(vk) = key.or_else(take_rebind_mouse_vk) else {
+        return true;
+    };
+    if vk != 0x1B
+        && let Some(meta) = CONTROLS.get(waiting - 1)
+    {
+        match rebind_swapping(meta.key, vk) {
+            Ok(()) => BINDINGS_CHANGED.store(true, Ordering::Release),
+            Err(e) => tracing::warn!("controls: rebinding {} failed: {e}", meta.key),
+        }
+    }
+    SETTINGS_REBIND.store(0, Ordering::Relaxed);
+    set_capturing_rebind(false);
+    SETTINGS_REBIND_HELD.store(true, Ordering::Relaxed);
+    true
+}
+
+/// The first key is the slot edited in-game. The launcher's other slots stay intact.
+fn primary_key(control_key: &str) -> Option<u8> {
+    let text = binding_text(control_key)?;
+    parse_vk(text.split(',').next()?.trim())
+}
+
+/// The control under `control_key`'s context ([`binding_group`]) that has
+/// `vk` as its primary key, other than `control_key`.
+fn swap_partner(control_key: &str, vk: u8, key_of: impl Fn(&str) -> Option<u8>) -> Option<&'static str> {
+    let group = binding_group(control_key);
+    let vk = normalize_rebind_vk(vk);
+    CONTROLS
+        .iter()
+        .filter(|m| m.key != control_key && binding_group(m.key) == group)
+        .find(|m| key_of(m.key).map(normalize_rebind_vk) == Some(vk))
+        .map(|m| m.key)
+}
+
+/// [`rebind_control`], and the control of the same context that had the key
+/// takes the old one (D onto move left: move right gets A).
+fn rebind_swapping(control_key: &str, vk: u8) -> Result<(), String> {
+    let old = primary_key(control_key);
+    let partner = swap_partner(control_key, vk, primary_key);
+    let meta = CONTROLS.iter().find(|m| m.key == control_key)
+        .ok_or_else(|| format!("unknown control: {control_key}"))?;
+    // Both rows are committed together, even if a swap changes two multi-key rows.
+    mutate_and_save(|s| {
+        set_primary(s, meta, normalize_rebind_vk(vk));
+        if let (Some(other), Some(previous)) = (partner, old)
+            && let Some(other_meta) = CONTROLS.iter().find(|m| m.key == other)
+        {
+            set_primary(s, other_meta, previous);
+        }
+        mark_custom(s);
+    })?;
+    Ok(())
 }
 
 pub(crate) fn controls_path() -> PathBuf {
@@ -1425,19 +1665,39 @@ pub(crate) fn format_binding(control_key: &str) -> String {
     }
 }
 
+fn replace_primary(text: &str, vk: u8) -> String {
+    let mut keys: Vec<u8> = text.split(',').filter_map(|s| parse_vk(s.trim())).collect();
+    if let Some(i) = keys.iter().position(|&old| old == vk) {
+        keys.swap(0, i);
+    } else if keys.is_empty() {
+        keys.push(vk);
+    } else {
+        keys[0] = vk;
+    }
+    keys.into_iter().map(vk_name).collect::<Vec<_>>().join(", ")
+}
+
+fn set_primary(s: &mut LiveStore, meta: &ControlMeta, vk: u8) -> String {
+    let old = std::iter::once(meta.key).chain(meta.aliases.iter().copied())
+        .find_map(|k| s.entries.get(k)).map(String::as_str).unwrap_or(meta.default_text);
+    let value = replace_primary(old, vk);
+    for &alias in meta.aliases {
+        s.entries.remove(alias);
+    }
+    s.entries.insert(meta.key.to_owned(), value.clone());
+    s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &value);
+    value
+}
+
 pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, PathBuf), String> {
     let meta = CONTROLS
         .iter()
         .find(|m| m.key == control_key)
         .ok_or_else(|| format!("unknown control: {control_key}"))?;
     let vk = normalize_rebind_vk(raw_vk);
-    let name = vk_name(vk);
+    let mut name = String::new();
     let path = mutate_and_save(|s| {
-        for &alias in meta.aliases {
-            s.entries.remove(alias);
-        }
-        s.entries.insert(meta.key.to_owned(), name.clone());
-        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &name);
+        name = set_primary(s, meta, vk);
         mark_custom(s);
     })?;
     Ok((name, path))
@@ -1729,7 +1989,7 @@ fn binding_key_names() -> Vec<&'static str> {
         names.push(m.key);
         names.extend(m.aliases.iter().copied());
     }
-    names.extend(["melee", "confirm", "cancel", "pause", "map", "vehicle_action"]);
+    names.extend(["melee", "confirm", "cancel", "pause", "map"]);
     names
 }
 
@@ -1885,7 +2145,7 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
 }
 
 pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
-    mutate_and_save(|s| {
+    edit_controls(true, |s| {
         s.raw_text = default_controls_ini_text(s.keyboard_driving);
         s.entries = parse_ini_text(&s.raw_text);
         s.sens = 1.0;
@@ -1905,6 +2165,32 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
 pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     let cfg = load_config();
     bound_keys_of(&cfg)
+}
+
+/// [`bound_keys`] on the game's menus: a menu key ([`menu_keys`]) first for
+/// the button it presses there, and not for its play action.
+pub fn menu_bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    menu_bound_keys_of(&load_config())
+}
+
+fn menu_bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+    use larp_core::pad::PadControl as C;
+    let mut bound = bound_keys_of(cfg);
+    for (_, keys) in &mut bound {
+        keys.retain(|vk| !cfg.menu.iter().any(|&(menu_vk, _)| menu_vk == *vk));
+    }
+    for &(vk, bit) in cfg.menu.iter().rev() {
+        let control = match bit {
+            B => C::B,
+            LEFT_SHOULDER => C::LeftShoulder,
+            RIGHT_SHOULDER => C::RightShoulder,
+            _ => continue,
+        };
+        if let Some((_, keys)) = bound.iter_mut().find(|(c, _)| *c == control) {
+            keys.insert(0, vk);
+        }
+    }
+    bound
 }
 
 fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
@@ -2196,6 +2482,26 @@ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool
     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
 }
 
+/// The pause/front-end list owns the pointer. The map and F10 own separate
+/// cursor policies, and gameplay must still be able to hide the mouse.
+#[cfg(windows)]
+pub(crate) fn game_menu_cursor() -> bool {
+    mnk_enabled() && super::maps_keys() && crate::menupointer::menu_up()
+}
+
+#[cfg(windows)]
+pub(crate) fn show_menu_arrow() {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    // SAFETY: shared system cursor, called on the window thread. SetCursor
+    // restores a NULL shape without incrementing the ShowCursor counter.
+    unsafe {
+        let arrow = wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW);
+        if !arrow.is_null() && wm::GetCursor() != arrow {
+            wm::SetCursor(arrow);
+        }
+    }
+}
+
 #[cfg(windows)]
 pub fn handle_window_message(
     hwnd: windows_sys::Win32::Foundation::HWND,
@@ -2248,6 +2554,23 @@ pub fn handle_window_message(
             MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
         }
     }
+    // A game menu the menu pointer has (`crate::menupointer`): the mouse is let
+    // go for it (taken back once the menu closes, as after F10) and its
+    // messages go to the pointer; the title still gets them.
+    let pointer_menu = !menu_open && !on_map && super::maps_keys() && crate::menupointer::menu_up();
+    if pointer_menu {
+        if CAPTURED.load(Ordering::Relaxed) {
+            set_capture(hwnd, false);
+            MENU_CAPTURE.store(MENU_CAP_OPEN, Ordering::Relaxed);
+            crate::menupointer::let_go();
+        }
+        crate::menupointer::on_message(hwnd, message, wparam, lparam);
+        // The first move can release camera capture after WM_SETCURSOR, or
+        // arrive without it while dragging. Restore the arrow immediately.
+        if message == wm::WM_MOUSEMOVE && unsafe { wm::GetForegroundWindow() == hwnd } {
+            show_menu_arrow();
+        }
+    }
     if on_map {
         let route = map_route(crate::mapmouse::wheel_only(), message);
         if route.let_go && CAPTURED.load(Ordering::Relaxed) {
@@ -2262,6 +2585,7 @@ pub fn handle_window_message(
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
         && !menu_open
+        && !pointer_menu
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -2270,8 +2594,8 @@ pub fn handle_window_message(
 
     // The prompts follow the device used last (fork pull request 658): the mouse, while it looks. Its
     // buttons and wheel here; its motion where the raw counts are read ([`PromptMotion`]).
-    if CAPTURED.load(Ordering::Relaxed)
-        && matches!(message, wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_MOUSEWHEEL)
+    if (pointer_menu || CAPTURED.load(Ordering::Relaxed))
+        && matches!(message, wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN | wm::WM_MOUSEWHEEL)
     {
         larp_game::prompts::note_input(larp_game::prompts::InputStyle::KeyCaps);
     }
@@ -2301,7 +2625,8 @@ pub fn handle_window_message(
             false
         }
         wm::WM_LBUTTONDOWN => {
-            if menu_open || REBIND_CAPTURING.load(Ordering::Relaxed) {
+            // On a game menu the pointer's click is the menu's, not "capture the mouse".
+            if menu_open || pointer_menu || REBIND_CAPTURING.load(Ordering::Relaxed) {
                 return false;
             }
             if !CAPTURED.load(Ordering::Relaxed) && super::maps_keys() {
@@ -2610,27 +2935,39 @@ fn take_vehicle_x<'a>(
     cfg: &Bindings,
     driving: bool,
     keys: &'a [KeyState],
-    mut mb: u32,
+    mb: u32,
 ) -> (std::borrow::Cow<'a, [KeyState]>, u32, u32) {
-    use std::borrow::Cow;
     let binds = &cfg.vehicle_x_vks;
     if !driving || binds.is_empty() || !any_bound_vk_held(keys, mb, binds) {
-        return (Cow::Borrowed(keys), mb, 0);
+        return (std::borrow::Cow::Borrowed(keys), mb, 0);
+    }
+    let (rest, mb) = without_claimed(keys, mb, binds);
+    (rest, mb, X)
+}
+
+/// Match the same key positions as the detector, including physical letter
+/// positions on non-US layouts and side-specific modifiers.
+fn without_claimed<'a>(
+    keys: &'a [KeyState],
+    mut mb: u32,
+    binds: &[u8],
+) -> (std::borrow::Cow<'a, [KeyState]>, u32) {
+    use std::borrow::Cow;
+    if binds.is_empty() {
+        return (Cow::Borrowed(keys), mb);
     }
     for (vk, bit) in [(1, MB_LEFT), (2, MB_RIGHT), (4, MB_MIDDLE), (5, MB_X1), (6, MB_X2)] {
         if binds.contains(&vk) {
             mb &= !bit;
         }
     }
-    let claimed = |k: &KeyState| {
-        binds.contains(&k.virtual_key) || binds.contains(&normalize_rebind_vk(k.virtual_key))
-    };
+    let claimed = |k: &KeyState| binds.iter().any(|&vk| key_is(k, vk));
     let rest = if keys.iter().any(claimed) {
         Cow::Owned(keys.iter().copied().filter(|k| !claimed(k)).collect())
     } else {
         Cow::Borrowed(keys)
     };
-    (rest, mb, X)
+    (rest, mb)
 }
 
 fn eval_buttons(
@@ -2878,6 +3215,47 @@ fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
 }
 
+/// Each held menu key's binding and whether it went down on a menu: a key
+/// keeps that meaning until it is released ([`menu_keys`]).
+static MENU_LATCH: Mutex<Vec<(u8, bool)>> = Mutex::new(Vec::new());
+
+/// Whether one of the game's menus is open for the keys (the pause menu and
+/// its map, the front end), not the F10 overlay.
+fn game_menu_open() -> bool {
+    !crate::settings::is_open() && crate::vehicle::on_game_menu()
+}
+
+/// The pad buttons the menu keys press now, and the keys they take from
+/// their play bindings. A key that went down on a menu is its menu action
+/// there, and nothing after the menu closes until it is let go (so the Esc
+/// that closes the pause menu does not also open it again); a key that went
+/// down in play keeps its play action on a menu until it is let go (the Esc
+/// that opens the pause menu does not also back out of it).
+fn menu_keys(cfg: &Bindings, keys: &[KeyState], mb: u32, on_menu: bool, latch: &mut Vec<(u8, bool)>) -> (u32, Vec<u8>) {
+    latch.retain(|&(vk, _)| bound_vk_held(keys, mb, vk) && cfg.menu.iter().any(|&(bound, _)| bound == vk));
+    let mut buttons = 0;
+    let mut taken = Vec::new();
+    for &(vk, bit) in &cfg.menu {
+        if !bound_vk_held(keys, mb, vk) {
+            continue;
+        }
+        let went_down_on_menu = match latch.iter().find(|(held, _)| *held == vk) {
+            Some(&(_, menu)) => menu,
+            None => {
+                latch.push((vk, on_menu));
+                on_menu
+            }
+        };
+        if went_down_on_menu {
+            taken.push(vk);
+            if on_menu {
+                buttons |= bit;
+            }
+        }
+    }
+    (buttons, taken)
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -2889,11 +3267,20 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
-    let mb = if captured {
-        MOUSE_BUTTONS.load(Ordering::Relaxed)
-    } else {
-        0
+    let menu_open = game_menu_open();
+    let held = MOUSE_BUTTONS.load(Ordering::Relaxed);
+    let mb = if captured { held } else { 0 };
+    // The menu keys first: what they take is not also their play action.
+    let (menu_buttons, taken) = {
+        let mut latch = MENU_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+        // The pointer releases capture. Keep menu-bound side buttons active while
+        // it is the owner, but never send uncaptured mouse buttons to gameplay.
+        let menu_mb = if menu_open && crate::menupointer::menu_up() { held } else { mb };
+        menu_keys(&cfg, keys, menu_mb, menu_open, &mut latch)
     };
+    let (play_keys, mb) = without_claimed(keys, mb, &taken);
+    let keys = play_keys.as_ref();
+
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
     let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
@@ -2936,6 +3323,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         vehicle_buttons | eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
+
+    buttons |= menu_buttons;
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     if wheel > 0 {
@@ -3117,6 +3506,140 @@ mod tests {
             virtual_key: vk,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn menu_keys_act_on_menus_and_keep_their_meaning_while_held() {
+        let cfg = build_bindings(&HashMap::new());
+        let mut latch = Vec::new();
+        let esc = [ks(0x1B)];
+        // Esc that opened the pause menu stays Start while held there.
+        assert_eq!(menu_keys(&cfg, &esc, 0, false, &mut latch), (0, vec![]));
+        assert_eq!(menu_keys(&cfg, &esc, 0, true, &mut latch), (0, vec![]));
+        // Let go, then pressed on the menu: back.
+        assert_eq!(menu_keys(&cfg, &[], 0, true, &mut latch), (0, vec![]));
+        assert_eq!(menu_keys(&cfg, &esc, 0, true, &mut latch), (B, vec![0x1B]));
+        // The menu closed while it is held: nothing (not Start again) until let go.
+        assert_eq!(menu_keys(&cfg, &esc, 0, false, &mut latch), (0, vec![0x1B]));
+        assert_eq!(menu_keys(&cfg, &[], 0, false, &mut latch), (0, vec![]));
+        assert!(latch.is_empty());
+        // Q and E are the tabs on a menu; in play they keep their own actions.
+        assert_eq!(menu_keys(&cfg, &[ks(b'Q'), ks(b'E')], 0, true, &mut latch), (LEFT_SHOULDER | RIGHT_SHOULDER, vec![b'Q', b'E']));
+        assert_eq!(menu_keys(&cfg, &[], 0, false, &mut latch), (0, vec![]));
+        assert_eq!(menu_keys(&cfg, &[ks(b'Q')], 0, false, &mut latch), (0, vec![]));
+    }
+
+    #[test]
+    fn letters_at_their_places_match_by_place() {
+        let key = |scan_code, vk: u8| KeyState { scan_code, virtual_key: vk, ..Default::default() };
+        // AZERTY: printed Q at the US A place, printed A at the US Q place, Z at the US W place.
+        assert!(key_is(&key(0x1E, b'Q'), b'A'));
+        assert!(!key_is(&key(0x1E, b'Q'), b'Q'));
+        assert!(key_is(&key(0x10, b'A'), b'Q'));
+        assert!(key_is(&key(0x11, b'Z'), b'W'));
+        // A letter outside the places goes by what the layout prints (AZERTY M);
+        // Shift either side; a key without a scan code by its virtual key.
+        assert!(key_is(&key(0x27, b'M'), b'M'));
+        assert!(key_is(&key(0x2A, 0xA0), 0x10));
+        assert!(key_is(&key(0, b'Q'), b'Q'));
+    }
+
+    #[test]
+    fn menu_prompts_name_the_menu_keys() {
+        use larp_core::pad::PadControl as C;
+        let cfg = build_bindings(&HashMap::new());
+        let menu = menu_bound_keys_of(&cfg);
+        assert_eq!(keys_of(&menu, C::B)[0], 0x1B, "Esc is back");
+        assert_eq!(keys_of(&menu, C::LeftShoulder)[0], b'Q');
+        assert_eq!(keys_of(&menu, C::RightShoulder)[0], b'E');
+        assert!(!keys_of(&menu, C::Menu).contains(&0x1B), "Esc is not Start on a menu");
+        assert!(!keys_of(&menu, C::Right).contains(&b'E'), "E is not interact on a menu");
+        // In play they keep their own.
+        assert!(keys_of(&bound_keys_of(&cfg), C::Menu).contains(&0x1B));
+    }
+
+    #[test]
+    fn settings_rows_cover_every_control_in_its_context() {
+        let rows = binding_rows();
+        assert_eq!(rows.len(), CONTROLS.len());
+        let group = |key: &str| rows[CONTROLS.iter().position(|m| m.key == key).unwrap()].group;
+        assert_eq!(group("move_left"), "ON FOOT");
+        assert_eq!(group("handbrake"), "DRIVING");
+        assert_eq!(group("vehicle_action"), "DRIVING");
+        assert_eq!(group("flight_gear"), "FLYING");
+        assert_eq!(group("menu_back"), "MENUS");
+    }
+
+    #[test]
+    fn rebinding_the_first_flight_key_keeps_the_numpad_alternate() {
+        assert_eq!(replace_primary("DOWN, NUM8", b'U'), "U, Num8");
+        assert_eq!(replace_primary("DOWN, NUM8", 0x68), "Num8, Down");
+        assert_eq!(replace_primary("none", 0x05), "Mouse4");
+        assert_eq!(replace_primary("Shift, Mouse4, Mouse5", b'Z'), "Z, Mouse4, Mouse5");
+    }
+
+    #[test]
+    fn controls_backup_preserves_exact_bytes_before_reset() {
+        let path = std::env::temp_dir().join(format!("larp-{}-backup-controls.ini", std::process::id()));
+        std::fs::File::create_new(&path).unwrap();
+        let original = b"\xef\xbb\xbf# test\r\nprofile = custom\r\nvehicle_action = Shift\r\n";
+        std::fs::write(&path, original).unwrap();
+        let saved = backup_controls(&path).unwrap().unwrap();
+        std::fs::write(&path, "profile=classic\n").unwrap();
+        assert_eq!(std::fs::read(&saved).unwrap(), original);
+        std::fs::remove_file(saved).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(backup_controls(&path).unwrap().is_none());
+    }
+
+    #[test]
+    fn menu_actions_consume_keys_before_pattern2_and_preserve_unrelated_keys() {
+        let cfg = bindings_for_layout(&parse_ini_text(
+            "vehicle_action=Q, Mouse4\nmenu_prev_tab=Q\nmenu_next_tab=Mouse4\n",
+        ), true);
+        let keys = [
+            KeyState { scan_code: 0x10, virtual_key: b'A', ..Default::default() }, // AZERTY Q position
+            KeyState { scan_code: 0x1e, virtual_key: b'Q', ..Default::default() }, // AZERTY A position
+        ];
+        let mb = MB_X1 | MB_X2;
+        let (pressed, taken) = menu_keys(&cfg, &keys, mb, true, &mut Vec::new());
+        assert_eq!(pressed, LEFT_SHOULDER | RIGHT_SHOULDER);
+        let (remaining, mouse) = without_claimed(&keys, mb, &taken);
+        assert_eq!(remaining.len(), 1);
+        assert!(key_held(&remaining, b'A'));
+        assert_eq!(mouse, MB_X2);
+        assert_eq!(take_vehicle_x(&cfg, true, &remaining, mouse).2, 0);
+        let (remaining, mouse, pressed) = take_vehicle_x(&cfg, true, &keys, mb);
+        assert_eq!((mouse, pressed), (MB_X2, X));
+        assert_eq!(remaining.len(), 1);
+        assert!(key_held(&remaining, b'A'));
+    }
+
+    #[test]
+    fn a_key_taken_from_a_row_of_the_same_context_swaps() {
+        let key_of = |k: &str| match k {
+            "move_left" => Some(b'A'),
+            "move_right" => Some(b'D'),
+            "menu_next_tab" => Some(b'E'),
+            "interact" => Some(b'E'),
+            "sprint" => Some(0x10),
+            _ => None,
+        };
+        assert_eq!(swap_partner("move_left", b'D', key_of), Some("move_right"));
+        // Another context keeps its key (E stays the next tab on menus).
+        assert_eq!(swap_partner("jump", b'E', key_of), Some("interact"));
+        assert_eq!(swap_partner("menu_prev_tab", b'D', key_of), None);
+        // Left Shift is the Shift binding.
+        assert_eq!(swap_partner("jump", 0xA0, key_of), Some("sprint"));
+    }
+
+    #[test]
+    fn menu_keys_follow_controls_ini() {
+        let mut custom = HashMap::new();
+        custom.insert("menu_back".to_owned(), "BACKSPACE".to_owned());
+        custom.insert("menu_next_tab".to_owned(), "none".to_owned());
+        let cfg = build_bindings(&custom);
+        assert_eq!(cfg.menu, vec![(0x08, B), (b'Q', LEFT_SHOULDER)]);
     }
 
     #[test]
@@ -3605,6 +4128,7 @@ mod tests {
             left_drag_vks: Vec::new(),
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),
+            menu: vec![(0x1B, B), (b'Q', LEFT_SHOULDER), (b'E', RIGHT_SHOULDER)],
         }
     }
 

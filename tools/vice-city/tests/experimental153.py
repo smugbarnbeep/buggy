@@ -26,6 +26,8 @@ ROUTE = r"""
     shaders = $env:LARP_SHADER_REPLACE
     dred = $env:LARP_D3D12_DRED
     audio = $env:LARP_AUDIO_OFFLOAD
+    pointer = $env:LARP_MENU_POINTER
+    settings = $env:LARP_NATIVE_SETTINGS
 } | ConvertTo-Json -Compress
 """
 
@@ -75,11 +77,13 @@ def check_mode(root, trainer, stock_files):
         result = powershell(root, launcher, '-NoStart', '-Shot', 'unused.png', '-TestSet', settings)
         check('saved; changed now: 0' in result, f'Could not save {settings}')
 
-    def route(*args, guard=False, dred=True, audio=False):
+    def route(*args, guard=False, dred=True, audio=False, pointer=False, settings=False):
         actual = json.loads(powershell(root, probe, *args).splitlines()[-1])
-        runtime = 'larp-vice.exe' if audio else 'larp.exe'
+        runtime = 'larp-vice.exe'
         if trainer and not args:
             runtime = 'larp-trainer-menu.exe'
+        check(actual['pointer'] == str(int(pointer)), f'Unexpected menu pointer setting in {actual}')
+        check(actual['settings'] == str(int(settings)), f'Unexpected native settings in {actual}')
         check(actual['runtime'] == runtime, f'Wrong runtime in {actual}')
         check(actual['dred'] == ('1' if dred else None), f'Wrong crash diagnostics in {actual}')
         check(actual['audio'] == ('1' if audio else None), f'Wrong audio mode in {actual}')
@@ -105,10 +109,16 @@ def check_mode(root, trainer, stock_files):
 
     original = options.read_bytes()
     route()
+    save('launcher:exp_menu_pointer=on')
+    route(pointer=True)
+    save('launcher:exp_menu_pointer=off;launcher:exp_native_settings=on')
+    route(settings=True)
+    save('launcher:exp_menu_pointer=on')
+    route(pointer=True, settings=True)
     save('launcher:exp_ray_guard=on')
-    route(guard=True)
-    route('-PrepareShaders', guard=True)
-    route('-BenchRuns', '1', '-BenchRoute', '1', guard=True)
+    route(guard=True, pointer=True, settings=True)
+    route('-PrepareShaders', guard=True, pointer=True, settings=True)
+    route('-BenchRuns', '1', '-BenchRoute', '1', guard=True, pointer=True, settings=True)
     result = powershell(root, reset, '-Launcher', launcher.name)
     check('PASS WPF ray guard reset' in result, result)
     route()

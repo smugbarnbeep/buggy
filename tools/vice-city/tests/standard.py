@@ -85,8 +85,7 @@ def check_routes(root):
 
     def route(layout=None, speed=None, aim=None, hdr=None, white=None, threads="max",
               *, windows=None, indirect=None, pacing=None, mvfg=None, wait=None):
-        vice = any((layout, speed, aim, windows, indirect, pacing, mvfg))
-        runtime = "larp-vice.exe" if vice else "larp.exe"
+        runtime = "larp-vice.exe"
         expected = dict(runtime=runtime, layout=layout, speed=speed, aim=aim, hdr=hdr,
                         white=white, threads=threads, windows=windows, indirect=indirect,
                         pacing=pacing, mvfg=mvfg, wait=wait)

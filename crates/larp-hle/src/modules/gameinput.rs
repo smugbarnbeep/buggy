@@ -332,13 +332,21 @@ struct Packets {
 }
 
 impl Packets {
+    /// Native PlayStation HID has no XInput/SDL packet number. Track its
+    /// prompt edges separately from packet statistics, using the same input
+    /// thresholds as the other backends. Sample even while unfocused so a
+    /// held button doesn't steal the prompts on returning to the window.
+    fn prompt_activity(&mut self, slot: usize, pad: &PadState, focused: impl FnOnce() -> bool) -> bool {
+        let previous = std::mem::replace(&mut self.prompt_previous[slot], *pad);
+        prompt_input::pad_activity(&previous, pad) && focused()
+    }
+
     /// A read of `slot`: its packet number (a count of the host state's
     /// changes), what is down (in [`Packets::down`]'s layout), its state.
     fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState, style: larp_game::prompts::InputStyle) {
-        if prompt_input::pad_activity(&self.prompt_previous[slot], pad) && host::focused() {
+        if self.prompt_activity(slot, pad, host::focused) {
             larp_game::prompts::note_input(style);
         }
-        self.prompt_previous[slot] = *pad;
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
@@ -372,6 +380,29 @@ impl Packets {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn native_pad_prompts_follow_focused_edges_without_creating_packets() {
+    let mut packets = Packets::default();
+    let idle = PadState::default();
+    let press = PadState { buttons: Y, ..idle };
+    let drift = PadState { left_x: 0.1, ..idle };
+    assert!(!packets.prompt_activity(0, &drift, || true));
+    assert!(packets.prompt_activity(0, &press, || true));
+    // A keyboard press while the button is down must win until a new input.
+    assert!(!packets.prompt_activity(0, &press, || true));
+    assert!(!packets.prompt_activity(0, &idle, || true));
+    assert!(!packets.prompt_activity(0, &press, || false));
+    assert!(!packets.prompt_activity(0, &press, || true));
+    assert!(packets.prompt_activity(1, &press, || true));
+    packets.gone(0);
+    assert!(packets.prompt_activity(0, &press, || true));
+    assert!(!packets.prompt_activity(1, &press, || true));
+    assert!(packets.prompt_activity(0, &PadState { left_x: 0.8, ..idle }, || true));
+    assert_eq!(packets.packet, [None; PADS]);
+    assert_eq!(packets.down, [0; PADS]);
+}
+
 /// One key held down: scan code (0xE0xx when extended), character, key.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -383,6 +414,16 @@ struct KeyState {
 }
 
 const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28);
+
+impl KeyState {
+    /// Keep prompt detection and the F10 key picker in sync with mouse::key_is.
+    fn binding_key(&self) -> u8 {
+        larp_core::pad::LETTER_POSITIONS
+            .iter()
+            .find(|(scan, _)| *scan == self.scan_code)
+            .map_or(self.virtual_key, |&(_, letter)| letter)
+    }
+}
 
 /// The host's input.
 trait Source: Send {
@@ -399,6 +440,10 @@ trait Source: Send {
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
 fn fallback(keys: &[KeyState]) -> PadState {
+    // A key row of the title's Settings waits for its key (`mouse::start_rebind`).
+    if mouse::take_settings_rebind_key(keys) {
+        return PadState::default();
+    }
     if mouse::mnk_enabled() {
         return mouse::mnk_pad(keys);
     }
@@ -553,7 +598,10 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
             }
         }
     }
-    let raw_vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+    // A letter at one of the letter places is the US letter there (as the
+    // bindings read it, `mouse::key_is`), so F10 records the key a rebind
+    // will match on any layout.
+    let raw_vks: Vec<u8> = keys.iter().map(KeyState::binding_key).collect();
     let pad_buttons = pads.iter().flatten().fold(0u32, |all, p| all | p.buttons);
     (held, pad_buttons, raw_vks)
 }
@@ -1811,17 +1859,21 @@ mod host {
     /// Native PlayStation HID pad IDs currently assigned to each slot.
     static PS_SLOT_IDS: [AtomicU64; PADS] = [const { AtomicU64::new(u64::MAX) }; PADS];
 
-    fn ps_slot(slot: usize, id: u64) {
-        if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != id {
-            ACTIVITY.gone(slot);
-            PS_SLOT_IDS[slot].store(id, Ordering::Relaxed);
-        }
-    }
-
     #[derive(Default)]
     pub(super) struct Host {
         packets: Packets,
         ps_cache: Vec<(u64, PadState)>,
+    }
+
+    impl Host {
+        fn ps_slot(&mut self, slot: usize, id: u64) {
+            if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != id {
+                // A replacement pad can arrive with the very same button down.
+                self.packets.gone(slot);
+                ACTIVITY.gone(slot);
+                PS_SLOT_IDS[slot].store(id, Ordering::Relaxed);
+            }
+        }
     }
 
     impl Source for Host {
@@ -1853,7 +1905,7 @@ mod host {
                 let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
                 stats::get_state(asked.elapsed(), !failed);
                 if !failed {
-                    ps_slot(slot, u64::MAX);
+                    self.ps_slot(slot, u64::MAX);
                     let down = u32::from(state.Gamepad.wButtons)
                         | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
@@ -1869,11 +1921,14 @@ mod host {
             if let Some((ps_id, ps_pad)) = super::playstation::hid_for_slot(slot, &self.ps_cache, |i| {
                 PS_SLOT_IDS[i].load(Ordering::Relaxed)
             }) {
-                ps_slot(slot, ps_id);
+                self.ps_slot(slot, ps_id);
+                if self.packets.prompt_activity(slot, &ps_pad, focused) {
+                    larp_game::prompts::note_input(larp_game::prompts::InputStyle::PlayStation);
+                }
                 ACTIVITY.observe(slot, &ps_pad, now());
                 return Some(ps_pad);
             }
-            ps_slot(slot, u64::MAX);
+            self.ps_slot(slot, u64::MAX);
             None
         }
 

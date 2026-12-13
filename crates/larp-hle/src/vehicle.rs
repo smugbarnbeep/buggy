@@ -196,6 +196,11 @@ pub fn keyboard_driving() -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
+    // The menus are read on the known build whatever else is on (the keys'
+    // menu bindings, [`on_game_menu`]).
+    if blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+        MENU_BASE.store(base, Ordering::Release);
+    }
     let driving = mouse::keyboard_driving_wanted();
     let ac_mode = mouse::vehicle_auto_center_mode();
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
@@ -339,6 +344,16 @@ unsafe fn hold(ac: u64, h: f32, p: f32) {
         reset_spring(a.add(0x9c), p);
         a.add(0x178).cast::<f32>().write_unaligned(0.0);
     }
+}
+
+/// The image for [`on_game_menu`] on the known build (0: another build).
+static MENU_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the title shows one of its menus rather than play: the front end,
+/// a pause (the pause menu, its map), or no player yet. `false` on another build.
+pub fn on_game_menu() -> bool {
+    let base = MENU_BASE.load(Ordering::Acquire);
+    base != 0 && !in_play(base)
 }
 
 /// The title is in play: no front end, pause or map, and a local player.

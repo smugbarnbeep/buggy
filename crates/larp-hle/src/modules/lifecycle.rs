@@ -315,6 +315,19 @@ fn idle_cursor(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> bool
     if !timer && !over_picture {
         return false;
     }
+    // The title can select a NULL shape, and our idle timer normally hides
+    // it after three seconds. Let the menu own the client-area cursor until
+    // it closes. Leave resize handles, the title bar and other apps alone.
+    if super::gameinput::mouse::game_menu_cursor()
+        && unsafe { wm::GetForegroundWindow() == hwnd }
+    {
+        HIDDEN.store(false, Ordering::Relaxed);
+        MOVED.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
+        if over_picture {
+            super::gameinput::mouse::show_menu_arrow();
+        }
+        return true;
+    }
     let idle = cursor_idle_ms();
     if idle == 0 {
         return timer;

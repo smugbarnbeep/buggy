@@ -1,6 +1,6 @@
 //! Physical-input detection for experimental last-used prompt selection.
 use super::{KeyState, PadState};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 fn axis_activity(before: f32, now: f32, deadzone: f32) -> bool {
     now.is_finite() && before.is_finite() && now.abs() > deadzone
@@ -17,38 +17,78 @@ pub(super) fn pad_activity(before: &PadState, now: &PadState) -> bool {
         ].into_iter().any(|(before, now)| axis_activity(before, now, 0.25))
 }
 
+struct KeyEdges {
+    revision: Option<u64>,
+    bound: [bool; 256],
+    held: [bool; 256],
+}
+
+impl KeyEdges {
+    const fn new() -> Self {
+        Self { revision: None, bound: [false; 256], held: [false; 256] }
+    }
+
+    fn pressed(&mut self, keys: &[KeyState], revision: u64, mnk: bool, bindings: impl FnOnce() -> Vec<u8>) -> bool {
+        // F10 and Settings can change both menu and gameplay keys at runtime.
+        // Keep the edge history across edits so a held key isn't a new press.
+        if self.revision != Some(revision) {
+            self.bound.fill(false);
+            for vk in bindings() {
+                self.bound[usize::from(vk)] = true;
+            }
+            self.revision = Some(revision);
+        }
+        let mut current = [false; 256];
+        let mut pressed = false;
+        for key in keys {
+            let i = usize::from(key.virtual_key);
+            current[i] = true;
+            if self.held[i] { continue; }
+            let vk = if mnk { key.binding_key() } else { key.virtual_key };
+            let generic = match vk { 0xA0 | 0xA1 => 0x10, 0xA2 | 0xA3 => 0x11, 0xA4 | 0xA5 => 0x12, _ => vk };
+            pressed |= self.bound[usize::from(vk)] || self.bound[usize::from(generic)];
+        }
+        self.held = current;
+        pressed
+    }
+}
+
 pub(super) fn keys(keys: &[KeyState]) {
     if !larp_game::prompts::follows_input() { return; }
-    static BOUND: OnceLock<Vec<u8>> = OnceLock::new();
-    static HELD: Mutex<[bool; 256]> = Mutex::new([false; 256]);
-    let bound = BOUND.get_or_init(|| {
-        // The keys the player bound (the LarpCity input layer's `controls.ini`), while mouse and keyboard is on.
-        let mut keys: Vec<u8> = if super::mouse::mnk_enabled() {
-            super::mouse::bound_keys().into_iter().flat_map(|(_, keys)| keys).collect()
-        } else {
-            Vec::new()
-        };
+    static EDGES: Mutex<KeyEdges> = Mutex::new(KeyEdges::new());
+    let mnk = super::mouse::mnk_enabled();
+    let revision = super::mouse::bindings_revision();
+    let pressed = EDGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).pressed(keys, revision, mnk, || {
+        let mut keys = b"WASDIJKLZC".to_vec();
         keys.extend(super::FALLBACK_BUTTONS.iter().map(|(key, _)| *key));
-        keys.extend_from_slice(b"WASDIJKLZC");
-        // Mouse clicks and wheel events are tracked separately in Raw Input.
+        if mnk {
+            for (_, group) in super::mouse::bound_keys().into_iter().chain(super::mouse::menu_bound_keys()) {
+                keys.extend(group);
+            }
+        }
         keys
     });
-    let mut held = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut current = [false; 256];
-    for key in keys {
-        let vk = key.virtual_key;
-        let generic = match vk { 0xA0 | 0xA1 => 0x10, 0xA2 | 0xA3 => 0x11, 0xA4 | 0xA5 => 0x12, _ => vk };
-        if bound.contains(&vk) || bound.contains(&generic) { current[usize::from(vk)] = true; }
-    }
-    let pressed = current.iter().zip(held.iter()).any(|(&now, &old)| now && !old);
-    *held = current;
-    drop(held);
     if pressed { larp_game::prompts::note_input(larp_game::prompts::InputStyle::KeyCaps); }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_rebinding_updates_prompt_detection_without_repeating_held_keys() {
+        let mut edges = KeyEdges::new();
+        let azerty = [KeyState { scan_code: 0x10, virtual_key: b'A', ..Default::default() }];
+        assert!(edges.pressed(&azerty, 1, true, || vec![b'Q']));
+        assert!(!edges.pressed(&azerty, 2, true, || vec![b'Q', b'M']));
+        assert!(!edges.pressed(&[], 2, true, || unreachable!()));
+        let new_key = [KeyState { virtual_key: b'M', ..Default::default() }];
+        assert!(edges.pressed(&new_key, 2, true, || unreachable!()));
+        assert!(!edges.pressed(&[], 3, true, || vec![b'Q']));
+        assert!(!edges.pressed(&new_key, 3, true, || unreachable!()));
+        assert!(!edges.pressed(&azerty, 4, false, || vec![b'Q']));
+    }
+
     #[test]
     fn drift_release_and_held_controls_do_not_take_prompts_back() {
         let idle = PadState::default();
