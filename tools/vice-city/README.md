@@ -48,8 +48,15 @@ Open **Controls** to edit individual bindings or apply **GTA V PC** or **LARP Cl
 
 The GTA V PC preset enables **Mouse flight**. Pull back to climb, push forward to dive and move sideways to roll. The arrow keys and numpad also control pitch and roll. Use **Save** and restart the game after changing controls.
 
-### Pattern 2 vehicle controls
+### Recover existing bindings
 
+**Controls** shows which local file the launcher uses. It checks `controls.ini` beside `launcher.cmd` first, then `data\7952987A\controls.ini`, then `bin\controls.ini`. An empty file counts as a choice to use defaults. An explicit `CONTROLS_INI` in Advanced switches can override the file the game reads. The editor only saves to the local LARP folder.
+
+- If your controls are in **bin** or **data**, the launcher reads them automatically. The first saved control edit creates a root copy and a timestamped `controls.ini.*.bak` backup of the source. Your original stays in place. Opening the launcher or changing only the vehicle layout leaves control files alone.
+- If an earlier launcher already created a root file, choose **Import from bin** or **Import from data** on the Controls page. Review the changes, then choose **Save** or **Discard**. The import applies the listed bindings and driving and flight modes. It keeps root-only actions such as a separate vehicle interaction key and backs up the old root file when you save.
+- To restore a backup, close the game and launcher, set the current root file aside and copy the desired backup to `controls.ini` beside `launcher.cmd`.
+
+### Pattern 2 vehicle controls
 
 Use this with the game's second control layout. The launcher cannot detect the in-game layout.
 
@@ -85,6 +92,7 @@ From the checkout root, supply a clean unpacked release and the companion built 
 ```powershell
 cargo test --release --locked -p larp-hle --lib modules::gameinput::
 python tools\vice-city\tests\standard.py 'C:\path\to\stock-4.7.3' tools\vice-city\larp-vice.exe
+python tools\vice-city\tests\controls_migration.py 'C:\path\to\stock-4.7.3' tools\vice-city\larp-vice.exe
 ```
 
 ## Credits

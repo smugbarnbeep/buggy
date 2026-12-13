@@ -60,6 +60,8 @@ $state = Join-Path $Root 'launcher.ini'
 $settingsFile = Join-Path $Root 'data\7952987A\settings.ini'
 $gameDirFile = Join-Path $Root 'game-dir.txt'
 $controlsFile = Join-Path $Root 'controls.ini'
+# Same local search order as gameinput/mouse.rs. An empty file is a valid profile.
+$controlPaths = @($controlsFile, (Join-Path $Root 'data\7952987A\controls.ini'), (Join-Path $Root 'bin\controls.ini'))
 $benchDir = Join-Path $Root 'data\benchmark'
 # the routes given with the package, beside larp.exe; one of the data folder with the same number is played in its place
 $givenDir = Join-Path $PSScriptRoot 'benchmark'
@@ -294,6 +296,130 @@ $flightGroup.rows = @([pscustomobject]@{
     src='controls'; k='flight_mouse'; l='Mouse flight'; ph='off'; c=@('off','on'); restart=$true
     a='In the pilot seat, pull back to climb and move sideways to roll. Push forward to dive. Capture the mouse with F6 if needed.'
 }) + @($flightGroup.rows)
+# The first name found wins for a binding. Only collapse aliases for keys the user edits.
+$bindingNames = @{
+    sprint='a','sprint'; jump='x','jump'; reload='b','reload'; enter_vehicle='y','enter_vehicle'
+    weapon_wheel='lb','weapon_wheel'; cover='rb','cover'; crouch='ls','crouch'; look_behind='rs','look_behind'
+    aim_key='lt','aim_key'; shoot_key='rt','shoot_key'; menu='menu','start'; view='view','back','select'
+    right_stick_mouse='rightstickmouse','right_stick_mouse'
+}
+foreach ($key in $classicKeys.Keys) {
+    if ($key -match '^(move|dpad)_(up|down|left|right)$') { $bindingNames[$key] = ($key -replace '_',''),$key }
+    if ($key -like 'flight_*' -and $key -ne 'flight_mouse') { $bindingNames[$key] = $key,($key -replace '_','') }
+}
+function Read-ControlKeys([string[]]$lines) {
+    $keys = @{}
+    foreach ($line in $lines) {
+        $pair = ($line -replace '[;#].*$', '').Trim()
+        if ($pair.StartsWith('[') -or $pair -notmatch '=') { continue }
+        $name, $value = $pair -split '=', 2 | ForEach-Object { $_.Trim() }
+        if ($name -and $value) { $keys[$name.ToLowerInvariant()] = $value }
+    }
+    foreach ($key in $bindingNames.Keys) {
+        foreach ($alias in $bindingNames[$key]) {
+            if ($keys.ContainsKey($alias)) { $keys[$key] = $keys[$alias]; break }
+        }
+    }
+    if ($keys.ContainsKey('keyboard_driving')) {
+        $keys.keyboard_driving = if ($keys.keyboard_driving -in '1','true','on') { '1' } else { '0' }
+    }
+    if ($keys.ContainsKey('flight_mouse')) {
+        $keys.flight_mouse = if ($keys.flight_mouse -in '1','true','on') { 'on' } else { 'off' }
+    }
+    $keys
+}
+function Get-ControlSource {
+    foreach ($path in $controlPaths) {
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            return @{ path=$path; hash=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash }
+        }
+    }
+    @{ path=$null; hash=$null }
+}
+function Format-ControlLines([string[]]$lines, [hashtable]$edited) {
+    $pending = $edited.Clone()
+    $names = @{}
+    foreach ($k in $edited.Keys) {
+        $names[$k] = $k
+        foreach ($alias in $bindingNames[$k]) { $names[$alias] = $k }
+    }
+    # Keep layout, unknown fields and comments on imported or hand-edited files.
+    foreach ($line in $lines) {
+        if ($line -match '^\s*([a-z0-9_]+)\s*=[^;#]*?(\s*[;#].*)?$' -and $names.ContainsKey($Matches[1])) {
+            $key = $names[$Matches[1]]
+            if ($pending.ContainsKey($key)) {
+                "$key = $($pending[$key])$($Matches[2])"
+                $pending.Remove($key)
+            } elseif ($Matches[2]) { $Matches[2].TrimStart() }
+        } else { $line }
+    }
+    # Use the same order as the Controls page, independent of hashtable iteration.
+    $fresh = -not $lines.Count
+    if ($pending.ContainsKey('profile')) {
+        if ($fresh) { '; Profile' }
+        "profile = $($pending.profile)"
+        $pending.Remove('profile')
+    }
+    foreach ($section in $controlsTab.sections) {
+        $header = $true
+        foreach ($row in $section.rows) {
+            if ($row.src -ne 'controls' -or -not $pending.ContainsKey($row.k)) { continue }
+            if ($fresh -and $header) {
+                ''
+                '; ' + ($section.name -replace ' \(several keys.*$', '')
+                $header = $false
+            }
+            "$($row.k) = $($pending[$row.k])"
+            $pending.Remove($row.k)
+        }
+    }
+    foreach ($key in @($pending.Keys | Sort-Object)) { "$key = $($pending[$key])" }
+}
+function Save-ControlKeys([hashtable]$edited) {
+    # Never overwrite a profile created or changed by F10 or another launcher.
+    $current = Get-ControlSource
+    if ($current.path -ne $controlSource.path -or $current.hash -ne $controlSource.hash) {
+        throw 'Your controls changed outside this window. Reopen the launcher to load the latest bindings.'
+    }
+    $path = $current.path
+    $lines = @()
+    if ($path) { $lines = [IO.File]::ReadAllLines($path) }
+    $output = [string[]]@(Format-ControlLines $lines $edited)
+    $temp = "$controlsFile.$([guid]::NewGuid()).tmp"
+    $backup = "$controlsFile.$([DateTime]::Now.ToString('yyyyMMdd-HHmmssfff')).bak"
+    try {
+        [IO.File]::WriteAllLines($temp, $output, $utf8)
+        if ($path -eq $controlsFile) {
+            if ($script:importedKeys) { [IO.File]::Replace($temp,$controlsFile,$backup) }
+            else { [IO.File]::Replace($temp,$controlsFile,[NullString]::Value) }
+        } else {
+            if ($path) { [IO.File]::Copy($path,$backup,$false) }
+            [IO.File]::Move($temp,$controlsFile)
+        }
+    } finally {
+        if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+    }
+    $script:controlSource = Get-ControlSource
+    $script:keySet = Read-ControlKeys $output
+    $script:importedKeys = $false
+}
+function Import-ControlKeys([string]$path) {
+    # Only import named bindings and driving/flight modes, leaving root-only actions alone.
+    $oldKeys = Read-ControlKeys ([IO.File]::ReadAllLines($path))
+    $count = 0
+    foreach ($key in $classicKeys.Keys) {
+        if ($oldKeys.ContainsKey($key) -and $values["controls:$key"] -ne $oldKeys[$key]) {
+            $values["controls:$key"] = $oldKeys[$key]
+            $count++
+        }
+    }
+    if (-not $count) { Say 'No different bindings were found.'; return }
+    $script:importedKeys = $true
+    $script:capture = $null
+    Update-Status
+    $script:showChanges = [bool]((Changed-Ids).Count)
+    Render
+}
 function Select-KeyPreset($preset) {
     $script:applyDriving = $true
     foreach ($key in $preset.Keys) {
@@ -303,7 +429,47 @@ function Select-KeyPreset($preset) {
     Update-Status
     Render
 }
+function Show-ControlSource {
+    $path = $controlSource.path
+    $label = if (!$path) { 'Built-in defaults' } elseif ($path -eq $controlsFile) { 'controls.ini  (LARP folder)' }
+             else { $path.Substring($Root.TrimEnd('\').Length + 1) }
+    $details = New-Object Windows.Controls.StackPanel
+    $buttons = New-Object Windows.Controls.WrapPanel
+    $tip = 'Save changes to create controls.ini in the LARP folder.'
+    if ($path -eq $controlsFile) {
+        $tip = 'Edits are saved here. Restart the game to apply changes.'
+        foreach ($candidate in $controlPaths) {
+            if ($candidate -eq $path -or !(Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+            $folder = if ($candidate -eq $controlPaths[1]) { 'data' } else { 'bin' }
+            $btn = Btn "Import from $folder" $candidate {
+                param($sender,$event)
+                try { Import-ControlKeys $sender.Tag } catch { Say $_.Exception.Message }
+            } -Small
+            $btn.ToolTip = $candidate
+            $btn.Margin = '6,0,0,0'
+            [void]$buttons.Children.Add($btn)
+            $tip = 'Import older bindings to review them. Save backs up the active file. Discard cancels the import.'
+        }
+    } elseif ($path) {
+        $tip = 'Your first control edit saves a copy in the LARP folder and backs up the original. This file stays unchanged.'
+    }
+    if ($values['launcher:advanced'] -match '(?:^|;)\s*(?:LARP_)?CONTROLS_INI\s*=\s*[^;\s]') {
+        $tip = 'Advanced switches specify a separate controls file. The editor only changes the local profile shown here.'
+        $label = "Local profile   $label"
+    } else { $label = "Active controls   $label" }
+    $name = Text $label 15 $accent 'SemiBold'
+    $name.ToolTip = $path
+    [void]$details.Children.Add($name)
+    $hint = Text $tip 13 $muted
+    $hint.Margin = '0,4,0,0'
+    [void]$details.Children.Add($hint)
+    $panel = Frame-Row $details $buttons '16,12'
+    $panel.Background = Brush '#302039'; $panel.BorderBrush = Brush '#5D3357'
+    $panel.BorderThickness = '1'; $panel.CornerRadius = '8'
+    [void]$ui.Content.Children.Add($panel)
+}
 function Show-KeyPresets {
+    Show-ControlSource
     $bar = New-Object Windows.Controls.WrapPanel
     $bar.Margin = '0,14,0,8'
     $apply = Btn 'GTA V PC' $null { Select-KeyPreset $gtaKeys }
@@ -319,18 +485,12 @@ function Show-KeyPresets {
 }
 $opt = Read-Ini $ini '[;#]' $true
 $gameSet = Read-Ini $settingsFile ';'
-$keySet = Read-Ini $controlsFile '[;#]'
+$controlSource = Get-ControlSource
+$keySet = if ($controlSource.path) { Read-ControlKeys ([IO.File]::ReadAllLines($controlSource.path)) } else { @{} }
 # Non-binding options such as keyboard driving and mouse flight alone keep the
 # Classic PC layout. A sparse custom layout uses Modern defaults for missing keys.
 $keyNames = @($data.controlsClassic.PSObject.Properties | ForEach-Object { $_.Name }) + @('vehicle_action','melee')
 $script:keysBound = ($keySet.profile -in 'modern','default','custom') -or [bool]@($keyNames | Where-Object { $keySet.ContainsKey($_) }).Count
-# The runtime accepts aliases for 0 and 1. Keep the original text until the user edits this setting.
-if ($keySet.ContainsKey('keyboard_driving')) {
-    $keySet.keyboard_driving = if ($keySet.keyboard_driving -in '1','true','on') { '1' } else { '0' }
-}
-if ($keySet.ContainsKey('flight_mouse')) {
-    $keySet.flight_mouse = if ($keySet.flight_mouse -in '1','true','on') { 'on' } else { 'off' }
-}
 $mineSet = Read-Launcher
 # the game's own values of its settings (title-values.ini, which the game writes at every start): what
 # "game default" stands for; empty until the game has run once with a build that writes it
@@ -619,7 +779,7 @@ function Check-Update {
     $script = Join-Path $PSScriptRoot 'update.ps1'
     if (-not (Test-Path $script)) { Start-Process $releasesPage; return }
     if (-not (Ask "Release $($u.new) is out$(if ($u.have) { " (you have $($u.have))" }).`nDownload it ($($u.mb) MB) and update this folder?`n`nSettings, saves, shader cache and logs stay. The launcher closes and opens again when it is done; the first start after an update builds the shaders again.")) { return }
-    Save-All
+    if (!(Save-Changes)) { return }
     # the update replaces the program folder, this script's own too: it runs from a copy
     $copy = Join-Path $env:TEMP "larp-update-$(Get-Random).ps1"; Copy-Item -LiteralPath $script -Destination $copy
     $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$copy`"", '-Root', "`"$Root`"", '-Url', "`"$($u.url)`"", '-Tag', "`"$($u.new)`"")
@@ -904,7 +1064,7 @@ function Start-Launch([string[]]$more = @(), [string]$backTo = '') {
     Start-Process powershell -ArgumentList $a -WorkingDirectory $Root -WindowStyle Hidden -PassThru
 }
 function Start-Game([string[]]$more = @(), [string]$backTo = '') {
-    Save-All
+    if (!(Save-Changes)) { return }
     if ($NoStart) { $win.Close(); return }
     if (-not (Game-Found)) { Say 'Choose the game''s folder first (Play page, Game files).'; return }
     [void](Start-Launch $more $backTo)
@@ -1057,7 +1217,7 @@ function Show-Play {
 function Start-Prepare {
     if (-not (Game-Found)) { Say 'Choose the game''s folder first.'; return }
     if (Get-Process larp -ErrorAction SilentlyContinue) { Say 'The game is running: close it first.'; return }
-    Save-All
+    if (!(Save-Changes)) { return }
     if (Test-Path $prepareLog) { Remove-Item $prepareLog -Force -ErrorAction SilentlyContinue }
     $script:preparing = Start-Launch @('-PrepareShaders')
     Queue-Render
@@ -1361,7 +1521,7 @@ function Run-Tool([string]$what) {
             if ($to.TrimEnd('\') -ieq $from.TrimEnd('\')) { return }
             if (@(Get-ChildItem -LiteralPath $to -Force -ErrorAction SilentlyContinue).Count) { Say 'That folder is not empty: pick an empty one.'; return }
             if (-not (Ask "Move the shader cache$(if ($script:sizeText) { " ($($script:sizeText))" }) from`n$from`nto`n$to ?`nA window shows the copying; leave the launcher open until it is done.")) { return }
-            Save-All
+            if (!(Save-Changes)) { return }
             $script:moving = @{ to = $to; proc = (Start-Process robocopy.exe -ArgumentList "`"$from`"", "`"$to`"", '/E', '/MOVE', '/R:1', '/W:1', '/NFL', '/NDL' -PassThru) }
         }
         'logszip' {
@@ -1496,6 +1656,7 @@ function Render([bool]$keep = $false) {
             $rows = @($s.rows | Where-Object { (For-Card $_) -and (("$($t.name) $($_.l) $($_.k) $($_.a) #$($expPRs[$_.k])").ToLowerInvariant().Contains($q) -or ($_.src -eq 'controls' -and (Keys-Of $values[(Row-Id $_)]) -contains $q)) })
             if ($rows.Count) { $hits += [pscustomobject]@{ name = "$($t.name) - $($s.name)"; rows = $rows } }
         } }
+        if (@($hits | Where-Object { $_.rows.src -contains 'controls' }).Count) { Show-ControlSource }
         Show-Rows $hits $q
     } elseif ($script:tab -eq 'Play') { Show-Play }
     elseif ($script:tab -eq 'Benchmark') { Show-Bench }
@@ -1523,16 +1684,21 @@ foreach ($t in $data.tabs) {
     if ($t.group -ne $group) { $group = $t.group; $g = Text $group.ToUpperInvariant() 12 $dim; $g.Margin = '12,18,0,6'; [void]$ui.Nav.Children.Add($g) }
     Add-Nav $t.name
 }
+function Save-Changes {
+    try { Save-All; return $true }
+    catch {
+        if ($Shot -or $TestSet) { throw }
+        Say $_.Exception.Message
+        return $false
+    }
+}
 function Save-All {
     $set = @{}; $o = @{}; $keys = @{}; $mine = @{}
     foreach ($id in @($values.Keys)) {
         if ($values[$id] -eq $orig[$id]) { continue }
         $src, $k = $id -split ':', 2
         switch ($src) { 'settings' { $set[$k] = $values[$id] } 'options' { $o[$k] = $values[$id] } 'controls' { $keys[$k] = $values[$id] } 'launcher' { $mine[$k] = $values[$id] } 'state' { $mine['console'] = $values[$id] } }
-        $orig[$id] = $values[$id]
     }
-    if ($set.Count) { Write-Ini $settingsFile $set '[picture]' }
-    if ($o.Count) { Write-Ini $ini $o }
     if ($keys.Count) {
         # A first binding edit switches the runtime to Custom. Save the whole visible
         # layout then, so every unchanged shortcut and the driving mode stay the same.
@@ -1544,19 +1710,21 @@ function Save-All {
             if ($script:applyDriving -or -not $script:keysBound) {
                 foreach ($name in $classicKeys.Keys) { $keys[$name] = $values["controls:$name"] }
             }
-            $script:keysBound = $true
         }
-        Write-Ini $controlsFile $keys
+        Save-ControlKeys $keys
+        if ($script:applyDriving -or $editedBindings) { $script:keysBound = $true }
         $script:applyDriving = $false
-        $script:keySet = Read-Ini $controlsFile '[;#]'
     }
+    if ($set.Count) { Write-Ini $settingsFile $set '[picture]' }
+    if ($o.Count) { Write-Ini $ini $o }
     if ($mine.Count -or -not (Test-Path $state)) { Write-Launcher $mine }
+    foreach ($id in @($values.Keys)) { $orig[$id] = $values[$id] }
     Update-Status
 }
 $ui.Search.Add_TextChanged({ $ui.SearchHint.Visibility = if ($ui.Search.Text) { 'Collapsed' } else { 'Visible' }; if ($ui.Search.Text -and $script:showChanges) { $script:showChanges = $false; Update-Status }; Render })
 $ui.Status.Add_Click({ $script:showChanges = -not $script:showChanges; Update-Status; Render })
-$ui.Save.Add_Click({ Save-All; Render $true })
-$ui.Discard.Add_Click({ $script:applyDriving = $false; foreach ($id in @($values.Keys)) { $values[$id] = $orig[$id] }; Update-Status; Render $true })
+$ui.Save.Add_Click({ if (Save-Changes) { Render $true } })
+$ui.Discard.Add_Click({ $script:applyDriving = $false; $script:importedKeys = $false; foreach ($id in @($values.Keys)) { $values[$id] = $orig[$id] }; Update-Status; Render $true })
 $ui.Play.Add_Click({ Start-Game })
 Render; Update-Status
 if ($TestUpdate) { $u = Find-Update; if ($u -is [string]) { $u } else { "offer: $($u.new) (have $($u.have)), $($u.mb) MB, sha $($u.sha), $($u.url)" }; return }
