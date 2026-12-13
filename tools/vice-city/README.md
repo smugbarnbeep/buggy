@@ -2,15 +2,14 @@
 
 An optional Windows launcher for the [AMD 4.7.3 Windows package](https://github.com/iceboerg00/larp-amd/releases/tag/amd-4.7.3). Installation preserves existing controls and keeps `bin\larp.exe` in place.
 
-
 ## PC controls and menus
 
-This local build adapts [DanOSG’s menu and input work](https://github.com/iceboerg00/larp-amd/pull/1189), including Nicolas Ferreira’s menu pointer and [Triston1228’s native Settings work](https://github.com/larpcity/larp/pull/4099). Standard Play, shader preparation and benchmarks use the 1.5.4 companion, leaving the original executable intact. Click a numbered reference in the launcher to open its GitHub discussion.
+This release adapts [DanOSG’s menu and input work](https://github.com/iceboerg00/larp-amd/pull/1189), including Nicolas Ferreira’s menu pointer and [Triston1228’s native Settings work](https://github.com/larpcity/larp/pull/4099). Standard Play, shader preparation and benchmarks use the 1.5.4 companion, leaving the original executable intact. Click a numbered reference in the launcher to open its GitHub discussion.
 
 - **Controls → Driving camera recenter → After 1.5 s** lets you look around with the mouse. Once movement stops, the game takes over centring the camera. **Free look** disables this. **Game default** follows the regular camera.
 - Use Esc to go back in menus, Q/E to change tabs and Enter to select. Rebind the three menu shortcuts in Controls. On AZERTY, the movement keys follow their physical positions.
-- **Experimental → Mouse menu controls** adds hover, click, wheel and drag support on compatible game menus. Use Q/E for tabs. The map and F10 still use their own controls.
-- **Experimental → Native game settings** adds key bindings under **Settings → Controller** and graphics options under **Settings → Display** on supported builds. Enter starts a rebind and Esc cancels it. Reset backs up the active controls file and restores key bindings. Close and reopen the launcher after changing keys in the game. Restart the game to refresh any key icons that still show an old binding.
+- **Experimental → Mouse menu controls** adds hover, click, wheel and drag support on compatible game menus. Use Q/E for tabs. The pointer stays visible when idle. The map and F10 still use their own controls.
+- **Experimental → Native game settings** adds key bindings under **Settings → Controller** and graphics options under **Settings → Display** on supported builds. Press Enter and choose a new key. The row updates immediately, even when the pointer stays still. Esc cancels the change. Reset backs up the active controls file and restores key bindings. Close and reopen the launcher after changing keys in the game. Restart the game to refresh any key icons that still show an old binding.
 - Save and restart when changing either experiment. Both default to off. Disable them independently to diagnose an issue.
 - For [#1191](https://github.com/iceboerg00/larp-amd/issues/1191) use automatic prompts. Test a DualSense connected before launch, a bound keyboard key, then a controller button again. Try the same steps after connecting the controller at the account picker. Fixed icon choices stay fixed.
 
@@ -28,7 +27,7 @@ Thanks to [amarovndres](https://github.com/larpcity/larp/issues/5420#issuecommen
 
 In **Experimental**, enable **Asynchronous audio processing**, save and restart. Try the defaults first (4 decoding threads, 2 reverb threads, 60 ms of buffered audio). Repeat a route with traffic and the radio on. Listen for static, missing sounds, changes to reverb and extra delay. A larger buffer can add latency. Switch it off and restart to go back to inline processing. **Turn all off** leaves your thread and buffer choices saved.
 
-For measurements, add `AUDIO_DIAG=1` under **Advanced switches** for both runs. This selects the companion even with offload disabled. Copy `logs\play.log` after closing the game each time. Compare five-second entries with similar call counts. These times measure work on the calling thread. Total CPU usage and audible quality need separate checks. Remove the diagnostic switch afterwards.
+For measurements, add `AUDIO_DIAG=1` under **Advanced switches** for both runs. Copy `logs\play.log` after closing the game each time. Compare five-second entries with similar call counts. These times measure work on the calling thread. Total CPU usage and audible quality need separate checks. Remove the diagnostic switch afterwards.
 
 In **Graphics**, enable **Dynamic weather fix**, save and restart. This exposes the AMD 4.7.3 weather and season hooks on supported game builds. It does not force an immediate weather change. Existing `WEATHER_FIX=1` in Advanced is recognised until you set the dedicated control. Weather is independent of the Experimental reset.
 
