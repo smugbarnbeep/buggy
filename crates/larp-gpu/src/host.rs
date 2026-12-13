@@ -756,6 +756,15 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
     crate::shadow::let_go_idle();
+    // The card's use past the layer's target: the placeable class (copies of
+    // title memory) is given up by that much, a copy a list holds staying
+    // (`crate::shadow::let_go_pressed`, larp-amd 1153). A copy let go is made
+    // again when something asks for it, in the PC's memory while the card is
+    // still past the target.
+    let over = crate::cardmem::over_target();
+    if over > 0 {
+        crate::shadow::let_go_pressed(over.min(256 << 20));
+    }
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);

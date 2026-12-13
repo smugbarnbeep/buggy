@@ -293,13 +293,26 @@ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 
 /// The smallest title buffer whose copy goes to the card's memory, in
 /// bytes. One run's gameplay has ten title buffers of 16 MiB or more, 494
 /// MB, and 1,650 MB of the card's budget free. From 1 MiB up and 1,024 MB
-/// in all ([`CARD_MOST`]; it was 16 and 512): the shader writes of the
+/// in all ([`card_most`]; it was 16 and 512): the shader writes of the
 /// smaller buffers are then found by the card's hashes too, and with that
 /// the first room's walls were drawn in every run.
 const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
-/// counted: a copy shaders write takes its size twice).
-const CARD_MOST: u64 = 1024 << 20;
+/// counted: a copy shaders write takes its size twice): a fifth of the layer's
+/// target, between 128 MiB and 1 GiB. A fixed 1 GiB took the room the title's
+/// streaming needed on an 8 GB card, whose target is 6.4 GB (larp-amd 1153).
+fn card_most() -> u64 {
+    card_most_for(crate::cardmem::target())
+}
+
+/// [`card_most`] for a target of `target` bytes; 1 GiB before the system has
+/// said what the card's budget is.
+fn card_most_for(target: u64) -> u64 {
+    if target == 0 {
+        return 1024 << 20;
+    }
+    (target / 5).clamp(128 << 20, 1024 << 20)
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -348,7 +361,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let (least, most) = (CARD_LEAST, card_most());
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -363,7 +376,7 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
         return None;
     }
     // Only while the card has room by the layer's budget
-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
+    // (`crate::cardmem::may_place`), and [`card_most`] at most.
     if !crate::cardmem::may_place(size) {
         *spilled = true;
         return None;
@@ -2183,6 +2196,96 @@ pub(crate) fn let_go_idle() {
     if let Ok(mut carded) = CARDED.try_lock() {
         carded.retain(|weak| weak.strong_count() > 0);
     }
+}
+
+/// Whether a copy in the card's memory may be let go for the card's budget
+/// (`let_go_pressed`): no list, slot or thread holds it (the table alone), it
+/// is in the card's memory, and nothing asked for it this frame.
+fn card_copy_may_go(copy: &Arc<Shadow>, frame: u64) -> bool {
+    !copy.owned
+        && (copy.card.is_some() || copy.mapped)
+        && Arc::strong_count(copy) == 1
+        && !copy.place.recent(frame)
+        && crate::host::references(&copy.buffer) == 1
+}
+
+/// Lets go of copies in the card's memory, the least recently asked first,
+/// until `bytes` of them are gone: the placeable class given up while the
+/// card's use is past its target (`crate::cardmem::over_target`). A copy a
+/// list, a slot or a thread holds stays, as [`let_go_idle`] leaves it; the
+/// next ask for one let go makes it again, in the PC's memory while the card
+/// is still past its target ([`crate::cardmem::may_place`]).
+pub(crate) fn let_go_pressed(bytes: u64) -> u64 {
+    if bytes == 0 || !demote_enabled() {
+        return 0;
+    }
+    let frame = crate::frame::current();
+    let mut freed = 0u64;
+    // Title buffers: the copy leaves its entry, which stays for the next ask
+    // (the entry says where the buffer is; its copy is made on demand).
+    let mut gone: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut map = buffers_mut();
+        let mut picks: Vec<(u64, (u64, usize))> = map
+            .iter()
+            .filter_map(|(key, entry)| {
+                let copy = entry.shadow.as_ref()?;
+                card_copy_may_go(copy, frame).then(|| (copy.used.load(Ordering::Relaxed), *key))
+            })
+            .collect();
+        picks.sort_unstable();
+        for (_, key) in picks {
+            if freed >= bytes {
+                break;
+            }
+            if let Some(entry) = map.get_mut(&key)
+                && let Some(copy) = entry.shadow.take()
+            {
+                freed += copy.len.next_multiple_of(1 << 16);
+                gone.push(copy);
+            }
+        }
+    }
+    // Windows outside buffers, as `let_go_idle` takes them.
+    if freed < bytes {
+        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut picks: Vec<(u64, (u64, u64))> = map
+            .iter()
+            .filter_map(|(key, copy)| {
+                card_copy_may_go(copy, frame).then(|| (copy.used.load(Ordering::Relaxed), *key))
+            })
+            .collect();
+        picks.sort_unstable();
+        for (_, key) in picks {
+            if freed >= bytes {
+                break;
+            }
+            if let Some(copy) = map.remove(&key) {
+                freed += copy.len.next_multiple_of(1 << 16);
+                gone.push(copy);
+            }
+        }
+    }
+    if !gone.is_empty() {
+        let (went, bytes) = (gone.len(), freed);
+        tracing::debug!(went, mib = (bytes as f64) / ((1 << 20) as f64), "card memory: copies let go for the card's budget");
+        for copy in gone {
+            LET_GO[0].fetch_add(1, Ordering::Relaxed);
+            LET_GO[1].fetch_add(copy.len, Ordering::Relaxed);
+            crate::host::retire_release(copy.len as usize, copy);
+        }
+    }
+    freed
+}
+
+/// Whether copies in the card's memory may be let go for the card's budget
+/// (`LARP_PLACE_DEMOTE`, on unless it says off): the switch against a run that
+/// wants the copies kept however far past the target the card goes.
+fn demote_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_PLACE_DEMOTE").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "no"))
+    })
 }
 
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
@@ -6056,7 +6159,7 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
         }
         window_mirror(start, len, true)
     } else {
-        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > CARD_MOST {
+        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > card_most() {
             return false;
         }
         mirrored(start, len, true)
@@ -7314,5 +7417,26 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+}
+
+#[cfg(test)]
+mod card_most_tests {
+    use super::card_most_for;
+
+    /// The copies' share of the card follows its budget: a fifth, between 128
+    /// MiB and 1 GiB, and 1 GiB before the system has said (larp-amd 1153: a
+    /// fixed 1 GiB on a card whose target is 6.4 GB left the title's streaming
+    /// no room, and every frame of a long run went over the budget).
+    #[test]
+    fn the_copies_share_follows_the_budget() {
+        assert_eq!(card_most_for(0), 1024 << 20);
+        // A 6.4 GB target: a fifth is 1.28 GB, capped at 1 GiB.
+        assert_eq!(card_most_for(6_400 << 20), 1024 << 20);
+        // A 4 GB target: a fifth is 819 MiB.
+        assert_eq!(card_most_for(4 << 30), (4 << 30) / 5);
+        // Small cards get the floor, not a share too thin to hold a copy.
+        assert_eq!(card_most_for(256 << 20), 128 << 20);
+        assert_eq!(card_most_for(1 << 20), 128 << 20);
     }
 }

@@ -42,6 +42,24 @@
 //! What was given up is counted in every build and said with the account's
 //! line ([`line`]).
 
+/// How far the card's own use is past the layer's target, 0 at or under it.
+/// The placeable class is let go by this much (`crate::shadow::let_go_pressed`):
+/// refusing a new copy ([`may_place`]) bounds what is added, never what a run
+/// took on earlier and no longer needs.
+pub(crate) fn over_target() -> u64 {
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut look);
+    look.figures.map_or(0, |f| f.used.saturating_sub(f.target()))
+}
+
+/// The card's memory the layer aims to stay under: the system's budget less
+/// the margin ([`Figures::target`]). 0 before the system has said.
+pub(crate) fn target() -> u64 {
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut look);
+    look.figures.map_or(0, |f| f.target())
+}
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
