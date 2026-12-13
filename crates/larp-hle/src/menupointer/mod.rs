@@ -14,6 +14,8 @@
 //!   ([`act::accept`]). An accept can open or close a screen and free the
 //!   widgets the look holds (Settings from the pause menu crashed): after it
 //!   the look ends, what it kept is dropped, and the pointer waits 300 ms;
+//! - on a slider row a click on an arrow steps the value (the adjustable's
+//!   own handler), on the bar sets it there, and holding the button drags it;
 //! - wheel: one D-pad step per notch in the focused list (the title's step,
 //!   the list scrolls with the focus). Wheel and keys suspend the hover until
 //!   the mouse really moves.
@@ -89,6 +91,8 @@ static CLICK_US: AtomicU64 = AtomicU64::new(0);
 static WHEEL_REST: AtomicI32 = AtomicI32::new(0);
 static WHEEL_STEPS: AtomicI32 = AtomicI32::new(0);
 static LAST_WHEEL_US: AtomicU64 = AtomicU64::new(0);
+/// The left button is down (a drag on a bar follows it).
+static BUTTON_HELD: AtomicBool = AtomicBool::new(false);
 /// The hover waits for a real move (after the wheel or keys moved the focus).
 static HOVER_SUSPENDED: AtomicBool = AtomicBool::new(false);
 /// A move this far (client pixels, either axis) is real; after the wheel or
@@ -169,6 +173,8 @@ pub fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
     };
     match message {
         wm::WM_MOUSEMOVE => {
+            // MK_LBUTTON: a button-up missed does not keep a drag going.
+            BUTTON_HELD.store(wparam & 0x1 != 0, Ordering::Relaxed);
             let Some(p) = norm() else { return };
             POS.store(p, Ordering::Relaxed);
             let anchor = ANCHOR.load(Ordering::Relaxed);
@@ -193,8 +199,10 @@ pub fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
                 CLICK.store(p, Ordering::Relaxed);
                 CLICK_US.store(now_us().max(1), Ordering::Relaxed);
                 HOVER_SUSPENDED.store(false, Ordering::Relaxed);
+                BUTTON_HELD.store(true, Ordering::Relaxed);
             }
         }
+        wm::WM_LBUTTONUP | wm::WM_KILLFOCUS | wm::WM_CAPTURECHANGED => BUTTON_HELD.store(false, Ordering::Relaxed),
         wm::WM_MOUSEWHEEL => {
             let delta = i32::from(((wparam >> 16) & 0xffff) as u16 as i16);
             let total = WHEEL_REST.fetch_add(delta, Ordering::Relaxed) + delta;
@@ -226,10 +234,37 @@ struct State {
     moves_seen: u64,
     pointer: u64,
     ours_us: u64,
+    drag: Option<Drag>,
+}
+
+/// A bar being dragged: its item, ranged behaviour, bar rect, last position set.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Drag {
+    item: u64,
+    ranged: u64,
+    bar: [f32; 4],
+    t: f32,
+}
+
+impl Drag {
+    /// The position to set for the mouse at `x`, if the drag goes on and it
+    /// changed: `None` ends it (button up, the item gone or not the same bar).
+    fn next(&mut self, held: bool, same_bar: bool, x: Option<f32>) -> Result<Option<f32>, ()> {
+        if !held || !same_bar {
+            return Err(());
+        }
+        let Some(x) = x else { return Ok(None) };
+        let t = bar_position(&self.bar, x);
+        if (t - self.t).abs() <= 1e-4 {
+            return Ok(None);
+        }
+        self.t = t;
+        Ok(Some(t))
+    }
 }
 
 static STATE: Mutex<State> =
-    Mutex::new(State { chosen: 0, usable_seen: Vec::new(), last_focus: 0, moves_seen: 0, pointer: 0, ours_us: 0 });
+    Mutex::new(State { chosen: 0, usable_seen: Vec::new(), last_focus: 0, moves_seen: 0, pointer: 0, ours_us: 0, drag: None });
 
 impl State {
     fn reset(&mut self) {
@@ -237,6 +272,7 @@ impl State {
         self.usable_seen.clear();
         self.last_focus = 0;
         self.pointer = 0;
+        self.drag = None;
     }
 }
 
@@ -263,6 +299,7 @@ fn choose(st: &mut State, usable: &[u64], now: u64) -> Option<u64> {
     if chosen != st.chosen {
         st.chosen = chosen;
         st.pointer = 0;
+        st.drag = None;
     }
     Some(chosen)
 }
@@ -307,6 +344,7 @@ unsafe fn frame_update(base: usize) {
         SCREEN_SEEN_US.store(now, Ordering::Relaxed);
         if crate::modules::gameinput::mouse::mouse_captured() {
             st.pointer = 0;
+            st.drag = None;
             CLICK_US.store(0, Ordering::Relaxed);
             WHEEL_STEPS.store(0, Ordering::Relaxed);
             return;
@@ -361,6 +399,24 @@ unsafe fn look(base: usize, st: &mut State, r: &Root, now: u64) {
             if item.widget != focus {
                 act::focus(base, r, &item);
             }
+            // A slider: its arrows step it, its bar sets it (and a held button drags).
+            let p = ui_point(&r.canvas, unpack(CLICK.load(Ordering::Relaxed)));
+            let ranged = ranged_of(item.widget);
+            let controls = slider_controls(item.rect, &row_rects(base, &item));
+            match p.and_then(|p| slider_hit(&controls, ranged != 0, p)) {
+                Some(SliderHit::Arrow(dir)) => {
+                    adjust(base, item.widget, dir);
+                    st.ours_us = now;
+                    return;
+                }
+                Some(SliderHit::Bar(t)) => {
+                    set_ranged(base, ranged, t);
+                    st.drag = controls.bar.map(|bar| Drag { item: item.widget, ranged, bar, t });
+                    st.ours_us = now;
+                    return;
+                }
+                None => {}
+            }
             let hotkeys: Vec<u64> = HOTKEYS
                 .iter()
                 .zip(&HOTKEYS_SEEN)
@@ -373,6 +429,21 @@ unsafe fn look(base: usize, st: &mut State, r: &Root, now: u64) {
             QUIET_UNTIL_US.store(now_us() + QUIET_AFTER_ACCEPT_US, Ordering::Relaxed);
             st.reset();
             return;
+        }
+
+        // Drag: the button held after a click on a bar sets the value by position.
+        if let Some(mut drag) = st.drag {
+            let same = r.items.iter().any(|i| i.widget == drag.item) && ranged_of(drag.item) == drag.ranged;
+            let x = ui_point(&r.canvas, pos).map(|p| p[0]);
+            st.drag = match drag.next(BUTTON_HELD.load(Ordering::Relaxed), same, x) {
+                Err(()) => None,
+                Ok(t) => {
+                    if let Some(t) = t {
+                        set_ranged(base, drag.ranged, t);
+                    }
+                    Some(drag)
+                }
+            };
         }
 
         // Wheel: the title's D-pad step per notch in the focused list.
@@ -645,7 +716,12 @@ pub unsafe fn install(base: usize) {
         if !*ON {
             return;
         }
-        let code: [(usize, &[u8]); 30] = [
+        let code: [(usize, &[u8]); 35] = [
+            (HANDLERS[3], &HANDLER_CODES[3]),
+            (ADJ_TYPE_READ, &ADJ_TYPE_READ_CODE),
+            (ADJ_MESSAGE_TYPE, &ADJ_MESSAGE_TYPE_CODE),
+            (RANGED_TYPE_READ, &RANGED_TYPE_READ_CODE),
+            (RANGED_SET, &RANGED_SET_CODE),
             (FOCUS_NEAREST, &FOCUS_NEAREST_CODE),
             (FOCUS_SYNC, &FOCUS_SYNC_CODE),
             (DROP_BRANCH, &DROP_BRANCH_CODE),
@@ -736,7 +812,7 @@ mod tests {
 
     #[test]
     fn a_new_focused_screen_takes_the_mouse_and_a_flickering_one_does_not() {
-        let mut st = State { chosen: 0, usable_seen: Vec::new(), last_focus: 0, moves_seen: 0, pointer: 0, ours_us: 0 };
+        let mut st = State { chosen: 0, usable_seen: Vec::new(), last_focus: 0, moves_seen: 0, pointer: 0, ours_us: 0, drag: None };
         assert_eq!(choose(&mut st, &[1], 1_000_000), Some(1));
         // A screen opened on top.
         assert_eq!(choose(&mut st, &[1, 2], 1_016_000), Some(2));
@@ -748,6 +824,17 @@ mod tests {
         // The chosen one closes: the other takes it.
         assert_eq!(choose(&mut st, &[1], 1_080_000), Some(1));
         assert_eq!(choose(&mut st, &[], 1_096_000), None);
+    }
+
+    #[test]
+    fn a_drag_follows_the_mouse_and_ends_on_button_up_or_a_new_bar() {
+        let mut d = Drag { item: 1, ranged: 2, bar: [100.0, 0.0, 200.0, 10.0], t: 0.5 };
+        assert_eq!(d.next(true, true, Some(150.0)), Ok(Some(0.25)));
+        assert_eq!(d.next(true, true, Some(150.0)), Ok(None), "no change, nothing set");
+        assert_eq!(d.next(true, true, None), Ok(None), "the mouse off the canvas: kept");
+        assert_eq!(d.next(true, true, Some(500.0)), Ok(Some(1.0)), "past the end: clamped");
+        assert_eq!(d.next(false, true, Some(120.0)), Err(()), "button up (or MK_LBUTTON gone)");
+        assert_eq!(d.next(true, false, Some(120.0)), Err(()), "the item gone or another bar");
     }
 
     #[test]
