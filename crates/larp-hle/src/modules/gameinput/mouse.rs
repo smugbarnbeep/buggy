@@ -1440,9 +1440,12 @@ pub fn reset_bindings() {
     BINDINGS_CHANGED.store(true, Ordering::Release);
 }
 
-/// Whether the keys changed since the last call (for the Settings rows' labels).
+/// Consume the refresh once on the UI thread. A waiting row should continue
+/// showing its capture prompt even if another change was pending.
 pub fn take_bindings_changed() -> bool {
-    BINDINGS_CHANGED.swap(false, Ordering::AcqRel)
+    BINDINGS_CHANGED.load(Ordering::Acquire)
+        && !rebinding()
+        && BINDINGS_CHANGED.swap(false, Ordering::AcqRel)
 }
 
 /// The Settings row waiting for a key, plus one (0: none).
@@ -1487,14 +1490,16 @@ pub(super) fn take_settings_rebind_key(keys: &[KeyState]) -> bool {
     if vk != 0x1B
         && let Some(meta) = CONTROLS.get(waiting - 1)
     {
-        match rebind_swapping(meta.key, vk) {
-            Ok(()) => BINDINGS_CHANGED.store(true, Ordering::Release),
-            Err(e) => tracing::warn!("controls: rebinding {} failed: {e}", meta.key),
+        if let Err(e) = rebind_swapping(meta.key, vk) {
+            tracing::warn!("controls: rebinding {} failed: {e}", meta.key);
         }
     }
     SETTINGS_REBIND.store(0, Ordering::Relaxed);
     set_capturing_rebind(false);
     SETTINGS_REBIND_HELD.store(true, Ordering::Relaxed);
+    // Publish *after* leaving capture. Esc and errors must restore the old
+    // label just as a successful edit must show the new one.
+    BINDINGS_CHANGED.store(true, Ordering::Release);
     true
 }
 
@@ -3506,6 +3511,45 @@ mod tests {
             virtual_key: vk,
             ..Default::default()
         }
+    }
+
+    // Run in a child test process so the global live bindings and the file
+    // they save never overlap another test or the player's profile.
+    #[test]
+    fn idle_settings_refreshes_once_on_rebind_cancel_and_reset() {
+        const CHILD: &str = "LARP_TEST_IDLE_REBIND";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = std::env::temp_dir().join(format!("larp-rebind-{}-{}", std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+            std::fs::create_dir(&dir).unwrap();
+            let ini = dir.join("controls.ini");
+            std::fs::write(&ini, "profile = custom\nmove_up = W\n").unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("idle_settings_refreshes_once_on_rebind_cancel_and_reset")
+                .env(CHILD, &ini).env("LARP_CONTROLS_INI", &ini)
+                .current_dir(&dir).status().unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert_eq!(controls_path(), PathBuf::from(std::env::var_os(CHILD).unwrap()));
+        let index = CONTROLS.iter().position(|row| row.key == "move_up").unwrap();
+        for vk in [b'K', 0x1B] {
+            start_rebind(index);
+            assert!(binding_key_name(index).contains("press a key"));
+            assert!(take_settings_rebind_key(&[]));
+            assert!(!take_bindings_changed());
+            assert!(take_settings_rebind_key(&[ks(vk)]));
+            // Next UI frame, before key-up or any other input.
+            assert!(take_bindings_changed());
+            assert_eq!(binding_key_name(index), "K");
+            assert!(!take_bindings_changed());
+            assert!(!take_settings_rebind_key(&[]));
+        }
+        reset_bindings();
+        assert!(take_bindings_changed());
+        assert_eq!(binding_key_name(index), "W");
+        assert!(!take_bindings_changed());
     }
 
     #[test]

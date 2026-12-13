@@ -40,7 +40,7 @@ pub mod ui;
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
 use larp_loader::callhook;
@@ -603,6 +603,13 @@ thread_local! {
 }
 static FRAME_AFTER: AtomicUsize = AtomicUsize::new(0);
 static MANAGER_AFTER: AtomicUsize = AtomicUsize::new(0);
+static SETTINGS_REFRESH: OnceLock<fn()> = OnceLock::new();
+
+fn refresh_settings() {
+    if let Some(&refresh) = SETTINGS_REFRESH.get() {
+        let _ = std::panic::catch_unwind(refresh);
+    }
+}
 /// The skeleton's update ran last: thread, time (0: never), presented frame.
 static SKELETON_THREAD: AtomicU32 = AtomicU32::new(0);
 static SKELETON_US: AtomicU64 = AtomicU64::new(0);
@@ -642,6 +649,9 @@ unsafe extern "C" fn frame_before(regs: *mut callhook::Regs) {
 unsafe extern "C" fn frame_after(_rax: u64, slot: *mut u64) {
     // SAFETY: the stub's return slot.
     unsafe { restore(slot) };
+    // The Settings tab also runs with mouse navigation disabled. Its pending
+    // update must reach the UI owner even in a frame without pointer events.
+    refresh_settings();
     let base = BASE.load(Ordering::Acquire);
     if base == 0 {
         return;
@@ -685,6 +695,7 @@ unsafe extern "C" fn manager_after(_rax: u64, slot: *mut u64) {
     {
         return;
     }
+    refresh_settings();
     // SAFETY: the UI manager's update, its lock held, after its queue drain.
     let _ = std::panic::catch_unwind(|| unsafe { frame_update(base) });
 }
@@ -702,6 +713,27 @@ unsafe fn hook_drain(base: usize, site: usize, before: callhook::Before, after: 
         cell.store(0, Ordering::Relaxed);
     }
     ok
+}
+
+/// Settings and menu navigation share this single UI queue callback. Installation
+/// is serial, before the first title thread. No pointer state is needed here.
+unsafe fn ensure_frame_drain(base: usize) -> bool {
+    // SAFETY: the caller supplies the mapped image before the title runs.
+    unsafe {
+        FRAME_AFTER.load(Ordering::Acquire) != 0
+            || (bytes_match(base, FRAME_UPDATE, &FRAME_UPDATE_CODE)
+                && bytes_match(base, QUEUE_DRAIN, &QUEUE_DRAIN_CODE)
+                && hook_drain(base, QUEUE_DRAIN_SITE, frame_before, frame_after, &FRAME_AFTER))
+    }
+}
+
+/// Register a Settings refresh on the UI owner thread, independent of hover/click.
+///
+/// # Safety
+/// `base` is the mapped title image and no title thread runs yet.
+pub unsafe fn install_settings_refresh(base: usize, refresh: fn()) -> bool {
+    // SAFETY: the caller's promise, as for the pointer installation.
+    (unsafe { ensure_frame_drain(base) }) && SETTINGS_REFRESH.set(refresh).is_ok()
 }
 
 /// Installs the pointer when `LARP_MENU_POINTER` is not `0` and every
@@ -771,8 +803,7 @@ pub unsafe fn install(base: usize) {
         BASE.store(base, Ordering::Release);
         let navs = take_slots(base, NAV_VTABLE, &NAV_SLOTS, on_nav as *const () as usize);
         let hotkeys = take_slots(base, HOTKEY_VTABLE, &HOTKEY_SLOTS, on_hotkey as *const () as usize);
-        let frame = bytes_match(base, FRAME_UPDATE, &FRAME_UPDATE_CODE)
-            && hook_drain(base, QUEUE_DRAIN_SITE, frame_before, frame_after, &FRAME_AFTER);
+        let frame = ensure_frame_drain(base);
         let manager = bytes_match(base, MANAGER_UPDATE, &MANAGER_UPDATE_CODE)
             && hook_drain(base, MANAGER_DRAIN_SITE, manager_before, manager_after, &MANAGER_AFTER);
         if navs != NAV_SLOTS.len() || !(frame || manager) {
@@ -889,8 +920,26 @@ mod install_on_disk {
             }
             at += block;
         }
+        // Settings alone should get a tick on a stationary menu, without
+        // enabling hover or consuming this call site a second time later.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static TICKS: AtomicUsize = AtomicUsize::new(0);
         // SAFETY: a relocated copy of the image; no title thread exists.
+        assert!(unsafe { super::install_settings_refresh(base, || {
+            TICKS.fetch_add(1, Ordering::Relaxed);
+        }) });
+        assert_eq!(super::BASE.load(Ordering::Acquire), 0);
+        let frame = super::FRAME_AFTER.load(Ordering::Acquire);
+        assert_ne!(frame, 0);
+        let mut slot = 0u64;
+        super::DRAIN_CALLS.with(|stack| stack.borrow_mut().push(1234));
+        // SAFETY: a mock return slot and matching saved return, pointer off.
+        unsafe { super::frame_after(0, &mut slot) };
+        assert_eq!(slot, 1234);
+        assert_eq!(TICKS.load(Ordering::Relaxed), 1);
+        // SAFETY: the same private image, still single threaded.
         unsafe { super::install(base) };
+        assert_eq!(super::FRAME_AFTER.load(Ordering::Acquire), frame);
         let ok = super::BASE.load(std::sync::atomic::Ordering::Relaxed) != 0;
         println!("installed: {ok}");
         std::mem::forget(image);

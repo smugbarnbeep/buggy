@@ -74,9 +74,8 @@ enum Binding {
     Reset,
 }
 
-/// A binding row's label changed (a key was taken, or a wait began): the title is
-/// asked to sync the page from its UI thread at the next text lookup.
-static NEEDS_SYNC: AtomicBool = AtomicBool::new(false);
+/// Retain the previous lookup-based refresh if the UI frame hook is unavailable.
+static REFRESH_ON_LOOKUP: AtomicBool = AtomicBool::new(false);
 
 /// `"<label>: <key>"` for a binding row, kept for the title to read (each text once).
 fn binding_label(label: &str, binding: Binding) -> *const c_char {
@@ -494,6 +493,10 @@ pub fn install(blake3_hex: &str, base: usize) {
         items,
         mnk_tab,
     });
+    // SAFETY: this build was verified above and the title has not started yet.
+    let per_frame = unsafe { larp_hle::menupointer::install_settings_refresh(base, refresh_binding_labels) };
+    REFRESH_ON_LOOKUP.store(!per_frame, Ordering::Release);
+    tracing::info!(per_frame, "display_menu: binding label refresh");
     tracing::info!(
         "display_menu: hooked Settings ({count} larp options; mouse and keyboard in tab {:#010x}{})",
         group_tab(Tab::MouseAndKeyboard, &meta, mnk_tab),
@@ -548,6 +551,21 @@ fn dispatch_text_lookup(
     orig()
 }
 
+/// Run once after a capture finishes or a reset is applied, outside the input
+/// worker and the row's press handler. An idle menu needn't look up any text.
+fn refresh_binding_labels() {
+    if larp_hle::modules::gameinput::mouse::take_bindings_changed()
+        && let Some(st) = STATE.get()
+    {
+        // SAFETY: the title's UI update, as for a native settings change.
+        unsafe {
+            let post_sync: PostSettingsSyncFn = std::mem::transmute(st.base + st.meta.post_settings_sync);
+            post_sync(std::ptr::null_mut());
+        }
+        tracing::info!("display_menu: refreshed binding labels");
+    }
+}
+
 unsafe extern "C" fn hook_text_lookup(ctx: *mut c_void, hash: u32, flag: u8) -> *const c_char {
     let call_orig = || {
         let orig = ORIG_TEXT_LOOKUP.load(Ordering::Acquire);
@@ -559,19 +577,8 @@ unsafe extern "C" fn hook_text_lookup(ctx: *mut c_void, hash: u32, flag: u8) -> 
             std::ptr::null()
         }
     };
-    if larp_hle::modules::gameinput::mouse::take_bindings_changed() {
-        NEEDS_SYNC.store(true, Ordering::Release);
-    }
-    if NEEDS_SYNC.load(Ordering::Relaxed)
-        && !larp_hle::modules::gameinput::mouse::rebinding()
-        && NEEDS_SYNC.swap(false, Ordering::AcqRel)
-        && let Some(st) = STATE.get()
-    {
-        // SAFETY: the title's UI thread (its text lookup), as for a native change.
-        unsafe {
-            let post_sync: PostSettingsSyncFn = std::mem::transmute(st.base + st.meta.post_settings_sync);
-            post_sync(std::ptr::null_mut());
-        }
+    if REFRESH_ON_LOOKUP.load(Ordering::Acquire) {
+        refresh_binding_labels();
     }
     if (SYNTH_HASH_BASE..SYNTH_HASH_END).contains(&hash) {
         if let Some(st) = STATE.get() {
@@ -700,11 +707,8 @@ unsafe extern "C" fn on_custom_binding(inner: *mut c_void) {
     let Some(binding) = st.items.iter().find(|it| it.item_id == item_id).and_then(|it| it.binding) else {
         return;
     };
-    NEEDS_SYNC.store(true, Ordering::Release);
     if binding == Binding::Reset {
-        // The labels change now: they are re-read at the next text lookup,
-        // outside this press (a sync from here is not drawn, and would leave
-        // the rows believing they show the new keys).
+        // Defer the redraw until the UI has finished processing this press.
         larp_hle::modules::gameinput::mouse::reset_bindings();
         return;
     }
@@ -902,6 +906,10 @@ unsafe fn build_item(base: usize, meta: &DisplayMenu, spec: &ItemSpec) -> Option
                 ((addr + 0x6D) as *mut u8).write(1);
             }
             WidgetKind::Binding => {
+                if let Some(binding) = spec.binding {
+                    let label = binding_label(spec.binding_label, binding);
+                    spec.last_label_state.store(label as u64, Ordering::Release);
+                }
                 ((addr + 0x00) as *mut usize).write(std::ptr::addr_of!(CUSTOM_BIND_MAIN_VT) as usize);
                 // The toggle's row: its press reaches `on_custom_binding`. The
                 // Control Scheme tab's switch-free row (`BUTTON_ROW_TEMPLATE`) draws
