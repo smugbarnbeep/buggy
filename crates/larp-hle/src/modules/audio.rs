@@ -565,6 +565,350 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 
 use larp_formats::xma;
 
+// Audio offload, diagnostics and lead-ahead buffering adapted from gussXX's
+// larp-amd #1161 (GPL-3.0-or-later). Keep the stock XMA decoder and worker.
+// Only the PCM already decoded by that worker may be copied on the mixer.
+pub(crate) fn offload_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_AUDIO_OFFLOAD").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn buffer_ms(enabled: bool, value: Option<&str>) -> u32 {
+    if !enabled {
+        return 0;
+    }
+    value.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(60).min(500)
+}
+
+fn lead_ms() -> u32 {
+    static LEAD: OnceLock<u32> = OnceLock::new();
+    *LEAD.get_or_init(|| {
+        let ms = buffer_ms(offload_enabled(), std::env::var("LARP_AUDIO_BUFFER_MS").ok().as_deref());
+        tracing::info!(buffer_ms = ms, "XMA PCM lead (LARP_AUDIO_BUFFER_MS)");
+        ms
+    })
+}
+
+/// An opt-out `LARP_*` switch: unset, `1`, `on` or `true` means on; `0`,
+/// `off` or `false` means off.
+fn env_switch_default_on(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => {
+            let v = v.trim();
+            v.is_empty()
+                || (v != "0"
+                    && !v.eq_ignore_ascii_case("off")
+                    && !v.eq_ignore_ascii_case("false"))
+        }
+        Err(_) => true,
+    }
+}
+
+pub(crate) mod diag {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+
+    static PASSES: AtomicU64 = AtomicU64::new(0);
+    static MAX_ACTIVE: AtomicU64 = AtomicU64::new(0);
+    static MAX_PUMP_US: AtomicU64 = AtomicU64::new(0);
+    static SLOW_4MS: AtomicU64 = AtomicU64::new(0);
+    static TAKES: AtomicU64 = AtomicU64::new(0);
+    static PARTIAL_TAKES: AtomicU64 = AtomicU64::new(0);
+    static BAD_FRAMES: AtomicU64 = AtomicU64::new(0);
+    static LAST_TAKE_US: AtomicU64 = AtomicU64::new(0);
+    static MAX_MIXER_GAP_US: AtomicU64 = AtomicU64::new(0);
+
+    static DSP_CALLS: AtomicU64 = AtomicU64::new(0);
+    static DSP_CONVOLVED: AtomicU64 = AtomicU64::new(0);
+    static DSP_TOTAL_US: AtomicU64 = AtomicU64::new(0);
+    static DSP_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+    static APU_CALLS: AtomicU64 = AtomicU64::new(0);
+    static APU_ERRORS: AtomicU64 = AtomicU64::new(0);
+    static APU_TOTAL_US: AtomicU64 = AtomicU64::new(0);
+    static APU_MAX_US: AtomicU64 = AtomicU64::new(0);
+
+    fn epoch() -> Instant {
+        static T0: OnceLock<Instant> = OnceLock::new();
+        *T0.get_or_init(Instant::now)
+    }
+
+    pub(crate) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = super::env_switch_on("LARP_AUDIO_DIAG");
+            if on {
+                let _ = epoch();
+                if let Err(e) = std::thread::Builder::new().name("larp audio diag".into()).spawn(reporter) {
+                    tracing::warn!(error = %e, "audio diagnostic thread could not start");
+                    return false;
+                }
+                tracing::info!("audio diag: 5s telemetry enabled (LARP_AUDIO_DIAG=1)");
+            }
+            on
+        })
+    }
+
+    fn fetch_max(cell: &AtomicU64, val: u64) {
+        let mut cur = cell.load(Relaxed);
+        while val > cur {
+            match cell.compare_exchange_weak(cur, val, Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    pub(super) fn record_pump(active: u32, us: u64) {
+        if !enabled() {
+            return;
+        }
+        PASSES.fetch_add(1, Relaxed);
+        fetch_max(&MAX_ACTIVE, u64::from(active));
+        fetch_max(&MAX_PUMP_US, us);
+        if us >= 4000 {
+            SLOW_4MS.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub(super) fn record_take(partial: bool) {
+        if !enabled() {
+            return;
+        }
+        TAKES.fetch_add(1, Relaxed);
+        if partial {
+            PARTIAL_TAKES.fetch_add(1, Relaxed);
+        }
+        let now_us = epoch().elapsed().as_micros() as u64;
+        let prev = LAST_TAKE_US.swap(now_us, Relaxed);
+        if prev != 0 && now_us > prev {
+            fetch_max(&MAX_MIXER_GAP_US, now_us - prev);
+        }
+    }
+
+    pub(super) fn record_bad_frame() {
+        if enabled() {
+            BAD_FRAMES.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub(crate) fn record_dsp(convolved: bool, us: u64) {
+        if !enabled() {
+            return;
+        }
+        DSP_CALLS.fetch_add(1, Relaxed);
+        if convolved {
+            DSP_CONVOLVED.fetch_add(1, Relaxed);
+        }
+        DSP_TOTAL_US.fetch_add(us, Relaxed);
+        fetch_max(&DSP_MAX_US, us);
+    }
+
+    pub(crate) fn record_apu(us: u64) {
+        if !enabled() {
+            return;
+        }
+        APU_CALLS.fetch_add(1, Relaxed);
+        APU_TOTAL_US.fetch_add(us, Relaxed);
+        fetch_max(&APU_MAX_US, us);
+    }
+
+    pub(crate) fn record_apu_error() {
+        if enabled() {
+            APU_ERRORS.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn reporter() {
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            let sleep1_ms = {
+                let t = Instant::now();
+                #[cfg(windows)]
+                // SAFETY: plain 1 ms sleep probe.
+                unsafe {
+                    windows_sys::Win32::System::Threading::Sleep(1);
+                }
+                #[cfg(not(windows))]
+                std::thread::sleep(Duration::from_millis(1));
+                t.elapsed().as_secs_f32() * 1000.0
+            };
+            let passes = PASSES.swap(0, Relaxed);
+            let max_active = MAX_ACTIVE.swap(0, Relaxed);
+            let max_pump_ms = MAX_PUMP_US.swap(0, Relaxed) as f64 / 1000.0;
+            let slow_4ms = SLOW_4MS.swap(0, Relaxed);
+            let takes = TAKES.swap(0, Relaxed);
+            let partial_takes = PARTIAL_TAKES.swap(0, Relaxed);
+            let bad_frames = BAD_FRAMES.swap(0, Relaxed);
+            let max_mixer_gap_ms = MAX_MIXER_GAP_US.swap(0, Relaxed) as f64 / 1000.0;
+
+            let dsp_calls = DSP_CALLS.swap(0, Relaxed);
+            let dsp_conv = DSP_CONVOLVED.swap(0, Relaxed);
+            let dsp_total_ms = DSP_TOTAL_US.swap(0, Relaxed) as f64 / 1000.0;
+            let dsp_max_ms = DSP_MAX_US.swap(0, Relaxed) as f64 / 1000.0;
+
+            let apu_calls = APU_CALLS.swap(0, Relaxed);
+            let apu_errors = APU_ERRORS.swap(0, Relaxed);
+            let apu_total_ms = APU_TOTAL_US.swap(0, Relaxed) as f64 / 1000.0;
+            let apu_max_ms = APU_MAX_US.swap(0, Relaxed) as f64 / 1000.0;
+
+            tracing::info!(
+                "audio diag (5s): XMA passes={passes} max_active={max_active} max_pump={max_pump_ms:.2}ms slow_4ms={slow_4ms} takes={takes} partial_takes={partial_takes} bad_frames={bad_frames} max_mixer_gap={max_mixer_gap_ms:.2}ms | DSP calls={dsp_calls} conv={dsp_conv} total={dsp_total_ms:.2}ms max={dsp_max_ms:.2}ms | APU calls={apu_calls} err={apu_errors} total={apu_total_ms:.2}ms max={apu_max_ms:.2}ms | Sleep(1)={sleep1_ms:.2}ms"
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+mod mmcss {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    type AvSetMmThreadCharacteristicsWFn =
+        unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
+    type AvRevertMmThreadCharacteristicsFn =
+        unsafe extern "system" fn(*mut c_void) -> i32;
+    type AvSetMmThreadPriorityFn =
+        unsafe extern "system" fn(*mut c_void, i32) -> i32;
+
+    const AVRT_PRIORITY_HIGH: i32 = 1;
+
+    struct AvrtFns {
+        set: AvSetMmThreadCharacteristicsWFn,
+        revert: AvRevertMmThreadCharacteristicsFn,
+        set_priority: Option<AvSetMmThreadPriorityFn>,
+    }
+
+    fn avrt_fns() -> Option<&'static AvrtFns> {
+        static FNS: OnceLock<Option<AvrtFns>> = OnceLock::new();
+        FNS.get_or_init(|| {
+            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+            // "avrt.dll\0" in UTF-16LE.
+            const DLL: &[u16] = &[
+                b'a' as u16, b'v' as u16, b'r' as u16, b't' as u16,
+                b'.' as u16, b'd' as u16, b'l' as u16, b'l' as u16, 0,
+            ];
+            // SAFETY: `avrt.dll` stays loaded for process lifetime; signatures
+            // match Win32 MMCSS (`AvSetMmThreadCharacteristicsW`,
+            // `AvRevertMmThreadCharacteristics`, `AvSetMmThreadPriority`).
+            unsafe {
+                let module = LoadLibraryExW(DLL.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+                if module.is_null() {
+                    return None;
+                }
+                let set_sym = GetProcAddress(
+                    module,
+                    c"AvSetMmThreadCharacteristicsW".as_ptr().cast(),
+                )?;
+                let revert_sym = GetProcAddress(
+                    module,
+                    c"AvRevertMmThreadCharacteristics".as_ptr().cast(),
+                )?;
+                let prio_sym = GetProcAddress(
+                    module,
+                    c"AvSetMmThreadPriority".as_ptr().cast(),
+                );
+                Some(AvrtFns {
+                    set: std::mem::transmute::<_, AvSetMmThreadCharacteristicsWFn>(set_sym),
+                    revert: std::mem::transmute::<_, AvRevertMmThreadCharacteristicsFn>(revert_sym),
+                    set_priority: prio_sym.map(|p| {
+                        std::mem::transmute::<_, AvSetMmThreadPriorityFn>(p)
+                    }),
+                })
+            }
+        })
+        .as_ref()
+    }
+
+    pub(crate) struct Guard {
+        handle: *mut c_void,
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.handle.is_null()
+                && let Some(fns) = avrt_fns()
+            {
+                // SAFETY: `self.handle` came from `AvSetMmThreadCharacteristicsW` on this thread.
+                unsafe {
+                    let _ = (fns.revert)(self.handle);
+                }
+            }
+        }
+    }
+
+    pub(super) fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| super::offload_enabled() && super::env_switch_default_on("LARP_AUDIO_MMCSS"))
+    }
+
+    /// Registers the current thread with Windows MMCSS `"Pro Audio"` at
+    /// `AVRT_PRIORITY_HIGH`, placing it in the real-time multimedia priority
+    /// class so heavy D3D12 / recording / draw-list threads cannot starve it.
+    pub(super) fn register_pro_audio(role: &'static str) -> Option<Guard> {
+        if !enabled() {
+            return None;
+        }
+        let fns = avrt_fns()?;
+        // "Pro Audio\0" in UTF-16LE.
+        const TASK: &[u16] = &[
+            b'P' as u16, b'r' as u16, b'o' as u16, b' ' as u16,
+            b'A' as u16, b'u' as u16, b'd' as u16, b'i' as u16, b'o' as u16, 0,
+        ];
+        let mut task_index = 0u32;
+        // SAFETY: null-terminated UTF-16 task name and valid out-pointer.
+        let handle = unsafe { (fns.set)(TASK.as_ptr(), &mut task_index) };
+        if handle.is_null() {
+            tracing::debug!(role, "MMCSS Pro Audio registration refused or already assigned");
+            return None;
+        }
+        if let Some(set_prio) = fns.set_priority {
+            // SAFETY: valid handle returned on this thread.
+            unsafe {
+                let _ = set_prio(handle, AVRT_PRIORITY_HIGH);
+            }
+        }
+        // SAFETY: plain thread ID query.
+        let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        tracing::info!(
+            role,
+            tid,
+            task_index,
+            "audio thread registered with MMCSS Pro Audio (LARP_AUDIO_MMCSS)"
+        );
+        Some(Guard { handle })
+    }
+
+    /// Registers the calling title audio mixer thread once on its first audio call.
+    pub(super) fn boost_mixer_thread_once() {
+        thread_local! {
+            static MIXER_GUARD: OnceLock<Option<Guard>> = const { OnceLock::new() };
+        }
+        MIXER_GUARD.with(|cell| {
+            let _ = cell.get_or_init(|| register_pro_audio("title mixer"));
+        });
+    }
+}
+
+/// Ensures the calling title sound/mixer thread is registered with Windows MMCSS `"Pro Audio"`.
+pub(crate) fn sound_thread_seen() {
+    #[cfg(windows)]
+    if offload_enabled() {
+        mmcss::boost_mixer_thread_once();
+    }
+}
+
+/// Registers an internal audio worker thread (APU / DSP / XMA) with Windows MMCSS `"Pro Audio"`.
+#[cfg(windows)]
+pub(crate) use mmcss::Guard as MmcssGuard;
+
+#[cfg(windows)]
+pub(crate) fn register_worker_pro_audio(role: &'static str) -> Option<MmcssGuard> {
+    mmcss::register_pro_audio(role)
+}
+
+
 const ENABLE_XMA: u32 = 5;
 const ENABLE_XMAS: u32 = 6;
 const DISABLE_XMA: u32 = 7;
@@ -914,18 +1258,34 @@ impl Xma {
         };
         // Only short context snapshots/updates share this lock. The
         // decoder never holds it over decoding or copying output samples.
-        let mut taken = lock(&self.slots[index as usize].ring);
+        let slot = &self.slots[index as usize];
+        let mut taken = lock(&slot.ring);
         let size = context.field(0, 22, 5).max(1);
         // The count is the title's: reduced first, so the sum stays small.
         let read = (context.field(9, 0, 5) + blocks % size) % size;
         context.set_field(9, 0, 5, read);
         if blocks > 0 {
             context.set_field(1, 31, 1, 1);
+            // The decoder locks voice before ring. A blocking acquisition in
+            // this order would deadlock. On contention the decoder fills it.
+            if lead_ms() != 0
+                && let Ok(mut voice) = slot.voice.try_lock()
+                && let Some(voice) = &mut *voice
+            {
+                let mut words = context.snapshot(&taken);
+                while let Some(write) = fill_block(&words, voice) {
+                    words.set_field(0, 27, 5, write);
+                    if !publish_locked(context, size, write) {
+                        break;
+                    }
+                }
+            }
         }
         taken.blocks += blocks as usize;
         taken.takes += 1;
         taken.partial_takes += u32::from(blocks < size);
         drop(taken);
+        diag::record_take(blocks < size);
         wake_decoder();
     }
 
@@ -976,6 +1336,7 @@ impl Xma {
             first = false;
         }
         let took = start.elapsed();
+        diag::record_pump(active, took.as_micros() as u64);
         if took.as_millis() >= 4 {
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
@@ -987,7 +1348,21 @@ impl Xma {
 fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     let mut decoding = DecoderContext::new(context, ring);
     let size = decoding.field(0, 22, 5);
-    if size == 0 || decoding.field(1, 31, 1) == 0 {
+    if size == 0 {
+        return false;
+    }
+    let lead = lead_ms();
+    if lead > 0 {
+        // At most two frames per turn. A malformed stream that consumes
+        // input but produces nothing must not keep the pump spinning.
+        let target = decoding.rate() as usize * lead as usize / 1000 * decoding.channels();
+        for _ in 0..2 {
+            if voice.pcm.len() >= target || !decode(&mut decoding, voice) {
+                break;
+            }
+        }
+    }
+    if decoding.field(1, 31, 1) == 0 {
         return false;
     }
     // Preserve complete-block publication and the bounded empty-step guard
@@ -997,16 +1372,23 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
             break;
         }
     }
-    if voice.pcm.is_empty() || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended) {
-        return false;
-    }
-    // Keep our out-of-range ring-offset fix. Only the decoder moves this
-    // write position; samples are ready before the ring lock is taken.
-    let write = decoding.field(0, 27, 5) % size;
-    let address = decoding.get(7) as usize + write as usize * BLOCK_BYTES;
-    let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
+    let Some(write) = fill_block(&decoding.words, voice) else {
         return false;
     };
+    publish(context, size, write, ring);
+    true
+}
+
+fn fill_block(words: &ContextWords, voice: &mut Voice) -> Option<u32> {
+    let size = words.field(0, 22, 5);
+    if size == 0 || words.field(1, 31, 1) == 0 || voice.pcm.is_empty()
+        || (voice.pcm.len() < SAMPLES_PER_BLOCK && !voice.ended)
+    {
+        return None;
+    }
+    let write = words.field(0, 27, 5) % size;
+    let address = words.get(7).checked_add(write * BLOCK_BYTES as u32)?;
+    let out = heap_bytes(address, BLOCK_BYTES)?;
     let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
     let (s0, s1) = voice.pcm.as_slices();
     let n0 = take.min(s0.len());
@@ -1026,20 +1408,28 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     }
     voice.trace.peak = peak;
     voice.pcm.drain(..take);
-    voice.trace.produced += SAMPLES_PER_BLOCK / decoding.channels();
-    publish(context, size, (write + 1) % size, ring);
-    true
+    voice.trace.produced += SAMPLES_PER_BLOCK / words.channels();
+    Some((write + 1) % size)
 }
 
 /// Recheck the live read position. A mixer read during decoding may have
 /// freed room, so using the snapshot here could lose that update.
 fn publish(context: Context, size: u32, write: u32, ring: &Mutex<Taken>) {
     let _ring = lock(ring);
+    publish_locked(context, size, write);
+}
+
+/// Moves the write block to `write`; the caller already holds `slot.ring`.
+/// Returns `true` if the ring still has writable space.
+fn publish_locked(context: Context, size: u32, write: u32) -> bool {
     context.set_field(0, 27, 5, write);
     // Keep our read-offset wrap fix too: an out-of-range read block must
     // not leave a looping stream filling forever.
     if write == context.field(9, 0, 5) % size {
         context.set_field(1, 31, 1, 0);
+        false
+    } else {
+        true
     }
 }
 
@@ -1106,6 +1496,7 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
     voice.trace.frames += 1;
     if let Err(e) = decoder.decode(&voice.frame_buf, frame.bits, &mut voice.scratch) {
         voice.trace.bad_frames += 1;
+        diag::record_bad_frame();
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
                 at,
@@ -1251,7 +1642,9 @@ fn wake_decoder() {
             .name("larp XMA decoder".into())
             .spawn(move || {
                 #[cfg(windows)]
-                if priority != 0 {
+                let _mmcss = register_worker_pro_audio("XMA decoder");
+                #[cfg(windows)]
+                if _mmcss.is_none() && priority != 0 {
                     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
                     // SAFETY: this thread's own priority.
                     unsafe { SetThreadPriority(GetCurrentThread(), priority) };
@@ -1563,6 +1956,17 @@ mod tests {
         assert!(heap_range_fits(16, 16, 0));
         assert!(!heap_range_fits(16, 8, 9));
         assert!(!heap_range_fits(16, usize::MAX - 7, 16));
+    }
+
+    #[test]
+    fn audio_lead_is_bounded_and_opt_in() {
+        assert_eq!(buffer_ms(false, None), 0);
+        assert_eq!(buffer_ms(false, Some("120")), 0);
+        assert_eq!(buffer_ms(true, None), 60);
+        assert_eq!(buffer_ms(true, Some("0")), 0);
+        assert_eq!(buffer_ms(true, Some(" 120 ")), 120);
+        assert_eq!(buffer_ms(true, Some("600")), 500);
+        assert_eq!(buffer_ms(true, Some("-2")), 60);
     }
 
     #[test]
