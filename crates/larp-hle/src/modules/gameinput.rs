@@ -283,6 +283,157 @@ impl PadActivity {
 
 static ACTIVITY: PadActivity = PadActivity::new();
 
+/// Physical feedback ownership is independent of prompt preferences and the
+/// short keyboard-mapping timeout. A held key, a connected pad, and the pad
+/// readings synthesized by the keyboard/benchmark are not device changes.
+/// The low bits identify the owner. Every handoff advances the generation so
+/// a queued effect cannot survive a quick keyboard -> same pad round trip.
+struct FeedbackOwner(AtomicU32);
+
+impl FeedbackOwner {
+    const SLOT: u32 = 0x7; // 0 = idle/keyboard, 1..=4 = physical slot + 1
+    const SONY: u32 = 0x8;
+    const DEVICE: u32 = Self::SLOT | Self::SONY;
+
+    const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    fn select(&self, slot: usize, style: larp_game::prompts::InputStyle) -> bool {
+        let sony = style == larp_game::prompts::InputStyle::PlayStation;
+        self.change(None, (slot as u32 + 1) | if sony { Self::SONY } else { 0 })
+    }
+
+    /// On disconnect, only the matching pad should relinquish feedback.
+    fn change(&self, departing: Option<usize>, next: u32) -> bool {
+        self.0.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            if old & Self::DEVICE == next
+                || departing.is_some_and(|slot| old & Self::SLOT != slot as u32 + 1)
+            {
+                return None;
+            }
+            Some((old & !Self::DEVICE).wrapping_add(Self::DEVICE + 1) | next)
+        }).is_ok()
+    }
+
+    fn session(&self, slot: usize) -> Option<u32> {
+        let owner = self.0.load(Ordering::Acquire);
+        (owner & Self::SLOT == slot as u32 + 1).then_some(owner)
+    }
+
+    fn sony_session(&self) -> Option<u32> {
+        let owner = self.0.load(Ordering::Acquire);
+        (owner & Self::SONY != 0).then_some(owner)
+    }
+}
+
+static FEEDBACK: FeedbackOwner = FeedbackOwner::new();
+
+pub(crate) fn controller_feedback_active() -> bool {
+    FEEDBACK.0.load(Ordering::Acquire) & FeedbackOwner::SLOT != 0
+}
+
+/// Both SDL and native PlayStation input can own the USB audio endpoint.
+pub(super) fn playstation_feedback_session() -> Option<u32> {
+    FEEDBACK.sony_session()
+}
+
+pub(super) fn playstation_feedback_active() -> bool {
+    playstation_feedback_session().is_some()
+}
+
+/// Native HID outputs belong to the exact connection, never an SDL slot or
+/// an unrelated PlayStation pad plugged in beside the one in use.
+pub(super) fn sony_feedback_active(id: u64) -> bool {
+    playstation_feedback_session().is_some_and(|owner| {
+        let slot = (owner & FeedbackOwner::SLOT) as usize - 1;
+        id != u64::MAX && host::PS_SLOT_IDS[slot].load(Ordering::Acquire) == id
+    })
+}
+
+fn physical_pad_input(slot: usize, style: larp_game::prompts::InputStyle) {
+    if FEEDBACK.select(slot, style) {
+        playstation::set_levels(0.0, 0.0);
+        tracing::info!(slot, ?style, "input: controller feedback active");
+    }
+    larp_game::prompts::note_input(style);
+}
+
+fn release_feedback(departing: Option<usize>) {
+    if FEEDBACK.change(departing, 0) {
+        playstation::set_levels(0.0, 0.0);
+        tracing::info!("input: controller feedback idle");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn feedback_follows_physical_edges_and_only_the_current_pad_can_disconnect_it() {
+    use larp_game::prompts::InputStyle::{PlayStation, Xbox};
+    let owner = FeedbackOwner::new();
+    let mut packets = Packets::default();
+    let idle = PadState::default();
+    let held = PadState { buttons: Y, left_x: 0.8, ..idle };
+    let mut observe = |sample, focused| {
+        if packets.prompt_activity(0, &sample, || focused) {
+            owner.select(0, PlayStation);
+        }
+    };
+    observe(idle, true);
+    observe(PadState { left_x: 0.15, right_trigger: 0.02, ..idle }, true);
+    assert_eq!(owner.session(0), None);
+    observe(held, true);
+    let first = owner.sony_session().unwrap();
+    assert_eq!(owner.session(0), Some(first));
+    assert!(!owner.change(Some(1), 0));
+    assert_eq!(owner.session(0), Some(first));
+    // Taking the keyboard while steering, then letting go of the pad.
+    assert!(owner.change(None, 0));
+    observe(held, true);
+    observe(PadState { left_x: 0.43, ..idle }, true);
+    observe(idle, true);
+    assert_eq!(owner.session(0), None);
+    // A button pressed in the background is still held on focus return.
+    observe(held, false);
+    observe(held, true);
+    assert_eq!(owner.sony_session(), None);
+    observe(idle, true);
+    observe(PadState { right_trigger: 0.6, ..idle }, true);
+    assert_ne!(owner.sony_session().unwrap(), first);
+    assert!(owner.select(1, Xbox));
+    assert_eq!(owner.sony_session(), None);
+    assert_eq!(owner.session(0), None);
+    assert!(owner.session(1).is_some());
+    assert!(owner.change(Some(1), 0));
+    assert_eq!(owner.session(1), None);
+}
+
+#[cfg(test)]
+#[test]
+fn rumble_stops_once_without_another_game_write_and_discards_previous_sessions() {
+    use larp_game::prompts::InputStyle::PlayStation;
+    let owner = FeedbackOwner::new();
+    let mut active = None;
+    let request = |session: u32| (u64::from(session) << 32) | (500 << 16) | 100;
+    assert!(owner.select(0, PlayStation));
+    let old = request(owner.session(0).unwrap());
+    assert_eq!(motor_update(&mut active, owner.session(0), old), Some((500, 100)));
+    assert!(!owner.select(0, PlayStation));
+    assert_eq!(motor_update(&mut active, owner.session(0), 0), None);
+    assert!(owner.change(None, 0));
+    assert_eq!(motor_update(&mut active, owner.session(0), 0), Some((0, 0)));
+    assert_eq!(motor_update(&mut active, owner.session(0), old), None);
+    assert!(owner.select(0, PlayStation));
+    assert_eq!(motor_update(&mut active, owner.session(0), old), None);
+    let new = request(owner.session(0).unwrap());
+    assert_eq!(motor_update(&mut active, owner.session(0), new), Some((500, 100)));
+    // Even a switch away and back within one 8 ms worker interval must stop.
+    assert!(owner.change(None, 0));
+    assert!(owner.select(0, PlayStation));
+    assert_eq!(motor_update(&mut active, owner.session(0), new), Some((0, 0)));
+    assert_eq!(motor_update(&mut active, owner.session(0), 0), None);
+}
+
 fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
@@ -345,7 +496,7 @@ impl Packets {
     /// changes), what is down (in [`Packets::down`]'s layout), its state.
     fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState, style: larp_game::prompts::InputStyle) {
         if self.prompt_activity(slot, pad, host::focused) {
-            larp_game::prompts::note_input(style);
+            physical_pad_input(slot, style);
         }
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
@@ -375,6 +526,7 @@ impl Packets {
 
     /// `slot` was found empty: the next pad there starts a count of its own.
     fn gone(&mut self, slot: usize) {
+        release_feedback(Some(slot));
         if self.packet[slot].take().is_some() { ACTIVITY.gone(slot); }
         self.prompt_previous[slot] = PadState::default();
     }
@@ -906,8 +1058,7 @@ pub struct Hub {
     /// Sets motor speeds on the host; taken by the rumble thread alone.
     rumbler: Mutex<Rumbler>,
     /// The motor levels the title asked for last on each pad and the rumble
-    /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
-    /// the high's.
+    /// thread has not set yet: feedback session << 32, low motor << 16, high.
     rumble: [AtomicU64; PADS],
     state: Mutex<State>,
     /// A device callback returned.
@@ -978,9 +1129,10 @@ impl Hub {
         });
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
+            let mut active = [None; PADS];
             loop {
                 std::thread::sleep(POLL);
-                hub.rumble();
+                hub.rumble(&mut active);
             }
         });
         hub
@@ -988,11 +1140,11 @@ impl Hub {
 
     /// Sets on the host the motor levels the title asked for since the last
     /// time, the newest per pad.
-    fn rumble(&self) {
+    fn rumble(&self, active: &mut [Option<u32>; PADS]) {
         for (slot, wanted) in self.rumble.iter().enumerate() {
-            let wanted = wanted.swap(0, Ordering::Relaxed);
-            if wanted & RUMBLE_SET != 0 {
-                (lock(&self.rumbler))(slot, (wanted >> 16) as u16, wanted as u16);
+            let wanted = wanted.swap(0, Ordering::Acquire);
+            if let Some((low, high)) = motor_update(&mut active[slot], FEEDBACK.session(slot), wanted) {
+                (lock(&self.rumbler))(slot, low, high);
             }
         }
     }
@@ -1610,6 +1762,7 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     if device.index >= PADS {
         return;
     }
+    let Some(session) = FEEDBACK.session(device.index) else { return };
     let [low, high, left_trigger, right_trigger] = if params.is_null() {
         [0.0; 4]
     } else {
@@ -1625,12 +1778,25 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // this from its input update; the host's call can block, and under the
     // source's lock it held up the readings as well.
     let asked = Instant::now();
-    let wanted = RUMBLE_SET | u64::from(speed(low)) << 16 | u64::from(speed(high));
-    device.hub().rumble[device.index].store(wanted, Ordering::Relaxed);
+    let wanted = (u64::from(session) << 32) | (u64::from(speed(low)) << 16) | u64::from(speed(high));
+    device.hub().rumble[device.index].store(wanted, Ordering::Release);
     stats::rumble(asked.elapsed());
 }
 
-const RUMBLE_SET: u64 = 1 << 32;
+/// XInput and native HID hold the last motor speed, while SDL refreshes it.
+/// Send a single explicit stop on handoff even if the game stops writing.
+fn motor_update(active: &mut Option<u32>, session: Option<u32>, wanted: u64) -> Option<(u16, u16)> {
+    if let Some(token) = session && (wanted >> 32) as u32 == token {
+        let speeds = ((wanted >> 16) as u16, wanted as u16);
+        *active = (speeds != (0, 0)).then_some(token);
+        return Some(speeds);
+    }
+    if *active != session && active.take().is_some() {
+        return Some((0, 0));
+    }
+    None
+}
+
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
         slot = format_args!("{SLOT:#x}"),
@@ -1857,7 +2023,7 @@ mod host {
     }
 
     /// Native PlayStation HID pad IDs currently assigned to each slot.
-    static PS_SLOT_IDS: [AtomicU64; PADS] = [const { AtomicU64::new(u64::MAX) }; PADS];
+    pub(super) static PS_SLOT_IDS: [AtomicU64; PADS] = [const { AtomicU64::new(u64::MAX) }; PADS];
 
     #[derive(Default)]
     pub(super) struct Host {
@@ -1871,7 +2037,7 @@ mod host {
                 // A replacement pad can arrive with the very same button down.
                 self.packets.gone(slot);
                 ACTIVITY.gone(slot);
-                PS_SLOT_IDS[slot].store(id, Ordering::Relaxed);
+                PS_SLOT_IDS[slot].store(id, Ordering::Release);
             }
         }
     }
@@ -1923,7 +2089,7 @@ mod host {
             }) {
                 self.ps_slot(slot, ps_id);
                 if self.packets.prompt_activity(slot, &ps_pad, focused) {
-                    larp_game::prompts::note_input(larp_game::prompts::InputStyle::PlayStation);
+                    physical_pad_input(slot, larp_game::prompts::InputStyle::PlayStation);
                 }
                 ACTIVITY.observe(slot, &ps_pad, now());
                 return Some(ps_pad);
@@ -1973,6 +2139,7 @@ mod host {
     /// Keys held down while our process has focus, none without it.
     pub(super) fn keys() -> Vec<KeyState> {
         if !focused() {
+            release_feedback(None);
             return Vec::new();
         }
         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).

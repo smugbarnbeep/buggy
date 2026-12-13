@@ -1,10 +1,12 @@
-//! Physical-input detection for experimental last-used prompt selection.
+//! Physical-input detection shared by prompt selection and controller feedback.
 use super::{KeyState, PadState};
 use std::sync::Mutex;
 
 fn axis_activity(before: f32, now: f32, deadzone: f32) -> bool {
+    // Letting go of an old stick or trigger after touching the keyboard must
+    // not hand control back to the pad on its way towards neutral.
     now.is_finite() && before.is_finite() && now.abs() > deadzone
-        && (before.abs() <= deadzone || (now - before).abs() >= 0.04)
+        && (before.abs() <= deadzone || before.signum() != now.signum() || now.abs() - before.abs() >= 0.04)
 }
 
 pub(super) fn pad_activity(before: &PadState, now: &PadState) -> bool {
@@ -54,7 +56,8 @@ impl KeyEdges {
 }
 
 pub(super) fn keys(keys: &[KeyState]) {
-    if !larp_game::prompts::follows_input() { return; }
+    // Fixed icons only affect display. Keep the physical key history even
+    // while no pad owns feedback, so a held key cannot retake it on wake.
     static EDGES: Mutex<KeyEdges> = Mutex::new(KeyEdges::new());
     let mnk = super::mouse::mnk_enabled();
     let revision = super::mouse::bindings_revision();
@@ -68,7 +71,10 @@ pub(super) fn keys(keys: &[KeyState]) {
         }
         keys
     });
-    if pressed { larp_game::prompts::note_input(larp_game::prompts::InputStyle::KeyCaps); }
+    if pressed {
+        super::release_feedback(None);
+        larp_game::prompts::note_input(larp_game::prompts::InputStyle::KeyCaps);
+    }
 }
 
 #[cfg(test)]
@@ -98,6 +104,8 @@ mod tests {
         assert!(pad_activity(&idle, &held));
         assert!(!pad_activity(&held, &held));
         assert!(!pad_activity(&held, &idle));
+        assert!(!pad_activity(&held, &PadState { left_x: 0.5, ..idle }));
+        assert!(!pad_activity(&PadState { right_trigger: 0.8, ..idle }, &PadState { right_trigger: 0.4, ..idle }));
         assert!(!pad_activity(&held, &PadState { left_x: 0.81, ..held }));
         assert!(pad_activity(&held, &PadState { left_x: -0.8, ..held }));
     }

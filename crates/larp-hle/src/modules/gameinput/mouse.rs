@@ -2519,6 +2519,9 @@ pub fn handle_window_message(
     };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    if message == wm::WM_KILLFOCUS {
+        super::release_feedback(None);
+    }
     if !mnk_enabled() {
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
@@ -2532,6 +2535,15 @@ pub fn handle_window_message(
     }
     if !REGISTERED.load(Ordering::Relaxed) {
         register_raw_mouse(hwnd);
+    }
+
+    // Handle the first click before capture, map or F10 can consume it.
+    // Ignore key repeats and synthetic WM_MOUSEMOVE events from cursor warps.
+    let mouse_press = matches!(message, wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN
+        | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN | wm::WM_MOUSEWHEEL);
+    let key_press = matches!(message, wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN) && (lparam & (1 << 30)) == 0;
+    if mouse_press || key_press {
+        super::release_feedback(None);
     }
 
     // Fast path for high-rate captured `WM_INPUT` packets: skip `mapmouse::is_map_active()`
@@ -2599,9 +2611,7 @@ pub fn handle_window_message(
 
     // The prompts follow the device used last (fork pull request 658): the mouse, while it looks. Its
     // buttons and wheel here; its motion where the raw counts are read ([`PromptMotion`]).
-    if (pointer_menu || CAPTURED.load(Ordering::Relaxed))
-        && matches!(message, wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN | wm::WM_MOUSEWHEEL)
-    {
+    if mouse_press && (pointer_menu || CAPTURED.load(Ordering::Relaxed)) {
         larp_game::prompts::note_input(larp_game::prompts::InputStyle::KeyCaps);
     }
     match message {
@@ -2758,7 +2768,9 @@ pub fn handle_window_message(
             false
         }
         wm::WM_INPUT => {
-            if !CAPTURED.load(Ordering::Relaxed) {
+            let captured = CAPTURED.load(Ordering::Relaxed);
+            // Uncaptured movement in a menu can still silence the controller.
+            if !captured && !super::controller_feedback_active() {
                 return false;
             }
             let mut raw = std::mem::MaybeUninit::<RAWINPUT>::zeroed();
@@ -2777,19 +2789,24 @@ pub fn handle_window_message(
                 if raw.header.dwType == RIM_TYPEMOUSE as u32 {
                     let m = unsafe { raw.data.mouse };
                     if (m.usFlags & 1) == 0 {
+                        if PROMPT_MOTION
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .moved(m.lLastX, m.lLastY, Instant::now())
+                        {
+                            super::release_feedback(None);
+                            if captured {
+                                larp_game::prompts::note_input(larp_game::prompts::InputStyle::KeyCaps);
+                            }
+                        }
+                        if !captured {
+                            return false;
+                        }
                         // Relative motion
                         RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
                         RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
                         if m.lLastX != 0 || m.lLastY != 0 {
                             crate::vehicle::note_mouse_motion();
-                        }
-                        if larp_game::prompts::follows_input()
-                            && PROMPT_MOTION
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .moved(m.lLastX, m.lLastY, Instant::now())
-                        {
-                            larp_game::prompts::note_input(larp_game::prompts::InputStyle::KeyCaps);
                         }
                         // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
                         if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {

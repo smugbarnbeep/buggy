@@ -29,6 +29,7 @@ def powershell(root, script, *args, reject=False):
     # Let Windows PowerShell load its own built-ins when invoked from PowerShell 7.
     env.pop("PSMODULEPATH", None)
     env["LARP_VEHICLE_LAYOUT"] = "2"  # Exercise stale-environment cleanup.
+    env.update(LARP_DS_SPEAKER="1", LARP_DS_POLICE_RADIO="1", LARP_DS_SPEAKER_GAIN_DB="6")
     env.update(LARP_EXP_WINDOW_CULL_ORDER="1", LARP_EXP_INDIRECT_DRAW_BUDGET="1",
                LARP_EXP_FRAME_PACING="1", LARP_EXP_MVFG="4", LARP_PIPELINE_WAIT_MS="17")
     result = subprocess.run(
@@ -80,15 +81,20 @@ def check_routes(root):
     pacing = $env:LARP_EXP_FRAME_PACING
     mvfg = $env:LARP_EXP_MVFG
     wait = $env:LARP_PIPELINE_WAIT_MS
+    speaker = $env:LARP_DS_SPEAKER
+    police = $env:LARP_DS_POLICE_RADIO
+    speaker_db = $env:LARP_DS_SPEAKER_GAIN_DB
 } | ConvertTo-Json -Compress
 """, encoding="utf-8-sig")
 
     def route(layout=None, speed=None, aim=None, hdr=None, white=None, threads="max",
-              *, windows=None, indirect=None, pacing=None, mvfg=None, wait=None):
+              *, windows=None, indirect=None, pacing=None, mvfg=None, wait=None,
+              speaker="0", police="0", speaker_db="0"):
         runtime = "larp-vice.exe"
         expected = dict(runtime=runtime, layout=layout, speed=speed, aim=aim, hdr=hdr,
                         white=white, threads=threads, windows=windows, indirect=indirect,
-                        pacing=pacing, mvfg=mvfg, wait=wait)
+                        pacing=pacing, mvfg=mvfg, wait=wait,
+                        speaker=speaker, police=police, speaker_db=speaker_db)
         actual = json.loads(powershell(root, probe).splitlines()[-1])
         for key in ("windows", "indirect", "pacing", "mvfg"):
             if actual[key] == "0":
@@ -108,6 +114,19 @@ def check_routes(root):
     game = root / "data/7952987A/settings.ini"
     originals = {path: path.read_bytes() for path in (game, options, controls)}
     route()
+    save("launcher:exp_ds_speaker=on")
+    route(speaker="1")
+    save("launcher:exp_ds_police_radio=on;launcher:exp_ds_speaker_db=12")
+    route(speaker="1", police="1", speaker_db="12")
+    save("launcher:exp_ds_speaker=off")
+    route(speaker_db="12")
+    save("launcher:exp_ds_police_radio=off;launcher:exp_ds_speaker_db=0")
+    state = root / "launcher.ini"
+    previous = state.read_bytes()
+    state.write_text("x\nadvanced = DS_SPEAKER=1;LARP_DS_POLICE_RADIO=1;DS_SPEAKER_GAIN_DB=6\n",
+                     encoding="ascii")
+    route()
+    state.write_bytes(previous)
     save("launcher:exp_window_cull_order=on")
     route(windows="1")
     save("launcher:exp_window_cull_order=off;launcher:exp_indirect_draw_budget=on")
@@ -155,6 +174,7 @@ def check_routes(root):
     for line in ["headlights = h", "horn = g", "jump = j"]:
         check(keys.count(line) == 1, f"Sparse custom profile dropped {line}")
     for key, invalid in (("vehicle_layout", "invalid"), ("exp_window_cull_order", "invalid"),
+                         ("exp_ds_speaker", "true"), ("exp_ds_police_radio", "2"), ("exp_ds_speaker_db", "18"),
                          ("exp_indirect_draw_budget", "invalid"), ("exp_frame_pacing", "invalid"),
                          ("exp_mvfg", "1"), ("exp_mvfg", "5")):
         (root / "launcher.ini").write_text(f"x\n{key} = {invalid}\n", encoding="ascii")

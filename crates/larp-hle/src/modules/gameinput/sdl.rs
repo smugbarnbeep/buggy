@@ -458,6 +458,8 @@ impl Thread<'_> {
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
+            lock(&self.shared.rumble)[slot] = None;
+            super::release_feedback(Some(slot));
         }
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
@@ -540,7 +542,14 @@ impl Thread<'_> {
                 .rumble
                 .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
                 .map(|(speeds, _)| speeds);
-            let Some(speeds @ (low, high)) = asked[slot].or(held) else {
+            // A handoff can occur after the hub queued a speed. Cancel any
+            // held SDL effect now, without waiting for its two-second expiry.
+            let request = if super::FEEDBACK.session(slot).is_some() {
+                asked[slot].or(held)
+            } else {
+                pad.rumble.is_some().then_some((0, 0))
+            };
+            let Some(speeds @ (low, high)) = request else {
                 continue;
             };
             let stop = speeds == (0, 0);
