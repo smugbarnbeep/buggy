@@ -1,4 +1,4 @@
-﻿# Modified 2026-12-12: Vice City theme and keyboard editor. GPL-3.0. Based on iceboerg00/larp-amd amd-4.7.1.
+﻿# Modified 2026-12-13: Vice City theme and keyboard editor. GPL-3.0. Based on iceboerg00/larp-amd amd-4.7.2.
 # The new launcher window (WPF, Windows PowerShell 5.1): the Play page, the benchmark, every option of the
 # in-game menu (F10), the keys, the fixes of options.ini and the tools, with a search over all options.
 # The options and their values come from launcher-options.json beside this file, made from the game's
@@ -147,10 +147,18 @@ function Camera-Option($key, $label, $hint, $default) {
         c=@('off','on'); restart=$true
     }
 }
-$displayTab = $data.tabs | Where-Object name -eq 'Display'
-$displayTab.sections[0].rows = @(
-    Camera-Option 'hdr' 'HDR10 output' 'Enable HDR in Windows first. LARP falls back to SDR if the display is in SDR mode.' 'off'
-) + $displayTab.sections[0].rows
+# 4.7.2 supplies HDR10 and paper white through launcher-options.json.
+foreach ($tab in $data.tabs) {
+    foreach ($section in $tab.sections) {
+        foreach ($row in $section.rows) {
+            if ($row.src -eq 'options' -and $row.k -eq 'compile_threads') {
+                $row.c = @('max','default','4','2')
+                $row.a = 'If pipeline preparation stalls near the end, try 4 or 2 threads on the next launch. Fewer threads can slow a full build.'
+                $row.restart = $true
+            }
+        }
+    }
+}
 $graphicsTab = $data.tabs | Where-Object name -eq 'Graphics'
 $graphicsTab.sections = @(
     [pscustomobject]@{
@@ -189,6 +197,8 @@ $classicKeys = @{
     dpad_right = 'RIGHT'
     aim_key = 'Z'
     shoot_key = 'X'
+    keyboard_driving = '1'
+    vehicle_action = 'none'
     handbrake = 'SPACE'
     right_stick_mouse = 'ALT'
     horn = 'G'
@@ -211,10 +221,10 @@ $gtaKeys = $classicKeys.Clone()
 $gtaKeys['cover'] = 'Q'
 $gtaKeys['dpad_up'] = 'UP'
 $gtaKeys['enter_vehicle'] = 'F'
-$gtaKeys['flight_pitch_down'] = 'NUM8'
-$gtaKeys['flight_pitch_up'] = 'NUM5'
-$gtaKeys['flight_roll_left'] = 'NUM4'
-$gtaKeys['flight_roll_right'] = 'NUM6'
+$gtaKeys['flight_pitch_down'] = 'DOWN, NUM8'
+$gtaKeys['flight_pitch_up'] = 'UP, NUM5'
+$gtaKeys['flight_roll_left'] = 'LEFT, NUM4'
+$gtaKeys['flight_roll_right'] = 'RIGHT, NUM6'
 $gtaKeys['flight_throttle_down'] = 'S, NUMSUBTRACT'
 $gtaKeys['flight_throttle_up'] = 'W, NUMADD'
 $gtaKeys['flight_yaw_left'] = 'A, NUM7'
@@ -242,8 +252,8 @@ $hints = @{
     enter_vehicle = 'Enter or leave a vehicle. Also activates Y interactions.'
     focus = 'Activate the special ability by clicking both sticks together.'
     handbrake = 'Hold to apply the handbrake while driving.'
-    headlights = 'Toggle lights in a vehicle. Hold to duck where supported.'
-    horn = 'Hold while driving to sound the horn. Overrides the on-foot key.'
+    headlights = 'Tap to toggle the lights. Uses Xbox B by default and Xbox X on Pattern 2.'
+    horn = 'Hold to sound the horn. With a horn key set on Pattern 2, the on-foot left stick key no longer honks.'
     interact = 'Use a D-pad Right interaction. For Y prompts, use the vehicle entry key.'
     jump = 'Melee or contextual X action. Reload depends on the game context.'
     left_stick_drag = 'Hold and move the mouse to operate the left stick in puzzles.'
@@ -263,6 +273,32 @@ foreach ($row in $controlsTab.sections.rows) {
     $row.l = $row.l -replace '^Sprint / Horn \(LS\)$','Sprint (LS)'
     $row.a = $row.a -replace ' Unbound by default.*$', ''
 }
+$vehicleGroup = $controlsTab.sections | Where-Object { $_.rows.k -contains 'headlights' }
+$vehicleGroup.rows = @(
+    [pscustomobject]@{
+        src='controls'; k='keyboard_driving'; l='Keyboard driving'; ph='1'; c=@('0','1'); restart=$true
+        names=[pscustomobject]@{ '0'='Off'; '1'='On' }
+        a='Use movement keys for gas and brake. Turn this on for Pattern 2 and vehicle bindings.'
+    }
+    [pscustomobject]@{
+        src='launcher'; k='vehicle_layout'; l='Vehicle layout'; dflt='default'; c=@('default','pattern2'); restart=$true
+        names=[pscustomobject]@{ default='Default'; pattern2='Pattern 2' }
+        a='Choose Pattern 2 if you use the second control layout in the game. This runs the Vice City companion.'
+        needs=@{ id='controls:keyboard_driving'; on=@('1'); why='Turn on Keyboard driving to use this layout.' }
+    }
+    [pscustomobject]@{
+        src='controls'; k='vehicle_action'; l='Vehicle interaction (X)'; ph='none'; c=@(); restart=$true
+        a='Extra X key for Pattern 2. Assigning Shift replaces lean while driving. The game chooses the action, which can include headlights.'
+        needs=@{ id='launcher:vehicle_layout'; on=@('pattern2'); why='Available on Pattern 2 with Keyboard driving on.' }
+    }
+) + @($vehicleGroup.rows)
+$classicKeys['flight_mouse'] = 'off'
+$gtaKeys['flight_mouse'] = 'on'
+$flightGroup = $controlsTab.sections | Where-Object { $_.rows.k -contains 'flight_pitch_up' }
+$flightGroup.rows = @([pscustomobject]@{
+    src='controls'; k='flight_mouse'; l='Mouse flight'; ph='off'; c=@('off','on'); restart=$true
+    a='In the pilot seat, pull back to climb and move sideways to roll. Push forward to dive. Capture the mouse with F6 if needed.'
+}) + @($flightGroup.rows)
 function Select-KeyPreset($preset) {
     $script:applyDriving = $true
     foreach ($key in $preset.Keys) {
@@ -284,11 +320,24 @@ function Show-KeyPresets {
     [void]$bar.Children.Add($reset)
     [void]$ui.Content.Children.Add($bar)
     [void]$ui.Content.Children.Add((Text 'Choose a layout, then Save. Restart the game to apply changes. Discard cancels unsaved edits.' 13 $muted))
-    [void]$ui.Content.Children.Add((Text 'Click to rebind. + adds a key. Delete clears it. Search by key or action. Turn Num Lock on for flight.' 13 $muted))
+    [void]$ui.Content.Children.Add((Text 'Click to rebind. + adds a key. Delete clears it. Search by key or action. Search Mouse flight to switch steering modes.' 13 $muted))
 }
 $opt = Read-Ini $ini '[;#]' $true
 $gameSet = Read-Ini $settingsFile ';'
 $keySet = Read-Ini $controlsFile '[;#]'
+# The runtime accepts aliases for 0 and 1. Keep the original text until the user edits this setting.
+if ($keySet.ContainsKey('keyboard_driving')) {
+    $keySet.keyboard_driving = if ($keySet.keyboard_driving -in '1','true','on') { '1' } else { '0' }
+} elseif ($keySet.profile -in 'custom','modern','default') {
+    $keySet.keyboard_driving = '0'
+}
+# A sparse custom or modern profile has no implicit vehicle shortcuts. Showing
+# the Classic keys here would also prevent an explicit H or G from being saved.
+if ($keySet.profile -in 'custom','modern','default') {
+    foreach ($k in 'headlights','horn','radio_wheel') {
+        if (!$keySet.ContainsKey($k)) { $keySet[$k] = 'none' }
+    }
+}
 $mineSet = Read-Launcher
 # the game's own values of its settings (title-values.ini, which the game writes at every start): what
 # "game default" stands for; empty until the game has run once with a build that writes it
@@ -319,6 +368,7 @@ function Value-Text([string]$id, [string]$v) { if ($id -eq 'state:console') { if
 function Real([string]$id) { $r = $rowsById[$id]; $v = $values[$id]; if ($v -eq 'default' -and $r -and $own.ContainsKey($r.k)) { [string]$own[$r.k] } else { $v } }
 # an option that does nothing as the others stand, and why
 function Idle-Why($r) {
+    if ($r.k -eq 'vehicle_action' -and $values['controls:keyboard_driving'] -ne '1') { return 'Available on Pattern 2 with Keyboard driving on.' }
     $n = $r.needs; if (-not $n) { return '' }
     $v = Real ([string]$n.id)
     if (($n.on -and @($n.on) -notcontains $v) -or ($n.off -and @($n.off) -contains $v)) { [string]$n.why } else { '' }
@@ -698,12 +748,12 @@ function New-Row($r, [string]$q = '', $section = $null) {
     $why = Idle-Why $r
     $right = New-Object Windows.Controls.StackPanel; $right.Orientation = 'Horizontal'
     $list = @($r.c | Where-Object { -not ($r.cardChoices -and $r.cardChoices.PSObject.Properties[$_] -and $r.cardChoices.$_ -ne $vendor) -or $_ -eq $now })
-    if ($r.src -eq 'controls') {
+    if ($r.src -eq 'controls' -and -not $list.Count) {
         # a key: click it and press the new one; several keys side by side
         $keys = Keys-Of $now
         if ($section) {
             foreach ($o in $section.rows) {
-                if ($o -ne $r -and $o.src -eq 'controls' -and @(Keys-Of $values[(Row-Id $o)] | Where-Object { $keys -contains $_ }).Count) { [void]$head.Children.Add((Tag-Block "also: $($o.l)" $accent)); break }
+                if ($o -ne $r -and $o.src -eq 'controls' -and -not $o.c.Count -and @(Keys-Of $values[(Row-Id $o)] | Where-Object { $keys -contains $_ }).Count) { [void]$head.Children.Add((Tag-Block "also: $($o.l)" $accent)); break }
             }
         }
         $i = 0
@@ -1436,10 +1486,13 @@ function Save-All {
     if ($set.Count) { Write-Ini $settingsFile $set '[picture]' }
     if ($o.Count) { Write-Ini $ini $o }
     if ($keys.Count) {
-        $keys.profile = 'custom'
-        if ($script:applyDriving -or -not $keySet.ContainsKey('keyboard_driving')) { $keys.keyboard_driving = '1' }
-        if ($script:applyDriving -or -not $keySet.Count) {
-            foreach ($name in $classicKeys.Keys) { $keys[$name] = $values["controls:$name"] }
+        # Changing driving mode alone leaves the selected profile and its key bindings intact.
+        if ($script:applyDriving -or $keys.Count -gt 1 -or -not $keys.ContainsKey('keyboard_driving')) {
+            $keys.profile = 'custom'
+            if (-not $keySet.ContainsKey('keyboard_driving')) { $keys.keyboard_driving = $values['controls:keyboard_driving'] }
+            if ($script:applyDriving -or -not $keySet.Count -or ($keySet.Count -eq 1 -and $keySet.ContainsKey('keyboard_driving'))) {
+                foreach ($name in $classicKeys.Keys) { $keys[$name] = $values["controls:$name"] }
+            }
         }
         Write-Ini $controlsFile $keys
         $script:applyDriving = $false

@@ -25,7 +25,11 @@ if ($Restore) {
     Write-Output 'Original launcher restored.'
     return
 }
-if ($current -ne $stock) { throw 'Requires the unmodified Windows AMD 4.7.1 launcher.' }
+# The previous release used the same launcher script but a different options table.
+if ((Get-FileHash -LiteralPath (Join-Path $bin 'launcher-options.json')).Hash -ne '978FB046555D6491C61BD13D9E350477FC6D7FBA146C9B68469743FBAE02784E') {
+    throw 'Install the original AMD 4.7.2 Windows package first.'
+}
+if ($current -ne $stock) { throw 'Requires the unmodified Windows AMD 4.7.2 launcher.' }
 if ((Test-Path $backup) -and (Get-FileHash $backup).Hash -ne $stock) { throw 'Unexpected backup file.' }
 $content = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'launcher2.ps1'))
 foreach ($asset in 'vice-logo.png','vice-sunset.png') {
@@ -37,7 +41,7 @@ try {
     foreach ($name in $helpers) {
         $source = Join-Path $PSScriptRoot $name
         $path = Join-Path $bin $name
-        if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing $name. Use the full release ZIP or build the companion from source." }
+        if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing $name. Build the companion and copy the full vice-city folder beside launcher.cmd." }
         if (Test-Path -LiteralPath $path) { throw "Existing $name in bin. Restore your previous version first." }
         [IO.File]::Copy($source, $path, $false)
         $added += $path
@@ -52,4 +56,3 @@ try {
     if (Test-Path $temp) { Remove-Item -LiteralPath $temp }
 }
 Write-Output 'Vice City theme installed. Open launcher.cmd.'
-
