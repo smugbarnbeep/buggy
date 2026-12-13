@@ -1,7 +1,17 @@
-# Vice City UI 1.5.0 for LARP AMD 4.7.3
+# Vice City UI 1.5.1 for LARP AMD 4.7.3
 
 An optional Windows launcher for the [AMD 4.7.3 Windows package](https://github.com/iceboerg00/larp-amd/releases/tag/amd-4.7.3). Installation preserves existing controls and keeps `bin\larp.exe` in place.
 
+
+## Save Manager
+
+Save in the game and close it. Open **Save Manager** in the launcher and choose **+ New archive**. Give the archive a name and optional notes about your mission, location or test. **Rename** edits either field later. Search by name, notes, date or slot ID. The list also shows when each archive was created, the files it contains and its size.
+
+Each archive keeps the entire set of slots and the matching profile storage together. It copies both `saves` and `storage` from `data\7952987A` into `save-archives` beside `launcher.cmd`. Names and notes stay in the archive metadata. The game's own filenames and 15-slot menu stay the same. You can keep more than 15 archives as long as you have disk space.
+
+**Restore** asks for confirmation, checks the archive and automatically backs up the current set before replacing it. To undo, select **Automatic** and restore the backup from just before the change. If the launcher reports an interrupted restore, keep the game closed and preserve both the current data and the entire archive folder for recovery.
+
+Use the standard data location. Custom DATA_DIR settings and linked save folders are unsupported. When moving installations, copy the entire `save-archives` folder along with your game data. Keep a separate backup on another drive for protection against disk failure.
 
 ## Experimental
 
@@ -20,7 +30,7 @@ These are experimental builds. Save before testing. If a change causes a crash, 
 
 ## Build and install
 
-Use the project's Windows build prerequisites, including Rust, MSVC, the Windows SDK and DXC. From the root of this source checkout, build the companion and copy it into the theme folder.
+Use the project's Windows build prerequisites, including Rust, MSVC, the Windows SDK and DXC. Save Manager runs entirely in the launcher. UI 1.5.1 reuses the 1.5.0 companion, so keep its version strings when rebuilding. From the root of this source checkout, build the companion and copy it into the theme folder.
 
 ```powershell
 $env:LARP_VERSION = 'amd-4.7.3-vice-1.5.0'
@@ -93,6 +103,8 @@ From the checkout root, supply a clean unpacked release and the companion built 
 cargo test --release --locked -p larp-hle --lib modules::gameinput::
 python tools\vice-city\tests\standard.py 'C:\path\to\stock-4.7.3' tools\vice-city\larp-vice.exe
 python tools\vice-city\tests\controls_migration.py 'C:\path\to\stock-4.7.3' tools\vice-city\larp-vice.exe
+powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File tools\vice-city\tests\save_manager.ps1
+python tools\vice-city\tests\save_ui.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.1.zip'
 ```
 
 ## Credits
