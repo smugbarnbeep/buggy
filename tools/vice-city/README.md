@@ -1,15 +1,29 @@
-# Vice City UI 1.4.2 for LARP AMD 4.7.2
+# Vice City UI 1.5.0 for LARP AMD 4.7.3
 
-An optional Windows launcher for the [AMD 4.7.2 Windows package](https://github.com/iceboerg00/larp-amd/releases/tag/amd-4.7.2). Installation preserves existing controls and keeps `bin\larp.exe` in place.
+An optional Windows launcher for the [AMD 4.7.3 Windows package](https://github.com/iceboerg00/larp-amd/releases/tag/amd-4.7.3). Installation preserves existing controls and keeps `bin\larp.exe` in place.
 
-![Vice City launcher on AMD 4.7.2](https://raw.githubusercontent.com/bizzlebug/larp-vice-city-ui/v1.4.2/Play472.png)
+
+## Experimental
+
+All four options start off. Save the settings and restart the game after each change. **Turn all off** resets these four controls together. The choices persist in `launcher.ini` until you turn them off.
+
+For a comparison, first try the same spot or benchmark route with all four off. Select just one change and repeat the route. Choose **mine** in Benchmark to test frame generation. The fixed benchmark disables frame generation. F9 shows performance in game. The next launch replaces `logs\launch.log` and `logs\system.log`, so save the logs after each run.
+
+| Option | What to check |
+| --- | --- |
+| [Night window flicker fix](https://github.com/iceboerg00/larp-amd/pull/1127) | Pan the camera across a skyline at night. Check whether a building's lit windows flicker or change colour. |
+| [Pipeline stutter reduction](https://github.com/iceboerg00/larp-amd/pull/1126) | Compare short freezes while driving. An eligible draw can be skipped for one frame. A saved numeric **Pipeline wait** is respected. Full becomes 8 ms for this run only. Set 8 ms manually for both runs if you want to isolate the change to indirect draws. |
+| [Even frame pacing](https://github.com/iceboerg00/larp-amd/pull/1103) | Use frame generation with DLSS, MVFG or FSR with the proxy off. Check smoothness during camera pans. XeSS and the FSR proxy control their own presentation. |
+| [Motion vector frame generation](https://github.com/iceboerg00/larp-amd/pull/1102) | Use FSR or DLSS upscaling. Start at 2x, then try 3x or 4x. Compare ghosting, latency, base FPS and displayed FPS. Off restores the previous generator and multiplier on the next launch. |
+
+These are experimental builds. Save before testing. If a change causes a crash, turn it off and restart. A change of executable can trigger a pipeline cache check. Keep your cache.
 
 ## Build and install
 
 Use the project's Windows build prerequisites, including Rust, MSVC, the Windows SDK and DXC. From the root of this source checkout, build the companion and copy it into the theme folder.
 
 ```powershell
-$env:LARP_VERSION = 'amd-4.7.2-vice-1.4.2'
+$env:LARP_VERSION = 'amd-4.7.3-vice-1.5.0'
 $env:LARP_RELEASE_VERSION = $env:LARP_VERSION
 $env:CARGO_PROFILE_RELEASE_LTO = 'off'
 $env:CARGO_PROFILE_RELEASE_DEBUG = '0'
@@ -19,7 +33,7 @@ Copy-Item -LiteralPath target\release\larp.exe -Destination tools\vice-city\larp
 ```
 
 1. Finish any shader build and close the launcher and game. If an earlier theme is installed, restore it using its own folder before replacing anything.
-2. Copy the full `tools\vice-city` folder next to `launcher.cmd` in an unpacked AMD 4.7.2 release. Keep the folder there for the artwork and restore script.
+2. Copy the full `tools\vice-city` folder next to `launcher.cmd` in an unpacked AMD 4.7.3 release. Keep the folder there for the artwork and restore script.
 3. Open PowerShell beside `launcher.cmd` and run the following command.
 
 ```powershell
@@ -36,7 +50,6 @@ The GTA V PC preset enables **Mouse flight**. Pull back to climb, push forward t
 
 ### Pattern 2 vehicle controls
 
-![Keyboard driving and Pattern 2 vehicle controls](https://raw.githubusercontent.com/bizzlebug/larp-vice-city-ui/v1.4.2/Pattern2.png)
 
 Use this with the game's second control layout. The launcher cannot detect the in-game layout.
 
@@ -49,11 +62,11 @@ Pattern 2 sends Xbox X for headlights while driving. The default layout uses B. 
 
 ## Display, camera and shaders
 
-- **Display** uses the AMD 4.7.2 **HDR10** and **HDR paper white** settings. Enable Windows HDR on your gaming display first.
+- **Display** uses the AMD 4.7.3 **HDR10** and **HDR paper white** settings. Enable Windows HDR on your gaming display first.
 - **Graphics → Camera effects** has independent **Speed vignette** and **Aim vignette** switches. Both default to On. Disabling either is experimental and may change exposure or trigger shader rebuilding.
 - The shader compilation thread selector offers **4** and **2** for systems where pipeline preparation stalls. Fewer threads may slow a full build.
 
-By default the launcher uses the stock executable. Pattern 2 or either disabled vignette selects `larp-vice.exe` for play, shader preparation and benchmarks. Clear conflicting advanced switches before comparing settings.
+By default the launcher uses the stock executable. Enabling an experiment or Pattern 2, or disabling either vignette, selects `larp-vice.exe` for play, shader preparation and benchmarks. Clear conflicting advanced switches before comparing settings.
 
 ## Restore before upgrading
 
@@ -71,7 +84,7 @@ From the checkout root, supply a clean unpacked release and the companion built 
 
 ```powershell
 cargo test --release --locked -p larp-hle --lib modules::gameinput::
-python tools\vice-city\tests\standard.py 'C:\path\to\stock-4.7.2' tools\vice-city\larp-vice.exe
+python tools\vice-city\tests\standard.py 'C:\path\to\stock-4.7.3' tools\vice-city\larp-vice.exe
 ```
 
 ## Credits

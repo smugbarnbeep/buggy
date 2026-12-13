@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 $bin = Join-Path (Split-Path $PSScriptRoot) 'bin'
 $file = Join-Path $bin 'launcher2.ps1'
 $backup = "$file.vice-original"
-$stock = '0E3A027762994726009916E2F83E27119EF393C860548A4F42055B1255B68F97'
+$stock = '232926F35738317830AB36B0E3FB1CA8060C4D22FFE37FFCBA76F687DACFC640'
 $current = (Get-FileHash $file).Hash
 $helpers = 'vice-launch.ps1','larp-vice.exe'
 if ($Restore) {
@@ -25,11 +25,11 @@ if ($Restore) {
     Write-Output 'Original launcher restored.'
     return
 }
-# The previous release used the same launcher script but a different options table.
-if ((Get-FileHash -LiteralPath (Join-Path $bin 'launcher-options.json')).Hash -ne '978FB046555D6491C61BD13D9E350477FC6D7FBA146C9B68469743FBAE02784E') {
-    throw 'Install the original AMD 4.7.2 Windows package first.'
+# The 4.7.3 controls editor depends on the matching Classic and Modern layouts.
+if ((Get-FileHash -LiteralPath (Join-Path $bin 'launcher-options.json')).Hash -ne '81104ED4E0DDB9AFEF59BDC450F79EE347F91FD2DC9951E6251A86BB0D27AB17') {
+    throw 'Install the original AMD 4.7.3 Windows package first.'
 }
-if ($current -ne $stock) { throw 'Requires the unmodified Windows AMD 4.7.2 launcher.' }
+if ($current -ne $stock) { throw 'Requires the unmodified Windows AMD 4.7.3 launcher.' }
 if ((Test-Path $backup) -and (Get-FileHash $backup).Hash -ne $stock) { throw 'Unexpected backup file.' }
 $content = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'launcher2.ps1'))
 foreach ($asset in 'vice-logo.png','vice-sunset.png') {

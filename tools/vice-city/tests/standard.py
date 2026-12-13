@@ -1,4 +1,4 @@
-"""Windows smoke test for the optional AMD 4.7.2 launcher.
+"""Windows smoke test for the optional AMD 4.7.3 launcher.
 
 Run from the checkout with Python 3 and Windows PowerShell 5.1:
     python tools/vice-city/tests/standard.py <stock-folder> <compiled-larp.exe>
@@ -29,6 +29,8 @@ def powershell(root, script, *args, reject=False):
     # Let Windows PowerShell load its own built-ins when invoked from PowerShell 7.
     env.pop("PSMODULEPATH", None)
     env["LARP_VEHICLE_LAYOUT"] = "2"  # Exercise stale-environment cleanup.
+    env.update(LARP_EXP_WINDOW_CULL_ORDER="1", LARP_EXP_INDIRECT_DRAW_BUDGET="1",
+               LARP_EXP_FRAME_PACING="1", LARP_EXP_MVFG="4", LARP_PIPELINE_WAIT_MS="17")
     result = subprocess.run(
         ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
          "Bypass", "-STA", "-File", str(script), *args],
@@ -73,14 +75,25 @@ def check_routes(root):
     hdr = $env:LARP_HDR
     white = $env:LARP_HDR_PAPER_WHITE
     threads = $env:LARP_PRELOAD_THREADS
+    windows = $env:LARP_EXP_WINDOW_CULL_ORDER
+    indirect = $env:LARP_EXP_INDIRECT_DRAW_BUDGET
+    pacing = $env:LARP_EXP_FRAME_PACING
+    mvfg = $env:LARP_EXP_MVFG
+    wait = $env:LARP_PIPELINE_WAIT_MS
 } | ConvertTo-Json -Compress
 """, encoding="utf-8-sig")
 
-    def route(layout=None, speed=None, aim=None, hdr=None, white=None, threads="max"):
-        runtime = "larp-vice.exe" if layout or speed or aim else "larp.exe"
+    def route(layout=None, speed=None, aim=None, hdr=None, white=None, threads="max",
+              *, windows=None, indirect=None, pacing=None, mvfg=None, wait=None):
+        vice = any((layout, speed, aim, windows, indirect, pacing, mvfg))
+        runtime = "larp-vice.exe" if vice else "larp.exe"
         expected = dict(runtime=runtime, layout=layout, speed=speed, aim=aim, hdr=hdr,
-                        white=white, threads=threads)
+                        white=white, threads=threads, windows=windows, indirect=indirect,
+                        pacing=pacing, mvfg=mvfg, wait=wait)
         actual = json.loads(powershell(root, probe).splitlines()[-1])
+        for key in ("windows", "indirect", "pacing", "mvfg"):
+            if actual[key] == "0":
+                actual[key] = None
         check(actual == expected, f"Expected {expected}, got {actual}")
 
     def save(settings):
@@ -89,10 +102,37 @@ def check_routes(root):
                             "-TestSet", settings)
         check("saved; changed now: 0" in result, f"Failed to save {settings}")
 
+    # Toggle one experiment at a time through the WPF settings editor. A fresh
+    # process reads the saved choices, independent of the inherited shell.
+    options = root / "options.ini"
+    controls = root / "controls.ini"
+    game = root / "data/7952987A/settings.ini"
+    originals = {path: path.read_bytes() for path in (game, options, controls)}
     route()
+    save("launcher:exp_window_cull_order=on")
+    route(windows="1")
+    save("launcher:exp_window_cull_order=off;launcher:exp_indirect_draw_budget=on")
+    route(indirect="1", wait="8")
+    check(options.read_bytes() == originals[options], "Temporary wait budget changed options.ini")
+    options.write_bytes(originals[options].replace(b"pipeline_wait = full", b"pipeline_wait = 4"))
+    route(indirect="1", wait="4")
+    options.write_bytes(originals[options])
+    save("launcher:exp_indirect_draw_budget=off;launcher:exp_frame_pacing=on")
+    route(pacing="1")
+    for multiplier in ("2", "3", "4"):
+        save(f"launcher:exp_frame_pacing=off;launcher:exp_mvfg={multiplier}")
+        route(mvfg=multiplier)
+        check(game.read_bytes() == originals[game], "MVFG changed the saved frame generator")
+    save("launcher:exp_window_cull_order=on;launcher:exp_indirect_draw_budget=on;launcher:exp_frame_pacing=on")
+    route(windows="1", indirect="1", pacing="1", mvfg="4", wait="8")
+    save("launcher:exp_window_cull_order=off;launcher:exp_indirect_draw_budget=off;"
+         "launcher:exp_frame_pacing=off;launcher:exp_mvfg=off")
+    route()
+    for path, content in originals.items():
+        check(path.read_bytes() == content, f"Experimental switches rewrote {path.name}")
+
     save("launcher:vehicle_layout=pattern2;controls:keyboard_driving=1;controls:vehicle_action=Shift")
     route(layout="2")
-    controls = root / "controls.ini"
     saved = controls.read_bytes()
     keys = saved.decode("utf-8-sig").lower().splitlines()
     for line in ["keyboard_driving = 1", "vehicle_action = shift", "headlights = m", "jump = j",
@@ -115,8 +155,11 @@ def check_routes(root):
     keys = controls.read_text("utf-8-sig").lower().splitlines()
     for line in ["headlights = h", "horn = g", "jump = j"]:
         check(keys.count(line) == 1, f"Sparse custom profile dropped {line}")
-    (root / "launcher.ini").write_text("x\nvehicle_layout = invalid\n", encoding="ascii")
-    powershell(root, probe, reject=True)
+    for key, invalid in (("vehicle_layout", "invalid"), ("exp_window_cull_order", "invalid"),
+                         ("exp_indirect_draw_budget", "invalid"), ("exp_frame_pacing", "invalid"),
+                         ("exp_mvfg", "1"), ("exp_mvfg", "5")):
+        (root / "launcher.ini").write_text(f"x\n{key} = {invalid}\n", encoding="ascii")
+        powershell(root, probe, reject=True)
     probe.unlink()
 
 
@@ -128,7 +171,11 @@ def exercise(stock, companion, root):
     (binary / "larp.exe").touch()
     (root / "game_scarlett_master.exe").touch()
     (root / "game-dir.txt").write_text(str(root), encoding="utf-8-sig")
-    (root / "options.ini").write_text("xess_fg = off\n", encoding="ascii")
+    (root / "options.ini").write_text("xess_fg = off\npipeline_wait = full\n", encoding="ascii")
+    game = root / "data/7952987A/settings.ini"
+    game.parent.mkdir(parents=True)
+    game.write_text("[picture]\nframe_generator = fsr\nframe_generation = 2x\nresolution = 1920x1080\n",
+                    encoding="ascii")
     controls = root / "controls.ini"
     controls.write_text("profile = custom\nkeyboard_driving = 0\nheadlights = M\njump = J\n"
                         "horn = Mouse3\ncrouch = C\nflight_mouse = on\n", encoding="ascii")
@@ -160,4 +207,5 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with TemporaryDirectory(prefix="Vice City test ") as temp:
         exercise(args.stock, args.companion, Path(temp))
-    print("PASS install and restore guards, saved controls, six launch configurations and stock restore")
+    print("PASS install and restore guards, saved controls, independent and combined experiments, "
+          "pipeline budgets, runtime selection and stock restore")
