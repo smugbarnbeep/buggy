@@ -573,7 +573,7 @@ pub fn menu_choices(exe: &Path) {
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 14] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 16] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -585,6 +585,8 @@ pub fn menu_choices(exe: &Path) {
             "keys" => Some("keys"),
             _ => None,
         }),
+        ("ultimate_edition", "LARP_ULTIMATE_EDITION", |v| (v == "1").then_some("1")),
+        ("vice_city_pack", "LARP_VICE_CITY_PACK", |v| (v == "1").then_some("1")),
         ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),

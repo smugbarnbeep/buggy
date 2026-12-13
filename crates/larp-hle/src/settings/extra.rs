@@ -63,6 +63,8 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("keys", "look.prompts.keys")],
         first: Some("LARP_PROMPTS"),
     },
+    Start { key: "ultimate_edition", store: Store::Menu, values: OFF_ON, first: Some("LARP_ULTIMATE_EDITION") },
+    Start { key: "vice_city_pack", store: Store::Menu, values: OFF_ON, first: Some("LARP_VICE_CITY_PACK") },
     Start {
         key: "ds_triggers",
         store: Store::Menu,
