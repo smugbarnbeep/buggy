@@ -499,7 +499,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "antilag2",
         page: Page::Picture,
         label: "AMD Anti-Lag 2",
-        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. AMD cards. Off by itself while frame generation runs.",
+        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. AMD cards. Runs with FSR frame generation only through AMD's swap chain (launcher: Frame generation pacing); paused with larp's pacing, the default, and with XeSS frame generation.",
         target: Target::AntiLag2,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,

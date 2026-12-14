@@ -1133,13 +1133,18 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `frame_game_state_ingame_tick_q(state)`: the driver's
-/// sleep with the start of a frame's simulation and that simulation's end
-/// (`larp_gpu::reflex`). Anti-Lag 2 is not called here but where the title's
-/// frame begins (`larp_gpu::antilag`, as SAS CNF LARP LAUNCHER has it).
+/// In place of `frame_game_state_ingame_tick_q(state)`: before the tick
+/// reads the pads, AMD's Anti-Lag 2 frame mark, in which the driver may
+/// delay the tick (`larp_gpu::antilag`; unless `LARP_ANTILAG2_AT=frame`
+/// moves it to the frame's start), then the driver's sleep with the start of
+/// a frame's simulation and that simulation's end (`larp_gpu::reflex`). The
+/// two are never on together on one card (a card has NVAPI's driver or
+/// AMD's, not both).
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    #[cfg(windows)]
+    larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
@@ -1171,7 +1176,8 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
 /// before the title runs.
 pub fn reflex(blake3_hex: &str, base: usize) {
     let hooks = larp_game::hooks::hooks(blake3_hex);
-    const NO_TICK: &str = "Reflex's markers have no simulation and its sleep is not called";
+    const NO_TICK: &str =
+        "Reflex's markers have no simulation and its sleep is not called; Anti-Lag 2 delays the frame's start instead";
     const NO_POST: &str = "no present carries its tick's frame number, and a change of upscaler waits for the next start";
     let places = [
         ("frame_game_state_ingame_tick_q", hooks.and_then(|h| h.ingame_tick), ingame_ticking as *const () as usize, &INGAME_TICK, NO_TICK),
@@ -1189,6 +1195,11 @@ pub fn reflex(blake3_hex: &str, base: usize) {
                 tracing::debug!("hook: {name} at title+{:#x} (Reflex)", f.rva);
                 if std::ptr::eq(original, &POST_FRAME_TOKEN) {
                     larp_hle::dlss::render_thread_hooked();
+                }
+                // Anti-Lag 2's frame mark is made at the tick, before the pads are read.
+                #[cfg(windows)]
+                if std::ptr::eq(original, &INGAME_TICK) {
+                    larp_hle::antilag::tick_hooked();
                 }
             }
             Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {without}", f.rva),

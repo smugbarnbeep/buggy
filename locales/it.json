@@ -286,7 +286,7 @@
         "pool.upload": "upload, staging",
         "setting.alpha_transmission.about": "Qualità della luce attraverso superfici sottili (foglie, tessuto).",
         "setting.alpha_transmission.label": "Luce attraverso superfici sottili",
-        "setting.antilag2.about": "Il driver avvia la logica di gioco di ogni fotogramma il più tardi possibile, così i comandi del controller si vedono prima. Schede AMD. Si disattiva da solo durante la generazione di fotogrammi.",
+        "setting.antilag2.about": "Il driver avvia la logica di gioco di ogni fotogramma il più tardi possibile, così i comandi del controller si vedono prima. Schede AMD. Funziona con la generazione di fotogrammi FSR solo tramite la swap chain di AMD (launcher: cadenza della generazione di fotogrammi); in pausa con la cadenza di larp (predefinita) e con XeSS.",
         "setting.antilag2.label": "AMD Anti-Lag 2",
         "setting.async_compute_enabled.about": "Permette al gioco di eseguire lavoro sulla sua coda di calcolo asincrona.",
         "setting.async_compute_enabled.label": "Calcolo asincrono",

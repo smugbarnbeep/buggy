@@ -287,8 +287,10 @@ pub(crate) extern "system" fn wait(
         crate::cardmem::pressure_tick(frame);
         crate::stall::start();
         crate::reflex::submit_begin();
-        // Before the title reads its controls for the frame: AMD's
-        // Anti-Lag 2 may hold it back here.
+        // AMD's Anti-Lag 2 may hold the frame back here, where its mark is
+        // made at the frame's start: a build without the game tick's hook,
+        // or `LARP_ANTILAG2_AT=frame`. Otherwise it is made at the tick, on
+        // the update thread, where the pads are read (`crate::antilag`).
         #[cfg(windows)]
         crate::antilag::frame_begins();
         if !token.is_null() {

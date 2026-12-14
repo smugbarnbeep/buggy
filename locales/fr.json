@@ -289,7 +289,7 @@
         "pool.upload": "envoi / staging",
         "setting.alpha_transmission.about": "Qualité de la lumière traversant les surfaces fines (feuilles, tissu).",
         "setting.alpha_transmission.label": "Lumière surfaces fines",
-        "setting.antilag2.about": "Démarre la logique de jeu au plus tard pour réduire la latence. Désactivé pendant la génération d'images (AMD).",
+        "setting.antilag2.about": "Démarre la logique de jeu au plus tard pour réduire la latence. Fonctionne avec la génération d'images FSR uniquement via la swap chain d'AMD (lanceur : cadencement de la génération d'images) ; en pause avec le cadencement de larp (par défaut) et avec XeSS (AMD).",
         "setting.antilag2.label": "AMD Anti-Lag 2",
         "setting.async_compute_enabled.about": "Autorise le titre à utiliser sa file de calcul asynchrone.",
         "setting.async_compute_enabled.label": "Calcul asynchrone",

@@ -891,7 +891,8 @@ mod sampler {
                 _ => (larp_core::i18n::text("menu.choice.off").to_owned(), Tone::Dim),
             };
             rows.push(line(larp_core::i18n::text("perf.frame_gen"), fg, fg_tone));
-            // AMD Anti-Lag 2: on with the frames it paced, paused while frame generation runs.
+            // AMD Anti-Lag 2: on with the frames it paced (FSR frame generation through AMD's swap
+            // chain included), paused while frames are generated any other way.
             {
                 use crate::antilag::State;
                 match crate::antilag::status() {
