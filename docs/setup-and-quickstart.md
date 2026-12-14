@@ -86,7 +86,10 @@ If this leaves room on the card, try `stream_budget = 3200` in `Larp/options.ini
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
 > Yes! Do **not** double-click `larp.exe` directly — `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
 
-### Step 5 — Wait for Shader Precompilation at Startup!
+### Step 5 — Wait for the Pipelines at the First Start!
+> [!NOTE]
+> The launcher's **Prepare Shaders** only translates the game's shaders into the cache ahead of time. It does not build the pipelines (what your card's driver compiles from them): those are built here, at the game's first start, even after preparing. Preparing shortens the wait a little; it does not remove it.
+
 On first launch (or after clearing `Larp\cache`), **all keyboard, mouse, and controller input is intentionally held** until the pipeline compilation counter at the top of the window reaches 100%. Once `play.log` prints:
 ```text
 pipelines: every queued one is made, the title gets its input

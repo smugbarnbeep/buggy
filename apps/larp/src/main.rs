@@ -156,6 +156,9 @@ enum Command {
     },
     /// Pre-warm the gameplay disk shader cache (`LARP_CACHE_DIR/shaders`)
     /// using the exact same host device limits and cache key as `larp run`.
+    /// This translates shaders only: the game's pipelines are built at its
+    /// first start, with or without `--pipelines` (which builds stand-in
+    /// pipelines, not the game's own).
     PrepareShaders {
         paths: Vec<PathBuf>,
         /// Also warm host D3D12 pipelines for each translated shader.
