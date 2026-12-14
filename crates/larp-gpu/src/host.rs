@@ -1985,20 +1985,90 @@ fn vkd3d_reports_faults() -> Option<String> {
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
-/// The host GPU, created on first use; `None` without one (a run then
-/// behaves as before: nothing executes).
+/// The host GPU, created on first use; `None` without one (optional users
+/// then do without it; a run stops before the title starts,
+/// [`require_host_device`]).
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
         Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+            tracing::error!(error = %e.error, "host device: no D3D12 device; command lists will not run");
+            let _ = HOST_FAILURE.set(e.startup_message());
             None
         }
     })
     .as_ref()
 }
 
-fn create() -> windows::core::Result<Host> {
+/// The first failure to make the host device, as said to the player at the
+/// start ([`require_host_device`]). Set once, with [`HOST`]: an optional
+/// probe that met the failure first does not hide it, and nothing retries.
+static HOST_FAILURE: OnceLock<String> = OnceLock::new();
+
+/// Called before the title's code starts: the host device, or why there is
+/// none. Without it the title's first texture read-back (the water's) stops
+/// the run later with `0xC0000409` ("no host copy of the texture"), which
+/// says nothing about the cause. Reuses the device an earlier probe made (or
+/// its failure); makes it here if nothing asked for it yet.
+pub fn require_host_device() -> Result<(), &'static str> {
+    match host() {
+        Some(_) => Ok(()),
+        None => Err(HOST_FAILURE.get().map_or("larp could not start Direct3D 12.", String::as_str)),
+    }
+}
+
+/// Why the host device could not be made: the error, and whether it is
+/// the adapter's answer that it has no enhanced barriers (an error code
+/// alone cannot say so: `D3D12CreateDevice` can fail with the same
+/// `DXGI_ERROR_UNSUPPORTED`).
+struct DeviceFailure {
+    error: windows::core::Error,
+    missing_barriers: bool,
+}
+
+impl From<windows::core::Error> for DeviceFailure {
+    fn from(error: windows::core::Error) -> Self {
+        Self { error, missing_barriers: false }
+    }
+}
+
+/// `D3D12_ERROR_INVALID_REDIST`: the Agility SDK beside the exe
+/// (`D3D12SDKVersion`, `D3D12SDKPath`, `apps/larp/src/agility.rs`) does not
+/// fit it.
+const D3D12_ERROR_INVALID_REDIST: u32 = 0x887E_0003;
+
+impl DeviceFailure {
+    /// Keeps this failure as the one to report, unless an Agility SDK failure
+    /// is already kept: that one holds for the whole process and says what to
+    /// do, whatever the next adapter answers.
+    fn remember(self, last: &mut Option<Self>) {
+        if !last.as_ref().is_some_and(|e| e.error.code().0 as u32 == D3D12_ERROR_INVALID_REDIST) {
+            *last = Some(self);
+        }
+    }
+
+    /// The message for the player.
+    fn startup_message(&self) -> String {
+        const LAPTOP: &str = "On a laptop with two graphics chips, set larp.exe to the high-performance GPU in \
+                              Windows' graphics settings.";
+        match self.error.code().0 as u32 {
+            D3D12_ERROR_INVALID_REDIST => format!(
+                "larp could not start Direct3D 12: the D3D12 folder beside larp.exe does not fit this larp.exe \
+                 (0x{D3D12_ERROR_INVALID_REDIST:08X}). Reinstall larp so that folder is complete."
+            ),
+            code if self.missing_barriers => format!(
+                "larp could not start Direct3D 12: the graphics card or its driver has no D3D12 enhanced barriers, \
+                 which larp needs (0x{code:08X}). Update the graphics driver. {LAPTOP}"
+            ),
+            code => format!(
+                "larp could not start Direct3D 12 (0x{code:08X}: {}). Update the graphics driver. {LAPTOP}",
+                self.error.message().trim_end_matches(['.', ' ', '\r', '\n'])
+            ),
+        }
+    }
+}
+
+fn create() -> Result<Host, DeviceFailure> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
     // And PIX's capture libraries hook its making.
@@ -2259,8 +2329,8 @@ fn create() -> windows::core::Result<Host> {
 /// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
-unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
-    let mut last_err: Option<windows::core::Error> = None;
+unsafe fn create_host_device() -> Result<ID3D12Device, DeviceFailure> {
+    let mut last_err: Option<DeviceFailure> = None;
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
         while let Ok(adapter) = unsafe {
@@ -2311,10 +2381,10 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                             adapter = %name,
                             vendor = format_args!("{vendor:#06x}"),
                             vram_mb,
-                            error = %e,
+                            error = %e.error,
                             "host device: skipping adapter without enhanced barriers"
                         );
-                        last_err = Some(e);
+                        e.remember(&mut last_err);
                     }
                 },
                 Err(e) => {
@@ -2325,15 +2395,23 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                         error = %e,
                         "host device: skipping adapter (D3D12CreateDevice failed)"
                     );
-                    last_err = Some(e);
+                    DeviceFailure::from(e).remember(&mut last_err);
                 }
             }
         }
     }
+    // The default adapter. A failure here is reported as the one kept from the
+    // enumeration, which names the high-performance adapter's reason.
     let mut device: Option<ID3D12Device> = None;
-    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
-    let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
-    enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
+    if let Err(e) = unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) } {
+        return Err(last_err.unwrap_or_else(|| e.into()));
+    }
+    let Some(device) = device else {
+        return Err(last_err.unwrap_or_else(|| windows::core::Error::empty().into()));
+    };
+    if let Err(e) = enhanced_barriers(&device) {
+        return Err(last_err.unwrap_or(e));
+    }
     Ok(device)
 }
 
@@ -2344,24 +2422,13 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
 /// barriers (`crate::barriers`), and a title texture's host texture is
 /// made in the layout the title names, which `ID3D12Device10` takes. The
 /// error names the missing one; a device without it is no host device.
-fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
+fn enhanced_barriers(device: &ID3D12Device) -> Result<(), DeviceFailure> {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
     // SAFETY: writes `options` of the given size.
     let res = unsafe {
         device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut options).cast(), size_of_val(&options) as u32)
     };
-    if let Err(e) = res {
-        return Err(windows::core::Error::new(
-            e.code(),
-            &format!("CheckFeatureSupport(D3D12_OPTIONS12) failed, so enhanced barriers could not be queried: {e}"),
-        ));
-    }
-    if !options.EnhancedBarriersSupported.as_bool() {
-        return Err(windows::core::Error::new(
-            DXGI_ERROR_UNSUPPORTED,
-            "the adapter reports D3D12_OPTIONS12.EnhancedBarriersSupported = false, which the layer requires",
-        ));
-    }
+    check_barrier_support(res.map(|()| options.EnhancedBarriersSupported.as_bool()))?;
     device.cast::<ID3D12Device10>().map_err(|e| {
         windows::core::Error::new(
             e.code(),
@@ -2378,7 +2445,83 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
                 "the host device's command lists are no ID3D12GraphicsCommandList7 (D3D12 enhanced barriers), \
                  which the layer requires",
             )
-        })
+        })?;
+    Ok(())
+}
+
+/// The answer of the enhanced barriers query: a failed query is that error
+/// (not a missing feature); a `false` is the missing feature.
+fn check_barrier_support(query: windows::core::Result<bool>) -> Result<(), DeviceFailure> {
+    match query {
+        Ok(true) => Ok(()),
+        Err(e) => Err(windows::core::Error::new(
+            e.code(),
+            format!("CheckFeatureSupport(D3D12_OPTIONS12) failed, so enhanced barriers could not be queried: {e}"),
+        )
+        .into()),
+        Ok(false) => Err(DeviceFailure {
+            error: windows::core::Error::new(
+                DXGI_ERROR_UNSUPPORTED,
+                "the adapter reports D3D12_OPTIONS12.EnhancedBarriersSupported = false, which the layer requires",
+            ),
+            missing_barriers: true,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod device_start_tests {
+    use super::*;
+
+    fn failure(code: u32) -> DeviceFailure {
+        windows::core::Error::from_hresult(windows::core::HRESULT(code as i32)).into()
+    }
+
+    #[test]
+    fn only_the_feature_answer_says_barriers_are_missing() {
+        let mut unsupported = failure(0x887A_0004);
+        assert!(unsupported.startup_message().starts_with("larp could not start Direct3D 12 (0x887A0004"));
+        unsupported.missing_barriers = true;
+        assert!(unsupported.startup_message().contains("no D3D12 enhanced barriers, which larp needs (0x887A0004)"));
+        assert!(failure(0x887E_0003).startup_message().contains("D3D12 folder beside larp.exe"));
+    }
+
+    #[test]
+    fn a_failed_feature_query_is_not_a_missing_feature() {
+        let failed = check_barrier_support(Err(failure(0x8000_4005).error)).err().unwrap();
+        assert!(!failed.missing_barriers);
+        assert_eq!(failed.error.code().0 as u32, 0x8000_4005);
+        assert!(check_barrier_support(Ok(false)).err().unwrap().missing_barriers);
+        assert!(check_barrier_support(Ok(true)).is_ok());
+    }
+
+    #[test]
+    fn a_later_adapter_does_not_hide_the_agility_sdk_failure() {
+        let mut last = None;
+        for code in [0x8000_4005, 0x887E_0003, 0x887A_0004] {
+            failure(code).remember(&mut last);
+        }
+        assert_eq!(last.unwrap().error.code().0 as u32, 0x887E_0003);
+        let mut last = None;
+        for code in [0x887E_0003 - 1, 0x8000_4005] {
+            failure(code).remember(&mut last);
+        }
+        assert_eq!(last.unwrap().error.code().0 as u32, 0x8000_4005, "otherwise the last one is kept");
+    }
+
+    /// The message this machine's start would show. Needs a D3D12 device to
+    /// mean anything; prints it, and only checks it is one of the forms.
+    #[test]
+    #[ignore = "hardware: makes the host device"]
+    fn prints_this_machines_start_message() {
+        match require_host_device() {
+            Ok(()) => println!("host device made"),
+            Err(m) => {
+                println!("{m}");
+                assert!(m.starts_with("larp could not start Direct3D 12"));
+            }
+        }
+    }
 }
 
 /// Places of a list's `held_lately`.

@@ -11,6 +11,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 | **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `larp.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `Larp\cache`. |
 | **`-1073741819`** | `0xC0000005` | Access Violation (most common during shader compile on **AMD RX 9060 XT / 9070 / 9070 XT**) | Update to **Enhanced v2+** (`SHA-256: 19FC9199...`), **delete `Larp\cache`**, and relaunch. |
 | **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Larp\bin\larp.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
+| **`1`** | — | `larp could not start Direct3D 12 (...)` before the game starts | Update the graphics driver. **Laptops/Dual-GPU:** Force `Larp\bin\larp.exe` to **High Performance GPU** in Windows Graphics Settings. `0x887E0003`: reinstall larp (the `D3D12` folder beside `larp.exe`). |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
 ---
@@ -42,6 +43,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   4. If a specific new shader hash still faults on an experimental AMD driver, you can skip it via `$env:LARP_LEAVE_OUT = '<16-char-hex-hash>'`.
 
 ### C. `exit -1073740791` (`WaterTarget: no host copy of the texture; stopping`)
+- **First:** if `larp` cannot start Direct3D 12 at all, it now stops before the game starts, with `exit 1` and a line starting `larp could not start Direct3D 12` in the console, `crashes.log` and `logs\play.log` (the error code and what it means: no enhanced barriers on the card or driver, a `D3D12` folder beside `larp.exe` that does not fit it, or the driver's own error). That case no longer reaches this abort. If you see that line, the fixes below for laptops and the driver apply; the VRAM fixes do not.
 - **Cause:** `larp` could not allocate the host D3D12 texture/readback copy for `WaterTarget` at startup.
 - **Fix 1 (90% of cases — Laptops & Desktop CPUs with iGPUs like Ryzen 7000/9000 or Intel non-F):**
   - Windows routed `larp.exe` to your integrated Radeon/Intel graphics instead of your dedicated GPU!

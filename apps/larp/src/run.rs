@@ -281,6 +281,16 @@ options: {}
     larp_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // The host GPU is not optional: the title's first texture read-back (the
+    // water's) needs it, and without it stops the run there with 0xC0000409,
+    // which says nothing about the cause. Stop here, before title code, with
+    // the first reason the device could not be made (an upscaler probe above
+    // may have met it already; it is not retried).
+    if let Err(why) = larp_gpu::require_host_device() {
+        tracing::error!("{why}");
+        larp_loader::log_crash(&format!("larp: {why}"));
+        anyhow::bail!("{why}");
+    }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
     let code = main
