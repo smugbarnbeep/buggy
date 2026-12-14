@@ -660,6 +660,28 @@ const SLOT_INACTIVE: u8 = 0;
 const SLOT_ACTIVE: u8 = 1;
 const SLOT_DRAINED: u8 = 2;
 
+static XMA_PASSES: AtomicU64 = AtomicU64::new(0);
+static XMA_SLOW: AtomicU64 = AtomicU64::new(0);
+static XMA_MAX_US: AtomicU64 = AtomicU64::new(0);
+static XMA_LOW: AtomicU64 = AtomicU64::new(0);
+
+fn audio_report() {
+    let passes = XMA_PASSES.swap(0, Ordering::Relaxed);
+    let low = XMA_LOW.swap(0, Ordering::Relaxed);
+    let slow = XMA_SLOW.swap(0, Ordering::Relaxed);
+    let max_us = XMA_MAX_US.swap(0, Ordering::Relaxed);
+    if passes != 0 || low != 0 {
+        tracing::info!(passes, slow, max_us, low, "XMA: decoder passes, passes >= 4ms and low ring reads");
+    }
+}
+
+// Equal offsets mean full when the device has no space left to write.
+// This is a low-water signal, not proof of an audible underrun.
+fn buffered_blocks(size: u32, read: u32, write: u32, writable: bool) -> u32 {
+    if !writable { return size; }
+    (write % size + size - read % size) % size
+}
+
 /// What a voice did, for the debug log when it is disabled.
 struct Trace {
     since: Instant,
@@ -917,7 +939,13 @@ impl Xma {
         let mut taken = lock(&self.slots[index as usize].ring);
         let size = context.field(0, 22, 5).max(1);
         // The count is the title's: reduced first, so the sum stays small.
-        let read = (context.field(9, 0, 5) + blocks % size) % size;
+        let old = context.field(9, 0, 5);
+        if blocks != 0 && self.slots[index as usize].state.load(Ordering::Acquire) == SLOT_ACTIVE
+            && blocks >= buffered_blocks(size, old, context.field(0, 27, 5), context.field(1, 31, 1) != 0)
+        {
+            XMA_LOW.fetch_add(1, Ordering::Relaxed);
+        }
+        let read = (old + blocks % size) % size;
         context.set_field(9, 0, 5, read);
         if blocks > 0 {
             context.set_field(1, 31, 1, 1);
@@ -931,15 +959,16 @@ impl Xma {
 
     /// Fill enabled contexts one block per round, releasing the voice's
     /// lock between blocks. Reuse the worker's list between passes.
-    fn pump(&self, busy: &mut Vec<u32>) {
+    fn pump(&self, busy: &mut Vec<u32>) -> bool {
         if self.array == 0 {
-            return;
+            return false;
         }
         let start = Instant::now();
         busy.clear();
         busy.extend((0..self.slots.len() as u32).filter(|&i| {
             self.slots[i as usize].state.load(Ordering::Acquire) != SLOT_INACTIVE
         }));
+        let enabled = !busy.is_empty();
         let mut active = 0;
         let mut first = true;
         while !busy.is_empty() {
@@ -976,9 +1005,15 @@ impl Xma {
             first = false;
         }
         let took = start.elapsed();
+        if active > 0 {
+            XMA_PASSES.fetch_add(1, Ordering::Relaxed);
+            XMA_MAX_US.fetch_max(took.as_micros() as u64, Ordering::Relaxed);
+        }
         if took.as_millis() >= 4 {
+            XMA_SLOW.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
         }
+        enabled
     }
 }
 
@@ -1012,19 +1047,17 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     let n0 = take.min(s0.len());
     let n1 = take - n0;
     let dst = out.as_chunks_mut::<2>().0;
-    let mut peak = voice.trace.peak;
-    for (dst_pair, &sample) in dst[..n0].iter_mut().zip(&s0[..n0]) {
-        peak = peak.max(sample.saturating_abs());
-        *dst_pair = sample.to_le_bytes();
-    }
-    for (dst_pair, &sample) in dst[n0..n0 + n1].iter_mut().zip(&s1[..n1]) {
-        peak = peak.max(sample.saturating_abs());
-        *dst_pair = sample.to_le_bytes();
+    let trace_peak = tracing::enabled!(tracing::Level::DEBUG) || cfg!(test);
+    for (pair, sample) in dst[..n0].iter_mut().zip(&s0[..n0]) { *pair = sample.to_le_bytes(); }
+    for (pair, sample) in dst[n0..take].iter_mut().zip(&s1[..n1]) { *pair = sample.to_le_bytes(); }
+    if trace_peak {
+        for sample in s0[..n0].iter().chain(&s1[..n1]) {
+            voice.trace.peak = voice.trace.peak.max(sample.saturating_abs());
+        }
     }
     if take < SAMPLES_PER_BLOCK {
         dst[take..].fill([0, 0]);
     }
-    voice.trace.peak = peak;
     voice.pcm.drain(..take);
     voice.trace.produced += SAMPLES_PER_BLOCK / decoding.channels();
     publish(context, size, (write + 1) % size, ring);
@@ -1242,6 +1275,7 @@ fn wake_decoder() {
     static PARKED: AtomicBool = AtomicBool::new(false);
     static DIRTY: AtomicBool = AtomicBool::new(false);
     let thread = DECODER.get_or_init(|| {
+        larp_gpu::on_every_report(audio_report);
         let priority = std::env::var("LARP_XMA_PRIORITY")
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
@@ -1256,19 +1290,25 @@ fn wake_decoder() {
                     // SAFETY: this thread's own priority.
                     unsafe { SetThreadPriority(GetCurrentThread(), priority) };
                 }
+                let mmcss = if priority > 0 && std::env::var("LARP_XMA_MMCSS").as_deref() != Ok("0") {
+                    larp_gpu::audio_mmcss()
+                } else { None };
+                tracing::info!(audio_mmcss = mmcss.is_some(), "XMA decoder scheduling");
                 let mut busy = Vec::new();
                 loop {
                     DIRTY.store(false, Ordering::SeqCst);
                     #[cfg(feature = "diagnostics")]
                     voice_log(&xma());
-                    xma().pump(&mut busy);
+                    let enabled = xma().pump(&mut busy);
                     if DIRTY.load(Ordering::Acquire) {
                         continue;
                     }
                     PARKED.store(true, Ordering::SeqCst);
                     if !DIRTY.load(Ordering::SeqCst) {
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
-                        std::thread::park_timeout(std::time::Duration::from_millis(2));
+                        // Commands unpark us immediately. Poll only as a fallback
+                        // for input updates that do not send a command.
+                        std::thread::park_timeout(std::time::Duration::from_millis(if enabled { 1 } else { 16 }));
                     }
                     PARKED.store(false, Ordering::Release);
                 }

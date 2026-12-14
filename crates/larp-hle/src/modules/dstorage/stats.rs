@@ -6,8 +6,8 @@
 //! the phase a stretch is in when it ends is charged it alone), the waits
 //! (in the queue before a worker takes the request; from the title's
 //! Submit to the status entry it polls), the queue's depth, the staging
-//! refusals and the decoded-result store's counts. A release build keeps
-//! the same calls, which do nothing.
+//! refusals and the decoded-result store's counts. Release builds keep
+//! aggregate latencies only, without storing per-request samples.
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -46,25 +46,61 @@ pub(super) use off::*;
 #[cfg(not(feature = "diagnostics"))]
 mod off {
     use super::{Phase, Served};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+    static JOBS: AtomicU64 = AtomicU64::new(0);
+    static FAILED: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    static READ: AtomicU64 = AtomicU64::new(0);
+    static QUEUE: AtomicU64 = AtomicU64::new(0);
+    static STATUS: AtomicU64 = AtomicU64::new(0);
+    static STAGING: AtomicU64 = AtomicU64::new(0);
 
-    /// When a request or status entry was submitted (nothing kept).
     #[derive(Clone, Copy)]
-    pub(crate) struct Stamp;
+    pub(crate) struct Stamp(Instant);
 
     impl Stamp {
         pub(crate) fn now() -> Stamp {
-            Stamp
+            Stamp(Instant::now())
         }
     }
 
-    pub(crate) fn timed<T>(_: Phase, f: impl FnOnce() -> T) -> T {
-        f()
+    pub(crate) fn timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+        if !matches!(phase, Phase::Read) { return f(); }
+        let start = Instant::now();
+        let result = f();
+        READ.fetch_max(start.elapsed().as_micros() as u64, Relaxed);
+        result
     }
-    pub(crate) fn started(_: Stamp) {}
-    pub(crate) fn finished(_: &super::super::Request, _: Served) {}
-    pub(crate) fn status_written(_: Stamp) {}
+    pub(crate) fn started(queued: Stamp) {
+        QUEUE.fetch_max(queued.0.elapsed().as_micros() as u64, Relaxed);
+    }
+    pub(crate) fn finished(request: &super::super::Request, served: Served) {
+        JOBS.fetch_add(1, Relaxed);
+        if matches!(served, Served::Failed) {
+            FAILED.fetch_add(1, Relaxed);
+        } else {
+            BYTES.fetch_add(u64::from(request.destination_size), Relaxed);
+        }
+    }
+    pub(crate) fn status_written(submitted: Stamp) {
+        STATUS.fetch_max(submitted.0.elapsed().as_micros() as u64, Relaxed);
+    }
     pub(crate) fn depth(_: usize) {}
-    pub(crate) fn refused() {}
+    pub(crate) fn refused() { STAGING.fetch_add(1, Relaxed); }
+    pub(crate) fn report() {
+        let jobs = JOBS.swap(0, Relaxed);
+        let failed = FAILED.swap(0, Relaxed);
+        let destination_kib = BYTES.swap(0, Relaxed) >> 10;
+        let max_source_us = READ.swap(0, Relaxed);
+        let max_queue_us = QUEUE.swap(0, Relaxed);
+        let max_status_us = STATUS.swap(0, Relaxed);
+        let staging_stalls = STAGING.swap(0, Relaxed);
+        if jobs | failed | destination_kib | max_source_us | max_queue_us | max_status_us | staging_stalls != 0 {
+            tracing::info!(jobs, failed, destination_kib, max_source_us, max_queue_us, max_status_us,
+                staging_stalls, "dstorage: transfers and completion");
+        }
+    }
 }
 
 #[cfg(feature = "diagnostics")]

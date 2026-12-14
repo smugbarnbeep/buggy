@@ -648,7 +648,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, "dstorage: workers");
+        #[cfg(not(feature = "diagnostics"))]
+        larp_gpu::on_every_report(stats::report);
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -1316,15 +1318,23 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // at the failed request (runs amd-C and amd-C2, seconds after the
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
-        let bounce = options & MEMORY_SOURCE == 0;
+        // Only title memory can be re-guarded by the GPU. Finish the SSD
+        // read before opening those pages. A held mip buffer is a private
+        // allocation, so the kernel can fill it without a second copy.
+        let staged = if options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Title)) {
+            let mut data = ScratchBuf::take(&SCRATCH_A, size);
+            read_into(request, &mut data).map_err(|hr| fail(hr, "reading file"))?;
+            Some(data)
+        } else {
+            None
+        };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                if !bounce {
-                    return read_into(request, out).map(|()| size);
+                if let Some(data) = staged.as_ref() {
+                    out.copy_from_slice(data);
+                } else {
+                    read_into(request, out)?;
                 }
-                let mut data = ScratchBuf::take(&SCRATCH_A, size);
-                read_into(request, &mut data)?;
-                out.copy_from_slice(&data);
                 Ok(size)
             })
         })
