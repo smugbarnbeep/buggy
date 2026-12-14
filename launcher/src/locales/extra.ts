@@ -133,6 +133,8 @@ export const extraLocales: Partial<Record<Language, Record<string, string>>> = {
     'Join Fluxer': 'Unirse a Fluxer',
     'VODKA community': 'Comunidad VODKA',
     'Support VODKA': 'Apoyar a VODKA',
+    'Appearance & Theme': 'Apariencia y tema',
+    'Buy me a Ko-fi': 'Invítame a un Ko-fi',
   },
   'pt-BR': {
     Play: 'Jogar',
@@ -183,6 +185,8 @@ export const extraLocales: Partial<Record<Language, Record<string, string>>> = {
     'Join Fluxer': 'Entrar no Fluxer',
     'VODKA community': 'Comunidade VODKA',
     'Support VODKA': 'Apoiar o VODKA',
+    'Appearance & Theme': 'Aparência e tema',
+    'Buy me a Ko-fi': 'Me pague um Ko-fi',
   },
   fr: {
     Play: 'Jouer',
@@ -232,6 +236,9 @@ export const extraLocales: Partial<Record<Language, Record<string, string>>> = {
     'Join Fluxer': 'Rejoindre Fluxer',
     'VODKA community': 'Communauté VODKA',
     'Support VODKA': 'Soutenir VODKA',
+    'Appearance & Theme': 'Apparence et thème',
+    'Ultrawide': 'Ultra-large',
+    'Buy me a Ko-fi': 'Offrez-moi un Ko-fi',
   },
   de: {
     Play: 'Spielen',
@@ -330,6 +337,9 @@ export const extraLocales: Partial<Record<Language, Record<string, string>>> = {
     'Join Fluxer': 'Присоединиться к Fluxer',
     'VODKA community': 'Сообщество VODKA',
     'Support VODKA': 'Поддержать VODKA',
+    'Appearance & Theme': 'Внешний вид и тема',
+    'Ultrawide': 'Сверхширокий экран',
+    'Buy me a Ko-fi': 'Поддержать на Ko-fi',
   },
   it: {
     Play: 'Gioca',
@@ -364,6 +374,9 @@ export const extraLocales: Partial<Record<Language, Record<string, string>>> = {
     On: 'Attivo',
     Off: 'Disattivo',
     Auto: 'Auto',
+    'Appearance & Theme': 'Aspetto e tema',
+    'Ultrawide': 'Ultrawide',
+    'Buy me a Ko-fi': 'Offrimi un Ko-fi',
   },
   pl: {
     Play: 'Graj',
@@ -398,6 +411,9 @@ export const extraLocales: Partial<Record<Language, Record<string, string>>> = {
     On: 'Wł.',
     Off: 'Wył.',
     Auto: 'Auto',
+    'Appearance & Theme': 'Wygląd i motyw',
+    'Ultrawide': 'Ultrawide',
+    'Buy me a Ko-fi': 'Postaw mi Ko-fi',
   },
   tr: {
     Play: 'Oyna',
@@ -432,6 +448,9 @@ export const extraLocales: Partial<Record<Language, Record<string, string>>> = {
     On: 'Açık',
     Off: 'Kapalı',
     Auto: 'Otomatik',
+    'Appearance & Theme': 'Görünüm ve tema',
+    'Ultrawide': 'Ultra geniş',
+    'Buy me a Ko-fi': 'Bana bir Ko-fi ısmarla',
   },
   ko: {
     Play: '플레이',
@@ -466,5 +485,8 @@ export const extraLocales: Partial<Record<Language, Record<string, string>>> = {
     On: '켜기',
     Off: '끄기',
     Auto: '자동',
+    'Appearance & Theme': '모양 및 테마',
+    'Ultrawide': '울트라와이드',
+    'Buy me a Ko-fi': 'Ko-fi로 후원하기',
   },
 }
