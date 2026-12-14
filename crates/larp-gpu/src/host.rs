@@ -761,6 +761,40 @@ fn sweep() {
     crate::heapfeed::trim_uploads(finished, now);
 }
 
+/// Runs the pre-submission sweep and, at a quiescent submit boundary
+/// (`!behind`), reclaims ended descriptor views of superseded alias-pool
+/// placements even when `sweepfree` is enabled.
+///
+/// `run_reclaim_pool_views` runs outside `run_sweepfree` so shader-visible
+/// descriptor edits only happen when no GPU flights are in the air and their
+/// retirement does not rely on `sweepfree`'s capture scope.
+fn run_submit_sweep(
+    sweepfree_on: bool,
+    behind: bool,
+    now_ms: impl Fn() -> u64,
+    swept: &AtomicU64,
+    run_sweepfree: impl FnOnce(),
+    run_sweep: impl FnOnce(),
+    run_reclaim_pool_views: impl FnOnce(),
+) {
+    if sweepfree_on {
+        run_sweepfree();
+        if !behind {
+            run_reclaim_pool_views();
+        }
+    } else if !behind {
+        run_sweep();
+        run_reclaim_pool_views();
+        swept.store(now_ms(), Ordering::Relaxed);
+    } else if now_ms() > swept.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
+        // Run sweep without draining the GPU pipeline: stage::sweep and
+        // shadow::let_go_idle guard in-flight resources via IDLE_FRAMES,
+        // refcounts, and deferred retirement (`retire_release`).
+        run_sweep();
+        swept.store(now_ms(), Ordering::Relaxed);
+    }
+}
+
 /// At a quiescent submit boundary, let ended title views stop pinning a
 /// superseded pool's heap. The ordinary sweep can also run behind flights,
 /// so descriptor edits must not be added to that path.
@@ -10788,19 +10822,15 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if sweepfree::enabled() {
-            sweepfree::sweep();
-        } else if !behind {
-            sweep();
-            reclaim_pool_views();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if now_ms() > SWEPT.load(Ordering::Relaxed) + SWEEP_SETTLE_MS {
-            // Run sweep without draining the GPU pipeline: stage::sweep and
-            // shadow::let_go_idle guard in-flight resources via IDLE_FRAMES,
-            // refcounts, and deferred retirement (`retire_release`).
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        }
+        run_submit_sweep(
+            sweepfree::enabled(),
+            behind,
+            now_ms,
+            &SWEPT,
+            sweepfree::sweep,
+            sweep,
+            reclaim_pool_views,
+        );
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
@@ -18141,5 +18171,98 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod submit_sweep_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[test]
+    fn sweepfree_reclaims_pool_views_at_quiescent_submit_boundary() {
+        let swept = AtomicU64::new(0);
+        let events = RefCell::new(Vec::new());
+
+        // Behind flights: sweepfree runs, but descriptor-mutating pool reclamation must not.
+        run_submit_sweep(
+            true,
+            true,
+            || 1_000,
+            &swept,
+            || events.borrow_mut().push("sweepfree"),
+            || events.borrow_mut().push("sweep"),
+            || events.borrow_mut().push("reclaim"),
+        );
+        assert_eq!(*events.borrow(), ["sweepfree"]);
+        assert_eq!(swept.load(Ordering::Relaxed), 0);
+
+        // At a quiescent boundary (!behind) with sweepfree enabled: sweepfree runs first,
+        // then reclaim_pool_views runs outside sweepfree's capture scope.
+        events.borrow_mut().clear();
+        run_submit_sweep(
+            true,
+            false,
+            || 2_000,
+            &swept,
+            || events.borrow_mut().push("sweepfree"),
+            || events.borrow_mut().push("sweep"),
+            || {
+                assert_eq!(
+                    sweepfree::capture(7u32),
+                    Some(7u32),
+                    "reclaim_pool_views must run outside sweepfree::sweep's capture scope"
+                );
+                events.borrow_mut().push("reclaim");
+            },
+        );
+        assert_eq!(*events.borrow(), ["sweepfree", "reclaim"]);
+        assert_eq!(swept.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn legacy_sweep_preserves_quiescent_reclaim_and_settle_interval() {
+        let swept = AtomicU64::new(0);
+        let events = RefCell::new(Vec::new());
+
+        // Quiescent boundary with sweepfree disabled: sweep + reclaim + timestamp update.
+        run_submit_sweep(
+            false,
+            false,
+            || 1_000,
+            &swept,
+            || events.borrow_mut().push("sweepfree"),
+            || events.borrow_mut().push("sweep"),
+            || events.borrow_mut().push("reclaim"),
+        );
+        assert_eq!(*events.borrow(), ["sweep", "reclaim"]);
+        assert_eq!(swept.load(Ordering::Relaxed), 1_000);
+
+        // Behind flights within SWEEP_SETTLE_MS: nothing runs.
+        events.borrow_mut().clear();
+        run_submit_sweep(
+            false,
+            true,
+            || 1_000 + SWEEP_SETTLE_MS,
+            &swept,
+            || events.borrow_mut().push("sweepfree"),
+            || events.borrow_mut().push("sweep"),
+            || events.borrow_mut().push("reclaim"),
+        );
+        assert!(events.borrow().is_empty());
+        assert_eq!(swept.load(Ordering::Relaxed), 1_000);
+
+        // Behind flights past SWEEP_SETTLE_MS: sweep runs, but reclaim_pool_views does not.
+        run_submit_sweep(
+            false,
+            true,
+            || 1_000 + SWEEP_SETTLE_MS + 1,
+            &swept,
+            || events.borrow_mut().push("sweepfree"),
+            || events.borrow_mut().push("sweep"),
+            || events.borrow_mut().push("reclaim"),
+        );
+        assert_eq!(*events.borrow(), ["sweep"]);
+        assert_eq!(swept.load(Ordering::Relaxed), 1_000 + SWEEP_SETTLE_MS + 1);
     }
 }
