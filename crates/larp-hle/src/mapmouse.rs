@@ -97,6 +97,9 @@ const MAX_MAP_DRAG_SENS: f32 = 50.0;
 const MAP_DRAG_THRESHOLD_SQ: i32 = 16;
 /// How far (squared, client pixels) the mouse moves before it takes the map's cursor from the pad.
 const MOUSE_WAKE_SQ: i32 = 4;
+/// `MK_LBUTTON` / `MK_MBUTTON`: the buttons a mouse message's `wparam` says are down.
+const MK_LBUTTON: usize = 0x0001;
+const MK_MBUTTON: usize = 0x0010;
 /// A pulsed button is held at least this long and for this many polls of the pad.
 const PULSE_MIN_US: u64 = 60_000;
 const PULSE_MIN_POLLS: u32 = 2;
@@ -770,6 +773,21 @@ impl Ui {
         wakes
     }
 
+    /// The buttons a `WM_MOUSEMOVE` says are down (its `wparam`). A button let go outside the
+    /// window sends no button-up here, so the press would stay held and the map keep
+    /// dragging (VODKA issues 1201 and 1202); a button that is no longer down ends its press
+    /// without a click.
+    fn buttons_down(&mut self, wparam: usize) {
+        if wparam & MK_LBUTTON == 0 {
+            self.lmb = None;
+            self.swallow_lmb = false;
+        }
+        if wparam & MK_MBUTTON == 0 {
+            self.mmb = None;
+            self.swallow_mmb = false;
+        }
+    }
+
     fn push(&mut self, press: Press, now: u64) {
         self.pulses.retain(|p| p.press != press);
         self.pulses.push(Pulse {
@@ -925,6 +943,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
     let now = now_us();
     match message {
         wm::WM_MOUSEMOVE => {
+            ui.buttons_down(wparam);
             if !CURSOR_ACTIVE.load(Ordering::Relaxed) && !ui.wakes(x, y) {
                 return;
             }
@@ -1249,6 +1268,39 @@ mod tests {
         });
         assert_eq!(ui.moved(102, 102, [0.5, 0.5]), None);
         assert!(!ui.lmb.unwrap().dragged);
+    }
+
+    #[test]
+    fn a_move_without_the_button_down_ends_its_press() {
+        let held = || {
+            Some(Held {
+                origin: (100, 100),
+                last: (100, 100),
+                last_norm: [0.5, 0.5],
+                dragged: false,
+            })
+        };
+        let mut ui = Ui::new();
+        ui.lmb = held();
+        ui.mmb = held();
+        ui.swallow_lmb = true;
+        // Both buttons still down: nothing changes.
+        ui.buttons_down(MK_LBUTTON | MK_MBUTTON);
+        assert!(ui.lmb.is_some() && ui.mmb.is_some() && ui.swallow_lmb);
+        // The left button was let go outside the window: its press ends, no drag follows.
+        ui.buttons_down(MK_MBUTTON);
+        assert!(ui.lmb.is_none() && ui.mmb.is_some() && !ui.swallow_lmb);
+        assert_eq!(ui.moved(160, 160, [0.6, 0.6]), Some((60, 60, [0.5, 0.5])));
+        ui.buttons_down(MK_MBUTTON);
+        assert!(ui.lmb.is_none());
+        // Likewise the middle one.
+        ui.buttons_down(0);
+        assert!(ui.mmb.is_none());
+        assert_eq!(ui.moved(200, 200, [0.7, 0.7]), None);
+        // A button's other flags in wparam (shift, ctrl, right button) change nothing.
+        ui.lmb = held();
+        ui.buttons_down(MK_LBUTTON | 0x0002 | 0x0004 | 0x0008);
+        assert!(ui.lmb.is_some());
     }
 
     #[test]
