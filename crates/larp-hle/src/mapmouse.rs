@@ -94,9 +94,9 @@ const DEFAULT_MAP_DRAG_SENS: f32 = 2.5;
 const MIN_MAP_DRAG_SENS: f32 = 0.05;
 const MAX_MAP_DRAG_SENS: f32 = 50.0;
 /// A press moves this far (squared, client pixels) before it is a drag.
-const MAP_DRAG_THRESHOLD_SQ: i32 = 16;
+const MAP_DRAG_THRESHOLD_SQ: i64 = 16;
 /// How far (squared, client pixels) the mouse moves before it takes the map's cursor from the pad.
-const MOUSE_WAKE_SQ: i32 = 4;
+const MOUSE_WAKE_SQ: i64 = 4;
 /// `MK_LBUTTON` / `MK_MBUTTON`: the buttons a mouse message's `wparam` says are down.
 const MK_LBUTTON: usize = 0x0001;
 const MK_MBUTTON: usize = 0x0010;
@@ -765,7 +765,9 @@ impl Ui {
             self.mouse_at = Some((x, y));
             return false;
         };
-        let (dx, dy) = (x - ax, y - ay);
+        // Client coordinates are signed 16-bit, so two of them differ by up to 65535 and the
+        // square of that overflows an i32.
+        let (dx, dy) = (i64::from(x) - i64::from(ax), i64::from(y) - i64::from(ay));
         let wakes = dx * dx + dy * dy >= MOUSE_WAKE_SQ;
         if wakes {
             self.mouse_at = Some((x, y));
@@ -823,7 +825,7 @@ impl Ui {
                 Some((x - held.last.0, y - held.last.1, held.last_norm))
             } else {
                 let (dx, dy) = (x - held.origin.0, y - held.origin.1);
-                (dx * dx + dy * dy >= MAP_DRAG_THRESHOLD_SQ).then(|| {
+                (i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy) >= MAP_DRAG_THRESHOLD_SQ).then(|| {
                     held.dragged = true;
                     (dx, dy, held.last_norm)
                 })
@@ -1255,6 +1257,26 @@ mod tests {
         // The map opening or closing forgets where it was.
         ui.sync(false);
         assert_eq!(ui.mouse_at, None);
+    }
+
+    #[test]
+    fn far_apart_mouse_positions_do_not_overflow_the_distance() {
+        // Client coordinates are signed 16-bit (LPARAM), so two of them differ by up to
+        // 65535 and the square of that does not fit an i32.
+        let (lo, hi) = (i32::from(i16::MIN), i32::from(i16::MAX));
+        let mut ui = Ui::new();
+        assert!(!ui.wakes(lo, lo));
+        assert!(ui.wakes(hi, hi));
+        assert!(ui.wakes(lo, hi));
+
+        let mut ui = Ui::new();
+        ui.lmb = Some(Held {
+            origin: (lo, lo),
+            last: (lo, lo),
+            last_norm: [0.0, 0.0],
+            dragged: false,
+        });
+        assert_eq!(ui.moved(hi, hi, [1.0, 1.0]), Some((hi - lo, hi - lo, [0.0, 0.0])));
     }
 
     #[test]
