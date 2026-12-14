@@ -32,9 +32,19 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Phone / D-Pad** | `1` `2` `3` `4` *(or Arrow Keys)* | D-Pad Up / Down / Left / Right |
 | **Camera Mode / View** | `V` | View / Select |
 | **Pause / Map** | `Esc` / `P` / `M` | Menu / Start |
-| **Larp Settings Menu** | **`F10`** | — |
+| **Larp Settings Menu** | **`F10`** | View + Menu or LB + RB + View |
 | **Larp Performance Overlay** | **`F9`** | — |
+| **Vehicle Camera Auto-Center** | **`F8`** shows the mode. Press again within 3 s to cycle on → auto → off and save to `controls.ini`. | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
+
+### Driving, map and controller controls
+
+- With keyboard driving enabled, hold the wheel key and press the cover key to change panels (normally **Tab + Q**). Your horn, radio and Pattern 2 headlight bindings still apply in normal driving. The wheel and shop menus use the profile's regular bindings.
+- In **Auto**, the vehicle camera can centre again after 1.5 seconds of mouse inactivity. The camera filters out small sensor movements when the controller is in use.
+- On the map, move a controller stick to take the cursor back. Move the mouse at least two pixels or click to resume mouse control.
+- To quit with a controller, open LARP settings with **View + Menu** (**Create + Options** on DualSense). Select **Display → Menu → Quit game** or the last row of the first classic page. Confirm twice. Save your progress in the game first.
+
+These controls adapt [#1274](https://github.com/iceboerg00/larp-amd/pull/1274), [#1261](https://github.com/iceboerg00/larp-amd/pull/1261), [#1269](https://github.com/iceboerg00/larp-amd/pull/1269) and [#1270](https://github.com/iceboerg00/larp-amd/pull/1270).
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:

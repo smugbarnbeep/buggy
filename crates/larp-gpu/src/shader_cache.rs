@@ -904,6 +904,43 @@ mod tests {
     }
 
     #[test]
+    fn a_translation_the_cache_cannot_store_is_still_given_out() {
+        let root = std::env::temp_dir().join(format!("larp-shader-cache-unstored-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = Cache::open(&root).unwrap();
+        // The cache's folder becomes a file: no entry can be written below it, as on a full or
+        // read-only disk.
+        std::fs::remove_dir(&root).unwrap();
+        std::fs::write(&root, b"in the way").unwrap();
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![1, 2, 3, 4],
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: vec![2],
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        let runs = AtomicU64::new(0);
+        let out = cached(&cache, "shader.dxil", &[3; 32], false, false, &[7; 32], b"container", |c: &[u8]| {
+            assert_eq!(c, b"container");
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader.clone())
+        });
+        let _ = std::fs::remove_file(&root);
+        assert_eq!(out, Ok(shader));
+        // Once in each of the two look-ups, which find no entry, then in memory.
+        assert_eq!(runs.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
     fn keyed_by_revisions_only_where_the_manifest_verified_these_sources_and_settings() {
         let m = manifest();
         assert_eq!(keyed_by(&m, "src", "cache", "sig", "rev", false), Keyed::Revisions { profile: "amd-wave64".into() });
@@ -928,11 +965,6 @@ mod tests {
         assert_eq!(due[..3], [10, 1010, 2010]);
         assert_eq!(*due.last().unwrap(), 15_010);
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[test]
     fn only_a_stripped_program_gets_a_key_of_its_own() {

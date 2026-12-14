@@ -924,8 +924,9 @@ struct Structure {
     gpu: u64,
     /// The host's size of it.
     size: u64,
-    /// Its range of a [`Slab`]: a prebuilt structure's (made by a rehydrate). `None`: one the
-    /// title allocates.
+    /// Its range of a [`Slab`]: a prebuilt structure's (made by a rehydrate), or a bottom level's
+    /// larger than the range the title gave it ([`needs_blas_slab`]). `None`: one in the title's
+    /// block.
     lease: Option<Arc<Lease>>,
     /// One the title allocates in a reserved [`Block`]: the span of its bytes ([`placed`]), held
     /// by the record, the top levels built over it ([`Holds`]) and every list and heap slot that
@@ -959,6 +960,12 @@ struct Structure {
 }
 
 impl Structure {
+    /// What an update asked of it is checked against ([`update_compatible`]): its level,
+    /// whether it takes updates, its build flags and its geometry signature.
+    fn update_source(&self) -> (bool, bool, u32, u64) {
+        (self.top, self.updatable, self.build_flags, self.geom_sig)
+    }
+
     /// The qword of `slot` as the card wrote it; 0 until then (volatile: written behind the
     /// CPU's back).
     fn qword(slot: &(Arc<PostBuild>, u32)) -> u64 {
@@ -1948,7 +1955,10 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
 }
 
 enum Placement {
-    Block(ID3D12Resource, Option<Arc<Span>>),
+    /// In the block, with the span of the destination's bytes in a reserved block, and the
+    /// range the title gave the destination: a build is checked against it again where it is
+    /// recorded ([`build_room`]), where no lock of the title's may be taken.
+    Block(ID3D12Resource, Option<Arc<Span>>, u64),
     Slab,
 }
 
@@ -1996,9 +2006,9 @@ fn placed(dest: u64, need: u64, top: bool, what: &'static str) -> Option<Placeme
             }
             refuse(Some(C_LARGER))
         }
-        Some((block, _, None)) => Some(Placement::Block(block, None)),
-        Some((block, _, Some((sparse, at)))) => match sparse.span(at, need) {
-            Some(span) => Some(Placement::Block(block, Some(Arc::new(span)))),
+        Some((block, range, None)) => Some(Placement::Block(block, None, range)),
+        Some((block, range, Some((sparse, at)))) => match sparse.span(at, need) {
+            Some(span) => Some(Placement::Block(block, Some(Arc::new(span)), range)),
             None => refuse(None),
         },
     }
@@ -2412,12 +2422,19 @@ struct Job {
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
     info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+    /// The signature of its geometry or instance layout ([`geom_signature`]), taken once where it
+    /// is sized ([`size_job`]): the call decides with it whether an update stays one, and the
+    /// recording decides with the same value.
+    geom_sig: u64,
     /// A build's: the [`Block`] its destination lies in ([`placed`]). `None` for a rehydrate's
     /// (a prebuilt structure, in a [`Slab`]).
     block: Option<ID3D12Resource>,
     /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
     /// taken for ([`placed`]).
     span: Option<(Arc<Span>, u64)>,
+    /// A build's in a block: the range the title gave its destination, read at the call
+    /// ([`placed`]). 0 where it has no block (a rehydrate's, or a bottom level in a slab).
+    range: u64,
     /// A build's: its range of the title's scratch buffer, the host address and the bytes
     /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
     /// and the layer's own is used.
@@ -2466,20 +2483,35 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
             // it allocated at the compacted size. An update with no structure to update is made
-            // a full build ([`record_jobs`]) and needs a full build's.
-            let standing = (job.flags & 0x20 != 0)
-                .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
-                .flatten();
+            // a full build ([`record_jobs`]) and needs a full build's; so does one the structure
+            // there does not take (its flags or geometry changed, [`update_compatible`]), decided
+            // here as the recording decides it ([`update_in_place`]): a bottom level larger than
+            // the range then goes to a slab ([`placed`]) instead of being refused when recorded
+            // (it still needs a full build's scratch there, [`record_jobs`]).
+            let standing = if job.flags & 0x20 != 0 {
+                let m = map_read();
+                let existing = m
+                    .as_ref()
+                    .and_then(|m| m.get(&dest))
+                    .map(|s| (s.update_source(), s.size));
+                update_in_place(existing, job.top, job.flags, job.geom_sig)
+            } else {
+                None
+            };
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
-                None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
+                None if job.flags & 0x20 != 0 => (
+                    job.info.ResultDataMaxSizeInBytes,
+                    "an update the structure there does not take, a full build",
+                ),
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], &ordered_scratches) else { continue };
-            if let Placement::Block(block, span) = placement {
+            if let Placement::Block(block, span, range) = placement {
                 job.block = Some(block);
                 job.span = span.map(|s| (s, need));
+                job.range = range;
             }
             job.scratch = Some(scratch);
             jobs.push(job);
@@ -2704,7 +2736,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         return;
     };
     let (resource, gpu, span, lease) = match placement {
-        Placement::Block(block, span) => (block, dest, span, None),
+        Placement::Block(block, span, _) => (block, dest, span, None),
         Placement::Slab => {
             let Some(lease) = Lease::take(size).map(Arc::new) else {
                 map().as_mut().and_then(|m| gone(m, dest));
@@ -2886,8 +2918,10 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         instances: None,
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+        geom_sig: 0,
         block: None,
         span: None,
+        range: 0,
         scratch: None,
         posts: Vec::new(),
         #[cfg(feature = "diagnostics")]
@@ -2968,6 +3002,11 @@ fn size_job(ready: &Ready, job: &mut Job) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+    // From the stand-ins, not from `job.geometries`: there a transform's address is 0 until
+    // [`place_transforms`] puts it in the list's memory, and the signature hashes whether a
+    // geometry has one. The recording fills in addresses only, so the value is the one a
+    // signature taken there would have.
+    job.geom_sig = geom_signature(job.top, job.count, &geometries);
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
@@ -3053,6 +3092,137 @@ struct Described {
     swap: bool,
 }
 
+/// The 56 bytes of a geometry description as the title wrote them ([`describe`] reads them,
+/// [`describe_raw`] takes them).
+#[derive(Clone, Copy)]
+struct RawGeometry {
+    kind: u32,
+    flags: u32,
+    transform: u64,
+    index_format: u32,
+    vertex_format: u32,
+    indices: u32,
+    vertices: u32,
+    ib: u64,
+    vb: u64,
+    stride_word: u64,
+}
+
+/// Whether the 12 floats of a 3x4 transform are all finite: D3D12 leaves undefined a build
+/// whose `Transform3x4` holds a NaN or an infinity.
+fn transform_finite(words: &[u32; 12]) -> bool {
+    words.iter().all(|&w| f32::from_bits(w).is_finite())
+}
+
+/// Makes a triangle description an empty one: no transform, no index format, no buffers,
+/// counts and stride 0. `Flags` and `VertexFormat` stay (D3D12 asks a vertex format it takes
+/// of an empty geometry too).
+fn clear_geometry(desc: &mut D3D12_RAYTRACING_GEOMETRY_DESC) {
+    if desc.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+        return;
+    }
+    // SAFETY: a triangle description (`Type` checked above).
+    let t = unsafe { &mut desc.Anonymous.Triangles };
+    t.Transform3x4 = 0;
+    t.IndexFormat = DXGI_FORMAT_UNKNOWN;
+    t.IndexCount = 0;
+    t.VertexCount = 0;
+    t.IndexBuffer = 0;
+    t.VertexBuffer.StartAddress = 0;
+    t.VertexBuffer.StrideInBytes = 0;
+}
+
+/// [`describe`] of the description's bytes `raw`, reading no memory. Index counts, and the
+/// vertex count of a geometry without indices, are taken down to whole triangles, and a
+/// geometry without indices has an index count of 0 whatever the title wrote there. A geometry
+/// left with no triangle (no vertices, fewer than 3 indices, or without indices fewer than 3
+/// vertices) is described empty ([`clear_geometry`]), its stride not checked, and its build
+/// reads none of its buffers ([`geometry_from_described`]): D3D12 had been given such a
+/// geometry with null addresses beside counts that were not 0 (an index buffer and count with
+/// no vertex buffer, an index count with no index format). Unknown formats and procedural
+/// geometries are refused as before.
+fn describe_raw(raw: RawGeometry, stand_in: u64) -> Result<Described, Refusal> {
+    if raw.kind != 0 {
+        return Err(Refusal::Procedural);
+    }
+    // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
+    // index buffer's triangles.
+    let stride = raw.stride_word & 0x7FFF;
+    let swap = raw.stride_word & 0x8000 != 0;
+    let comp = component(raw.vertex_format).ok_or(Refusal::VertexFormat)?;
+    // (host index format, index count, vertex count, whether no triangle is left)
+    let (index_host, count_host, vertices_host, empty) = match raw.index_format {
+        0 => {
+            let v = raw.vertices / 3 * 3;
+            (DXGI_FORMAT_UNKNOWN, 0, v, v == 0)
+        }
+        57 | 42 => {
+            let c = raw.indices / 3 * 3;
+            (DXGI_FORMAT(raw.index_format as i32), c, raw.vertices, raw.vertices == 0 || c == 0)
+        }
+        53 => {
+            let c = raw.indices / 3 * 3;
+            (DXGI_FORMAT_R16_UINT, c, raw.vertices, raw.vertices == 0 || c == 0)
+        }
+        _ => return Err(Refusal::IndexFormat),
+    };
+    if !empty && !stride.is_multiple_of(comp) {
+        return Err(Refusal::Alignment);
+    }
+    // What the build reads: the decoded positions of format 16, else the title's vertices.
+    let (vertex_host, stride_host) = if raw.vertex_format == 16 {
+        (DXGI_FORMAT_R32G32B32_FLOAT, 12)
+    } else {
+        (DXGI_FORMAT(raw.vertex_format as i32), stride)
+    };
+    let present = |yes: bool| if yes { stand_in } else { 0 };
+    let mut desc = D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(raw.flags as i32 & 3),
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: present(!empty && raw.transform != 0),
+                IndexFormat: index_host,
+                VertexFormat: vertex_host,
+                IndexCount: count_host,
+                VertexCount: vertices_host,
+                IndexBuffer: present(!empty && raw.index_format != 0),
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: present(!empty),
+                    StrideInBytes: stride_host,
+                },
+            },
+        },
+    };
+    if empty {
+        clear_geometry(&mut desc);
+        return Ok(Described {
+            desc,
+            index_format: 0,
+            vertex_format: raw.vertex_format,
+            transform: 0,
+            indices: 0,
+            vertices: 0,
+            ib: 0,
+            vb: 0,
+            stride: 0,
+            swap: false,
+        });
+    }
+    Ok(Described {
+        desc,
+        index_format: raw.index_format,
+        vertex_format: raw.vertex_format,
+        transform: raw.transform,
+        indices: count_host,
+        vertices: vertices_host,
+        ib: raw.ib,
+        vb: raw.vb,
+        stride,
+        swap,
+    })
+}
+
 /// The geometry description (56 bytes: type, flags, transform, index format, vertex format,
 /// index count, vertex count, index buffer, vertex buffer, stride) at `g` in host form, reading
 /// no buffer: what the build takes ([`geometry`] sets its addresses) and the prebuild sizes
@@ -3061,57 +3231,30 @@ struct Described {
 /// the packed index format 53 decoded to R16_UINT, three indices a triangle (what the title
 /// tells its prebuilds: 57 and that count). D3D12's prebuild may look at whether an address is
 /// null and at nothing behind it: each address the build will have (a transform where the
-/// field is not 0, an index buffer where there is an index format, a vertex buffer where there
-/// are vertices) is `stand_in` here, the others 0.
+/// field is not 0, an index buffer where there is an index format, a vertex buffer, each of a
+/// geometry with triangles, [`describe_raw`]) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
     let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
-    if r(g)? != 0 {
+    let kind = r(g)?;
+    if kind != 0 {
         return Err(Refusal::Procedural);
     }
-    let flags = r(g + 4)?;
-    let transform = r64(g + 8)?;
-    let (index_format, vertex_format) = (r(g + 16)?, r(g + 20)?);
-    let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
-    let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
-    let stride_word = r64(g + 48)?;
-    // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
-    // index buffer's triangles.
-    let stride = stride_word & 0x7FFF;
-    let swap = stride_word & 0x8000 != 0;
-    let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
-    if vertices > 0 && stride % comp != 0 {
-        return Err(Refusal::Alignment);
-    }
-    // What the build reads: the decoded positions of format 16, else the title's vertices.
-    let (vertex_host, stride_host) =
-        if vertex_format == 16 { (DXGI_FORMAT_R32G32B32_FLOAT, 12) } else { (DXGI_FORMAT(vertex_format as i32), stride) };
-    let (index_host, count_host) = match index_format {
-        0 => (DXGI_FORMAT_UNKNOWN, indices),
-        57 | 42 => (DXGI_FORMAT(index_format as i32), indices),
-        53 => (DXGI_FORMAT_R16_UINT, indices / 3 * 3),
-        _ => return Err(Refusal::IndexFormat),
-    };
-    let present = |yes: bool| if yes { stand_in } else { 0 };
-    let desc = D3D12_RAYTRACING_GEOMETRY_DESC {
-        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32 & 3),
-        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                Transform3x4: present(transform != 0),
-                IndexFormat: index_host,
-                VertexFormat: vertex_host,
-                IndexCount: count_host,
-                VertexCount: vertices,
-                IndexBuffer: present(index_format != 0),
-                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                    StartAddress: present(vertices > 0),
-                    StrideInBytes: stride_host,
-                },
-            },
+    describe_raw(
+        RawGeometry {
+            kind,
+            flags: r(g + 4)?,
+            transform: r64(g + 8)?,
+            index_format: r(g + 16)?,
+            vertex_format: r(g + 20)?,
+            indices: r(g + 24)?,
+            vertices: r(g + 28)?,
+            ib: r64(g + 32)?,
+            vb: r64(g + 40)?,
+            stride_word: r64(g + 48)?,
         },
-    };
-    Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
+        stand_in,
+    )
 }
 
 /// Keep the traversal preference consistent between sizing, builds and updates.
@@ -3267,15 +3410,21 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     }
 }
 
-/// A geometry description (56 bytes) at `g` in host form ([`describe`], with the build's
-/// addresses), the packed index buffer to decode for it: (host address and bias, triangles,
-/// corner swap), the quantised positions to decode for it: (host address and bias of the
-/// header, stride), its transform (title address, the 48 bytes there now; the description's
-/// `Transform3x4` is set by [`place_transforms`]), and its title side.
+/// [`geometry`] of the description `described` ([`describe`]), the title's memory reached
+/// through `read_transform` (a transform's 48 bytes), `check_header` (the 32 bytes before a
+/// format 16 vertex buffer), `copy_of` (a range's host copy, its host address) and
+/// `packed_len` (a packed index buffer's bytes), so that tests run the build's path. A
+/// transform with a NaN or an infinity in it makes the geometry empty ([`clear_geometry`]),
+/// said once: none of its buffers is read and it is built without triangles, where D3D12
+/// leaves the build undefined. Its signature ([`geom_signature`]) changes with that, so an
+/// update of a structure built with it whole is made a full build ([`record_jobs`]).
 #[allow(clippy::type_complexity)]
-fn geometry(
-    g: u64,
-    copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
+fn geometry_from_described(
+    described: Described,
+    mut read_transform: impl FnMut(u64) -> Option<[u32; 12]>,
+    mut check_header: impl FnMut(u64, u64) -> Result<(), Refusal>,
+    mut copy_of: impl FnMut(u64, u64) -> Result<u64, Refusal>,
+    mut packed_len: impl FnMut(u64) -> u64,
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
@@ -3287,21 +3436,39 @@ fn geometry(
     Refusal,
 > {
     let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap } =
-        describe(g, 0)?;
+        described;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
-    let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
-        let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
-        if c.left(at) < len {
-            return Err(Refusal::NoCopy);
-        }
-        let gpu = c.gpu(at);
-        copies.push((c, at, len));
-        Ok(gpu)
-    };
     // The title's bytes now: it wrote them before the call and does not again while the
     // record is in use ([`Job::transforms`]).
     let transform_bytes = if transform != 0 {
-        Some((transform, read::<[u32; 12]>(transform).ok_or(Refusal::Unreadable)?))
+        let words = read_transform(transform).ok_or(Refusal::Unreadable)?;
+        if !transform_finite(&words) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    transform = format_args!("{transform:#x}"),
+                    "host ray tracing: a geometry's transform holds a NaN or an infinity; the geometry is built \
+                     empty (said once)"
+                );
+            });
+            clear_geometry(&mut desc);
+            #[cfg(feature = "diagnostics")]
+            let seen = Source {
+                vertices_at: 0,
+                indices_at: 0,
+                transform_at: 0,
+                stride: 0,
+                vertex_format,
+                index_format: 0,
+                swap: false,
+                vertices: 0,
+                indices: 0,
+            };
+            #[cfg(not(feature = "diagnostics"))]
+            let seen = ();
+            return Ok((desc, None, None, None, seen));
+        }
+        Some((transform, words))
     } else {
         None
     };
@@ -3313,12 +3480,7 @@ fn geometry(
         let len = u64::from(vertices - 1) * stride + vertex_bytes(vertex_format);
         let gpu = if quantised {
             let header = vb.checked_sub(HEADER).ok_or(Refusal::Header)?;
-            // Readable title memory: a page that is not reads as zeros in a
-            // copy. A piece's address is not memory: its system copy is
-            // read (`crate::pieces`), and a header outside the vertex
-            // buffer's piece is counted.
-            crate::pieces::header(header, vb);
-            read::<[u32; 8]>(crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header)).ok_or(Refusal::Header)?;
+            check_header(header, vb)?;
             copy_of(header, HEADER + len)? + HEADER
         } else {
             copy_of(vb, len)?
@@ -3349,7 +3511,7 @@ fn geometry(
         }
         // 53 ([`describe`] takes no other)
         _ => {
-            let len = crate::bvh::packed_indices(ib);
+            let len = packed_len(ib);
             if len == 0 {
                 return Err(Refusal::Unreadable);
             }
@@ -3387,6 +3549,51 @@ fn geometry(
     #[cfg(not(feature = "diagnostics"))]
     let seen = ();
     Ok((desc, decode, positions, transform_bytes, seen))
+}
+
+/// A geometry description (56 bytes) at `g` in host form ([`describe`], with the build's
+/// addresses), the packed index buffer to decode for it: (host address and bias, triangles,
+/// corner swap), the quantised positions to decode for it: (host address and bias of the
+/// header, stride), its transform (title address, the 48 bytes there now; the description's
+/// `Transform3x4` is set by [`place_transforms`]), and its title side
+/// ([`geometry_from_described`]).
+#[allow(clippy::type_complexity)]
+fn geometry(
+    g: u64,
+    copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
+) -> Result<
+    (
+        D3D12_RAYTRACING_GEOMETRY_DESC,
+        Option<((u64, u64), u32, bool, u32)>,
+        Option<((u64, u64), u32)>,
+        Option<(u64, [u32; 12])>,
+        Seen,
+    ),
+    Refusal,
+> {
+    geometry_from_described(
+        describe(g, 0)?,
+        read::<[u32; 12]>,
+        |header, vb| {
+            // Readable title memory: a page that is not reads as zeros in a
+            // copy. A piece's address is not memory: its system copy is
+            // read (`crate::pieces`), and a header outside the vertex
+            // buffer's piece is counted.
+            crate::pieces::header(header, vb);
+            read::<[u32; 8]>(crate::pieces::readable(header, HEADER, crate::pieces::Reader::Header)).ok_or(Refusal::Header)?;
+            Ok(())
+        },
+        |at, len| {
+            let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
+            if c.left(at) < len {
+                return Err(Refusal::NoCopy);
+            }
+            let gpu = c.gpu(at);
+            copies.push((c, at, len));
+            Ok(gpu)
+        },
+        crate::bvh::packed_indices,
+    )
 }
 
 /// Puts the jobs' transforms ([`Job::transforms`]) in `l`'s upload memory, 48 bytes each (on
@@ -3782,12 +3989,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 )
             });
             let mut flags = job.flags;
-            let geom_sig = geom_signature(job.top, job.count, &job.geometries);
+            // (taken where the job was sized, [`size_job`], and decided with at the call)
+            let geom_sig = job.geom_sig;
             let update = flags & 0x20 != 0;
             if update
-                && !mapped
-                    .as_ref()
-                    .is_some_and(|s| update_compatible((s.0, s.1, s.6, s.7), job.top, flags, geom_sig))
+                && update_in_place(
+                    mapped.as_ref().map(|s| ((s.0, s.1, s.6, s.7), s.2)),
+                    job.top,
+                    flags,
+                    geom_sig,
+                )
+                .is_none()
             {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
@@ -3832,15 +4044,38 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 gone(m, job.dest);
                 continue;
             }
-            // In a reserved block the build writes only bytes its span was taken for at the call
-            // ([`built`]): an update the structure there no longer takes is a full build here,
-            // larger than the standing structure the span covers, and is refused as a structure
-            // larger than its range.
-            if let Some((_, spanned)) = &job.span {
-                let full = info.ResultDataMaxSizeInBytes;
-                let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
-                if writes > *spanned {
+            // The bytes a build writes (an update: the standing structure's; else the full
+            // build's) must fit the range the title gave its destination, with or without a span,
+            // and in a reserved block the span taken at the call as well ([`build_writes`],
+            // [`build_room`]). An update the structure there no longer takes is a full build here
+            // and may be larger than the range of a compacted structure. (The check was made for
+            // spans alone: a block made whole, with no span, bounded nothing, and such a full
+            // build wrote into the structures after it; larpcity/larp#6369.)
+            {
+                let writes = build_writes(
+                    updating,
+                    m.get(&job.dest).map(|s| s.size),
+                    info.ResultDataMaxSizeInBytes,
+                );
+                let room = build_room(
+                    job.span.as_ref().map(|s| s.1),
+                    job.block.as_ref().map(|_| job.range),
+                );
+                if writes > room {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
+                    static SAID: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                        tracing::warn!(
+                            at = format_args!("{:#x}", job.dest),
+                            writes,
+                            room,
+                            update_asked = job.flags & 0x20 != 0,
+                            updating,
+                            "host ray tracing: a build larger than the range the title gave the structure; refused \
+                             (the first 16 are said)"
+                        );
+                    }
                     gone(m, job.dest);
                     continue;
                 }
@@ -3851,6 +4086,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 // than the title gave it)
                 Some((_, range)) if need > range => {
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
+                    // (said for an update made a full build: one placed as a full build at the
+                    // call, [`built`], is refused here and nowhere else)
+                    static SAID: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    if job.flags & 0x20 != 0
+                        && !updating
+                        && SAID.fetch_add(1, Ordering::Relaxed) < 16
+                    {
+                        tracing::warn!(
+                            at = format_args!("{:#x}", job.dest),
+                            need,
+                            scratch = range,
+                            "host ray tracing: an update made a full build needs more scratch than the \
+                             title gave it; refused (the first 16 are said)"
+                        );
+                    }
                     gone(m, job.dest);
                     continue;
                 }
@@ -6091,6 +6342,196 @@ fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, ge
     existing.0 == top && existing.1 && (existing.2 & mask) == (flags & mask) && existing.3 == geom_sig
 }
 
+/// An update asked with `flags` of the structure standing at its destination (`existing`: its
+/// [`Structure::update_source`] and size): the bytes it writes in place, the standing
+/// structure's, where that one takes it ([`update_compatible`]). `None`: the update is made a
+/// full build (nothing stands there, or it does not take the update), and writes a full build's
+/// bytes. The call ([`built`], where the range is checked and a slab chosen) and the recording
+/// ([`record_jobs`]) decide with this, so that both size the same build.
+fn update_in_place(
+    existing: Option<((bool, bool, u32, u64), u64)>,
+    top: bool,
+    flags: u32,
+    geom_sig: u64,
+) -> Option<u64> {
+    existing
+        .filter(|&(source, _)| update_compatible(source, top, flags, geom_sig))
+        .map(|(_, size)| size)
+}
+
+/// The bytes a build writes at its destination: an update, the standing structure's size
+/// (`standing`; a full build's when none is mapped there); a full build, `full`.
+#[inline]
+fn build_writes(updating: bool, standing: Option<u64>, full: u64) -> u64 {
+    if updating {
+        standing.unwrap_or(full)
+    } else {
+        full
+    }
+}
+
+/// The most bytes a build may write at its destination: the span taken for it in a reserved
+/// block (`span`) and the range the title gave the destination (`range`, a build into a block),
+/// whichever is smaller. Neither (a rehydrate's, or a bottom level in a slab): not limited here,
+/// its lease's size is.
+#[inline]
+fn build_room(span: Option<u64>, range: Option<u64>) -> u64 {
+    span.unwrap_or(u64::MAX).min(range.unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod build_bounds_tests {
+    use super::{
+        ALLOW_COMPACTION, build_room, build_writes, geom_signature, needs_blas_slab,
+        update_compatible, update_in_place,
+    };
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    /// An update the structure there does not take is sized at the call as the full build it
+    /// becomes, with the same decision the recording makes: a bottom level larger than its
+    /// compacted range then goes to a slab, a top level is refused at the call, and neither is
+    /// sized as the standing structure and then refused (or, in a block made whole, let write
+    /// past the range) when recorded. (VODKA v0.7.1's "promoted refit needs full storage".)
+    #[test]
+    fn an_update_made_a_full_build_is_sized_as_one_at_the_call() {
+        const COMPACTED: u64 = 39_168;
+        const FULL: u64 = 62_848;
+        let flags = 0x05 | ALLOW_COMPACTION;
+        for top in [false, true] {
+            let sig = geom_signature(top, 3, &[]);
+            let source = (top, true, flags, sig);
+            // A matching update writes the standing (compacted) size in place, which fits.
+            let need = update_in_place(Some((source, COMPACTED)), top, flags | 0x20, sig);
+            assert_eq!(need, Some(COMPACTED));
+            assert!(build_writes(true, need, FULL) <= build_room(Some(COMPACTED), Some(COMPACTED)));
+            for rebuilt in [
+                None,
+                Some(((top, true, flags, sig ^ 1), COMPACTED)),
+                Some(((top, false, flags, sig), COMPACTED)),
+                Some(((!top, true, flags, sig), COMPACTED)),
+                // (built to trace fast, the update asks to build fast)
+                Some(((top, true, (flags & !0x04) | 0x08, sig), COMPACTED)),
+            ] {
+                // No update in place: the call sizes a full build ...
+                assert_eq!(update_in_place(rebuilt, top, flags | 0x20, sig), None);
+                // ... a bottom level larger than the range goes to a slab, a top level is not
+                // placed (`placed` refuses it), ...
+                assert_eq!(needs_blas_slab(top, COMPACTED, FULL), !top);
+                // ... and the full build never fits the compacted range in the block.
+                assert!(
+                    build_writes(false, Some(COMPACTED), FULL) > build_room(None, Some(COMPACTED))
+                );
+            }
+            // As before in larp-amd: an update that differs from its source in ALLOW_COMPACTION
+            // alone stays an update (VODKA rebuilds it on AMD; not taken here).
+            let unflagged = (top, true, flags & !ALLOW_COMPACTION, sig);
+            assert_eq!(
+                update_in_place(Some((unflagged, COMPACTED)), top, flags | 0x20, sig),
+                Some(COMPACTED)
+            );
+        }
+    }
+
+    /// The signature is taken where the job is sized, from the geometries with stand-in
+    /// addresses: equal to the one the recording would take once the transforms are placed, and
+    /// not to one of `job.geometries` at the call, where a transform's address is still 0.
+    #[test]
+    fn the_signature_of_the_call_is_the_one_of_the_recording() {
+        let tri = |transform| D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: transform,
+                    IndexFormat: DXGI_FORMAT_R16_UINT,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: 300,
+                    VertexCount: 100,
+                    IndexBuffer: 0,
+                    VertexBuffer: Default::default(),
+                },
+            },
+        };
+        let stand_in = geom_signature(false, 1, &[tri(0x1000)]);
+        let placed = geom_signature(false, 1, &[tri(0x8000)]);
+        let at_the_call = geom_signature(false, 1, &[tri(0)]);
+        assert_eq!(stand_in, placed);
+        assert_ne!(stand_in, at_the_call);
+        let source = (false, true, 0x05, placed);
+        let decided = |sig| update_in_place(Some((source, 4096)), false, 0x25, sig);
+        assert_eq!(decided(stand_in), Some(4096));
+        assert_eq!(decided(at_the_call), None);
+    }
+
+    /// The size check `record_jobs` makes before a build is recorded: `update_compatible` decides
+    /// whether the update stays an update, `build_writes` the bytes it writes, `build_room` the
+    /// bytes it may write. With no span (a block made whole) the title's range alone must still
+    /// bound it.
+    #[test]
+    fn a_build_never_writes_past_the_range_the_title_gave_it() {
+        // (existing structure, flags asked, geometry signature, standing size, full build size,
+        // span bytes, the title's range) -> recorded or refused, as `record_jobs` decides it.
+        let decide = |existing: (bool, bool, u32, u64),
+                      flags: u32,
+                      sig: u64,
+                      standing: u64,
+                      full: u64,
+                      span: Option<u64>,
+                      range: Option<u64>| {
+            let updating = flags & 0x20 != 0 && update_compatible(existing, false, flags, sig);
+            build_writes(updating, Some(standing), full) <= build_room(span, range)
+        };
+        let sig = geom_signature(false, 3, &[]);
+        let other = geom_signature(false, 4, &[]);
+        let existing = (false, true, 0x05, sig);
+        const KIB4: u64 = 4096;
+        const KIB8: u64 = 8192;
+
+        // No span, 4 KiB of range, a 4 KiB standing structure, an 8 KiB full build: an update in
+        // place fits exactly.
+        assert!(decide(existing, 0x25, sig, KIB4, KIB8, None, Some(KIB4)));
+        // The geometry changed: the update is a full build, 8 KiB into 4 KiB of range: refused.
+        assert!(!decide(existing, 0x25, other, KIB4, KIB8, None, Some(KIB4)));
+        // A smaller span wins over the title's range.
+        assert_eq!(build_room(Some(2048), Some(KIB4)), 2048);
+        assert!(!decide(existing, 0x25, sig, KIB4, KIB8, Some(2_048), Some(KIB4)));
+        // No block and no span (a rehydrate's): not limited by this check.
+        assert_eq!(build_room(None, None), u64::MAX);
+        assert!(decide(existing, 0x05, sig, KIB4, KIB8, None, None));
+
+        // larpcity/larp#6369's case: a 64,896-byte rebuild of a structure the title compacted
+        // into 42,112 bytes. Refused with no span, and with a 65,536-byte span that would let it
+        // in.
+        const COMPACTED: u64 = 42_112;
+        const REBUILD: u64 = 64_896;
+        assert!(!decide(existing, 0x25, other, COMPACTED, REBUILD, None, Some(COMPACTED)));
+        assert!(!decide(existing, 0x25, other, COMPACTED, REBUILD, Some(65_536), Some(COMPACTED)));
+        // Control: the compatible update writes the compacted size, an exact fit.
+        assert!(decide(existing, 0x25, sig, COMPACTED, REBUILD, None, Some(COMPACTED)));
+        assert!(decide(existing, 0x25, sig, COMPACTED, REBUILD, Some(65_536), Some(COMPACTED)));
+        // An update with nothing standing there is a full build's size.
+        assert_eq!(build_writes(true, None, REBUILD), REBUILD);
+    }
+
+    /// The range the title gave a structure bounds a full build in a block with no span (one
+    /// made whole: no tiled resources, `LARP_RT_WHOLE`, or a reserved buffer that could not be
+    /// made), not only in a reserved block.
+    #[test]
+    fn the_title_range_bounds_a_full_build_with_no_span() {
+        const COMPACTED: u64 = 42_112;
+        const REBUILD: u64 = 64_896;
+        // A build into a block with no span: the room is the title's range.
+        assert_eq!(build_room(None, Some(COMPACTED)), COMPACTED);
+        // The update became a full build: more than the range, so `record_jobs` refuses it.
+        assert!(build_writes(false, Some(COMPACTED), REBUILD) > build_room(None, Some(COMPACTED)));
+        // The update that is still an update writes the standing size and fits.
+        assert!(build_writes(true, Some(COMPACTED), REBUILD) <= build_room(None, Some(COMPACTED)));
+        // A range the title's arena no longer has (0) admits no build.
+        assert!(build_writes(false, None, REBUILD) > build_room(None, Some(0)));
+    }
+}
+
 /// Stable signature of an RT structure's geometry/instance layout for validating in-place
 /// `PERFORM_UPDATE` compatibility (larp #5464).
 fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> u64 {
@@ -6604,5 +7045,330 @@ mod triangles_shader_tests {
         let tlas_sig_11 = geom_signature(true, 11, &[]);
         assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
+    }
+}
+
+/// Geometries without triangles and transforms with a NaN or an infinity are described and
+/// built empty ([`describe_raw`], [`geometry_from_described`]); larpcity/larp#6551.
+#[cfg(test)]
+mod geometry_sanitize_tests {
+    use super::{
+        DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_UNKNOWN, HEADER,
+        RawGeometry, Refusal, clear_geometry, describe_raw, geom_signature, geometry_from_described, transform_finite,
+        triangles_of, update_compatible,
+    };
+
+    const STAND_IN: u64 = 0x1000;
+
+    const BAD: [u32; 4] = [
+        0x7FC0_0000, // quiet NaN
+        0x7F80_0001, // signalling NaN
+        0x7F80_0000, // +infinity
+        0xFF80_0000, // -infinity
+    ];
+
+    fn sample_raw() -> RawGeometry {
+        RawGeometry {
+            kind: 0,
+            flags: 1,
+            transform: 0x2000,
+            index_format: 57,
+            vertex_format: 6,
+            indices: 9,
+            vertices: 6,
+            ib: 0x3000,
+            vb: 0x4000,
+            stride_word: 12,
+        }
+    }
+
+    fn identity() -> [u32; 12] {
+        let mut m = [0.0f32.to_bits(); 12];
+        m[0] = 1.0f32.to_bits();
+        m[5] = 1.0f32.to_bits();
+        m[10] = 1.0f32.to_bits();
+        m
+    }
+
+    fn assert_empty(raw: RawGeometry, vertex_format: i32) {
+        let d = describe_raw(raw, STAND_IN).expect("a geometry with no triangle is described empty");
+        // SAFETY: `describe_raw` makes triangle descriptions only.
+        let t = unsafe { d.desc.Anonymous.Triangles };
+        assert_eq!(t.VertexFormat.0, vertex_format);
+        assert_eq!(t.VertexCount, 0);
+        assert_eq!(t.VertexBuffer.StartAddress, 0);
+        assert_eq!(t.VertexBuffer.StrideInBytes, 0);
+        assert_eq!(t.IndexFormat, DXGI_FORMAT_UNKNOWN);
+        assert_eq!(t.IndexCount, 0);
+        assert_eq!(t.IndexBuffer, 0);
+        assert_eq!(t.Transform3x4, 0);
+        assert_eq!((d.index_format, d.indices, d.vertices, d.transform), (0, 0, 0, 0));
+        assert_eq!(triangles_of(&d.desc), 0);
+    }
+
+    #[test]
+    fn indexed_without_vertices_is_empty() {
+        for index_format in [57u32, 42, 53] {
+            let mut raw = sample_raw();
+            raw.index_format = index_format;
+            raw.vertices = 0;
+            raw.indices = 6;
+            assert_empty(raw, DXGI_FORMAT_R32G32B32_FLOAT.0);
+        }
+    }
+
+    #[test]
+    fn indexed_with_fewer_than_three_indices_is_empty() {
+        for index_format in [57u32, 42, 53] {
+            for indices in [0u32, 1, 2] {
+                let mut raw = sample_raw();
+                raw.index_format = index_format;
+                raw.vertices = 12;
+                raw.indices = indices;
+                assert_empty(raw, DXGI_FORMAT_R32G32B32_FLOAT.0);
+            }
+        }
+    }
+
+    #[test]
+    fn without_indices_the_index_count_is_0_and_vertices_whole_triangles() {
+        let mut raw = sample_raw();
+        raw.index_format = 0;
+        raw.indices = 9;
+        raw.vertices = 5;
+        let d = describe_raw(raw, STAND_IN).expect("a geometry without indices");
+        // SAFETY: `describe_raw` makes triangle descriptions only.
+        let t = unsafe { d.desc.Anonymous.Triangles };
+        assert_eq!(t.IndexFormat, DXGI_FORMAT_UNKNOWN);
+        assert_eq!(t.IndexCount, 0);
+        assert_eq!(t.IndexBuffer, 0);
+        assert_eq!(t.VertexCount, 3);
+        assert_eq!(t.VertexBuffer.StartAddress, STAND_IN);
+        assert_eq!(t.VertexBuffer.StrideInBytes, 12);
+        assert_eq!(t.Transform3x4, STAND_IN);
+        assert_eq!((d.indices, d.vertices), (0, 3));
+        assert_eq!(triangles_of(&d.desc), 1);
+
+        raw.vertices = 2;
+        assert_empty(raw, DXGI_FORMAT_R32G32B32_FLOAT.0);
+    }
+
+    #[test]
+    fn index_counts_are_whole_triangles() {
+        for (index_format, host) in [(57u32, DXGI_FORMAT_R16_UINT), (42, DXGI_FORMAT_R32_UINT), (53, DXGI_FORMAT_R16_UINT)] {
+            let mut raw = sample_raw();
+            raw.index_format = index_format;
+            raw.indices = 5;
+            let d = describe_raw(raw, STAND_IN).expect("an indexed geometry");
+            // SAFETY: `describe_raw` makes triangle descriptions only.
+            let t = unsafe { d.desc.Anonymous.Triangles };
+            assert_eq!(t.IndexFormat, host);
+            assert_eq!(t.IndexCount, 3);
+            assert_eq!(t.IndexBuffer, STAND_IN);
+            assert_eq!(t.VertexCount, 6);
+            assert_eq!(t.VertexBuffer.StartAddress, STAND_IN);
+            assert_eq!(d.indices, 3);
+            assert_eq!(triangles_of(&d.desc), 1);
+        }
+    }
+
+    #[test]
+    fn an_empty_geometry_keeps_its_vertex_format_and_its_stride_is_not_checked() {
+        let mut raw = sample_raw();
+        raw.vertex_format = 16;
+        raw.indices = 0;
+        raw.stride_word = 7;
+        assert_empty(raw, DXGI_FORMAT_R32G32B32_FLOAT.0);
+    }
+
+    #[test]
+    fn what_was_refused_still_is() {
+        let mut r = sample_raw();
+        r.kind = 1;
+        assert_eq!(describe_raw(r, STAND_IN).err(), Some(Refusal::Procedural));
+        let mut r = sample_raw();
+        r.vertex_format = 999;
+        assert_eq!(describe_raw(r, STAND_IN).err(), Some(Refusal::VertexFormat));
+        let mut r = sample_raw();
+        r.index_format = 99;
+        assert_eq!(describe_raw(r, STAND_IN).err(), Some(Refusal::IndexFormat));
+        let mut r = sample_raw();
+        r.stride_word = 7;
+        assert_eq!(describe_raw(r, STAND_IN).err(), Some(Refusal::Alignment));
+    }
+
+    #[test]
+    fn transform_finite_takes_finite_values_and_no_nan_or_infinity() {
+        let mut finite = identity();
+        finite[3] = (-0.0f32).to_bits();
+        finite[6] = 1; // the smallest subnormal
+        finite[11] = (-1.0e20f32).to_bits();
+        assert!(transform_finite(&finite));
+        for bad in BAD {
+            for slot in 0..12 {
+                let mut words = finite;
+                words[slot] = bad;
+                assert!(!transform_finite(&words), "slot {slot} with {bad:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cleared_geometry_does_not_take_an_update_of_the_whole_one() {
+        let d = describe_raw(sample_raw(), STAND_IN).expect("a geometry");
+        let whole = geom_signature(false, 1, &[d.desc]);
+        let mut cleared = d.desc;
+        clear_geometry(&mut cleared);
+        let empty = geom_signature(false, 1, &[cleared]);
+        assert_ne!(whole, empty);
+        assert!(!update_compatible((false, true, 0x05, whole), false, 0x25, empty));
+        assert_eq!(triangles_of(&cleared), 0);
+    }
+
+    #[test]
+    fn a_transform_with_a_nan_or_an_infinity_is_built_empty_reading_no_buffer() {
+        for (vertex_format, index_format, stride_word) in [(6u32, 57u32, 12u64), (16, 53, 8 | 0x8000), (6, 0, 12)] {
+            for bad in BAD {
+                let mut bad_transform = identity();
+                bad_transform[7] = bad;
+                let mut raw = sample_raw();
+                raw.vertex_format = vertex_format;
+                raw.index_format = index_format;
+                raw.stride_word = stride_word;
+                let d = describe_raw(raw, 0).expect("a geometry");
+                let (mut transforms, mut headers, mut copies, mut packed) = (0, 0, 0, 0);
+                let (desc, decode, positions, transform, seen) = geometry_from_described(
+                    d,
+                    |at| {
+                        assert_eq!(at, raw.transform);
+                        transforms += 1;
+                        Some(bad_transform)
+                    },
+                    |_, _| {
+                        headers += 1;
+                        Ok(())
+                    },
+                    |_, _| {
+                        copies += 1;
+                        Ok(0x10000)
+                    },
+                    |_| {
+                        packed += 1;
+                        64
+                    },
+                )
+                .expect("built empty, not refused");
+                assert_eq!(transforms, 1);
+                assert_eq!(headers, 0, "no format 16 header read");
+                assert_eq!(copies, 0, "no vertex or index buffer copied");
+                assert_eq!(packed, 0, "no packed index buffer measured");
+                assert!(decode.is_none() && positions.is_none() && transform.is_none());
+                // SAFETY: `describe_raw` makes triangle descriptions only.
+                let t = unsafe { desc.Anonymous.Triangles };
+                assert_eq!(t.VertexFormat, DXGI_FORMAT_R32G32B32_FLOAT);
+                assert_eq!((t.VertexCount, t.VertexBuffer.StartAddress, t.VertexBuffer.StrideInBytes), (0, 0, 0));
+                assert_eq!((t.IndexFormat, t.IndexCount, t.IndexBuffer), (DXGI_FORMAT_UNKNOWN, 0, 0));
+                assert_eq!(t.Transform3x4, 0);
+                assert_eq!(triangles_of(&desc), 0);
+                #[cfg(feature = "diagnostics")]
+                assert_eq!(
+                    (seen.vertices, seen.indices, seen.index_format, seen.transform_at, seen.vertices_at, seen.indices_at),
+                    (0, 0, 0, 0, 0, 0)
+                );
+                #[cfg(not(feature = "diagnostics"))]
+                let () = seen;
+            }
+        }
+    }
+
+    #[test]
+    fn a_finite_transform_is_kept_and_the_buffers_copied() {
+        let finite = identity();
+        // R16 indices (11, taken down to 9), R32G32B32_FLOAT vertices.
+        let mut raw = sample_raw();
+        raw.indices = 11;
+        let d = describe_raw(raw, 0).expect("a geometry");
+        let mut copied = Vec::new();
+        let (desc, decode, positions, transform, _) = geometry_from_described(
+            d,
+            |_| Some(finite),
+            |_, _| panic!("no header for format 6"),
+            |at, len| {
+                copied.push((at, len));
+                Ok(0x80000 + at)
+            },
+            |_| panic!("no packed indices for format 57"),
+        )
+        .expect("built");
+        assert_eq!(copied, vec![(raw.vb, 5 * 12 + 12), (raw.ib, 9 * 2)]);
+        assert!(decode.is_none() && positions.is_none());
+        assert_eq!(transform, Some((raw.transform, finite)));
+        // SAFETY: `describe_raw` makes triangle descriptions only.
+        let t = unsafe { desc.Anonymous.Triangles };
+        assert_eq!(t.Transform3x4, 0);
+        assert_eq!((t.VertexCount, t.IndexCount), (6, 9));
+        assert_eq!(t.VertexBuffer.StartAddress, 0x80000 + raw.vb);
+        assert_eq!(t.IndexBuffer, 0x80000 + raw.ib);
+
+        // Quantised positions (format 16) and packed indices (53) with corners swapped.
+        let mut raw = sample_raw();
+        raw.vertex_format = 16;
+        raw.index_format = 53;
+        raw.indices = 11;
+        raw.stride_word = 8 | 0x8000;
+        let d = describe_raw(raw, 0).expect("a geometry");
+        let mut header_read = false;
+        let mut copied = Vec::new();
+        let (desc, decode, positions, transform, _) = geometry_from_described(
+            d,
+            |_| Some(finite),
+            |header, vb| {
+                assert_eq!((header, vb), (raw.vb - HEADER, raw.vb));
+                header_read = true;
+                Ok(())
+            },
+            |at, len| {
+                copied.push((at, len));
+                Ok(0x90000 + at)
+            },
+            |ib| {
+                assert_eq!(ib, raw.ib);
+                128
+            },
+        )
+        .expect("built");
+        assert!(header_read);
+        assert_eq!(copied, vec![(raw.vb - HEADER, HEADER + 5 * 8 + 8), (raw.ib, 128)]);
+        assert_eq!(transform, Some((raw.transform, finite)));
+        let ib = 0x90000 + raw.ib;
+        assert_eq!(decode, Some(((ib & !15, ib & 15), 3, true, 128)));
+        let header = 0x90000 + raw.vb - HEADER;
+        assert_eq!(positions, Some(((header & !15, header & 15), 8)));
+        // SAFETY: `describe_raw` makes triangle descriptions only.
+        let t = unsafe { desc.Anonymous.Triangles };
+        assert_eq!((t.VertexBuffer.StartAddress, t.IndexBuffer), (0, 0));
+        assert_eq!((t.VertexCount, t.IndexCount), (6, 9));
+    }
+
+    #[test]
+    fn a_geometry_with_no_triangle_reads_nothing_at_its_build() {
+        for (vertices, indices) in [(0u32, 6u32), (12, 2)] {
+            let mut raw = sample_raw();
+            raw.vertex_format = 16;
+            raw.index_format = 53;
+            raw.vertices = vertices;
+            raw.indices = indices;
+            let d = describe_raw(raw, 0).expect("described empty");
+            let (desc, decode, positions, transform, _) = geometry_from_described(
+                d,
+                |_| panic!("no transform read"),
+                |_, _| panic!("no format 16 header read"),
+                |_, _| panic!("no buffer copied"),
+                |_| panic!("no packed index buffer measured"),
+            )
+            .expect("built empty");
+            assert!(decode.is_none() && positions.is_none() && transform.is_none());
+            assert_eq!(triangles_of(&desc), 0);
+        }
     }
 }

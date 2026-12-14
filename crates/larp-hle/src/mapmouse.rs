@@ -94,7 +94,12 @@ const DEFAULT_MAP_DRAG_SENS: f32 = 2.5;
 const MIN_MAP_DRAG_SENS: f32 = 0.05;
 const MAX_MAP_DRAG_SENS: f32 = 50.0;
 /// A press moves this far (squared, client pixels) before it is a drag.
-const MAP_DRAG_THRESHOLD_SQ: i32 = 16;
+const MAP_DRAG_THRESHOLD_SQ: i64 = 16;
+/// How far (squared, client pixels) the mouse moves before it takes the map's cursor from the pad.
+const MOUSE_WAKE_SQ: i64 = 4;
+/// `MK_LBUTTON` / `MK_MBUTTON`: the buttons a mouse message's `wparam` says are down.
+const MK_LBUTTON: usize = 0x0001;
+const MK_MBUTTON: usize = 0x0010;
 /// A pulsed button is held at least this long and for this many polls of the pad.
 const PULSE_MIN_US: u64 = 60_000;
 const PULSE_MIN_POLLS: u32 = 2;
@@ -732,6 +737,8 @@ struct Ui {
     swallow_mmb: bool,
     swallow_rmb: bool,
     pulses: Vec<Pulse>,
+    /// Where the mouse was last seen on the map (client pixels).
+    mouse_at: Option<(i32, i32)>,
 }
 
 impl Ui {
@@ -744,6 +751,42 @@ impl Ui {
             swallow_mmb: false,
             swallow_rmb: false,
             pulses: Vec::new(),
+            mouse_at: None,
+        }
+    }
+
+    /// A mouse move to `(x, y)` while the pad has the map's cursor: whether the mouse takes
+    /// it. Windows also sends `WM_MOUSEMOVE` when the mouse did not move (a window or the
+    /// cursor's shape changing under it), and one of those took the cursor from the pad, to
+    /// where the mouse lay (issue 1236). So the mouse takes it once it is `MOUSE_WAKE_SQ` from
+    /// where it was last seen; the first move seen on the map only says where that is.
+    fn wakes(&mut self, x: i32, y: i32) -> bool {
+        let Some((ax, ay)) = self.mouse_at else {
+            self.mouse_at = Some((x, y));
+            return false;
+        };
+        // Client coordinates are signed 16-bit, so two of them differ by up to 65535 and the
+        // square of that overflows an i32.
+        let (dx, dy) = (i64::from(x) - i64::from(ax), i64::from(y) - i64::from(ay));
+        let wakes = dx * dx + dy * dy >= MOUSE_WAKE_SQ;
+        if wakes {
+            self.mouse_at = Some((x, y));
+        }
+        wakes
+    }
+
+    /// The buttons a `WM_MOUSEMOVE` says are down (its `wparam`). A button let go outside the
+    /// window sends no button-up here, so the press would stay held and the map keep
+    /// dragging (VODKA issues 1201 and 1202); a button that is no longer down ends its press
+    /// without a click.
+    fn buttons_down(&mut self, wparam: usize) {
+        if wparam & MK_LBUTTON == 0 {
+            self.lmb = None;
+            self.swallow_lmb = false;
+        }
+        if wparam & MK_MBUTTON == 0 {
+            self.mmb = None;
+            self.swallow_mmb = false;
         }
     }
 
@@ -757,11 +800,15 @@ impl Ui {
     }
 
     /// Follows the map opening and closing; true while it is open.
+    /// A newly opened map starts without a mouse cursor: only fresh mouse
+    /// movement on it shows one, so a pad-opened map never inherits a stale
+    /// position from the last mouse session.
     fn sync(&mut self, on_map: bool) -> bool {
         if on_map != self.on_map {
             *self = Self::new();
             self.on_map = on_map;
             if on_map {
+                CURSOR_ACTIVE.store(false, Ordering::Relaxed);
                 // SAFETY: plain key state queries.
                 let down = |vk: u16| unsafe {
                     windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(vk)) < 0
@@ -782,7 +829,7 @@ impl Ui {
                 Some((x - held.last.0, y - held.last.1, held.last_norm))
             } else {
                 let (dx, dy) = (x - held.origin.0, y - held.origin.1);
-                (dx * dx + dy * dy >= MAP_DRAG_THRESHOLD_SQ).then(|| {
+                (i64::from(dx) * i64::from(dx) + i64::from(dy) * i64::from(dy) >= MAP_DRAG_THRESHOLD_SQ).then(|| {
                     held.dragged = true;
                     (dx, dy, held.last_norm)
                 })
@@ -883,6 +930,12 @@ pub(crate) fn on_touchpad_zoom(delta: i32) {
     }
 }
 
+/// A stick of the pad moved: the pad takes the map's cursor back from the mouse, which
+/// held it until the map closed (issue 1236). The mouse takes it again when it moves.
+pub(crate) fn on_pad_stick() {
+    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+}
+
 /// The window's mouse messages (its thread). The title still gets them.
 pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
     if !*ON || BASE.load(Ordering::Relaxed) == 0 {
@@ -896,6 +949,11 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
     let now = now_us();
     match message {
         wm::WM_MOUSEMOVE => {
+            ui.buttons_down(wparam);
+            if !CURSOR_ACTIVE.load(Ordering::Relaxed) && !ui.wakes(x, y) {
+                return;
+            }
+            ui.mouse_at = Some((x, y));
             let Some(norm) = client_norm(hwnd, x, y) else {
                 return;
             };
@@ -909,6 +967,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             }
         }
         wm::WM_LBUTTONDOWN | wm::WM_MBUTTONDOWN => {
+            ui.mouse_at = Some((x, y));
             let norm = client_norm(hwnd, x, y).unwrap_or_else(cursor_norm);
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
@@ -1184,6 +1243,73 @@ mod tests {
     }
 
     #[test]
+    fn a_mouse_message_without_a_move_leaves_the_cursor_to_the_pad() {
+        let mut ui = Ui::new();
+        ui.sync(true);
+        // The first message on the map: where the mouse lies, no move.
+        assert!(!ui.wakes(640, 360));
+        // Messages where it lies, or a pixel off (a sensor's jitter): still the pad's.
+        assert!(!ui.wakes(640, 360));
+        assert!(!ui.wakes(641, 360));
+        assert!(!ui.wakes(641, 361));
+        // Two pixels from where it was seen: the mouse moved.
+        assert!(ui.wakes(642, 360));
+        assert_eq!(ui.mouse_at, Some((642, 360)));
+        // Slow moves add up from there.
+        assert!(!ui.wakes(643, 360));
+        assert!(ui.wakes(644, 360));
+        // The map opening or closing forgets where it was.
+        ui.sync(false);
+        assert_eq!(ui.mouse_at, None);
+    }
+
+    #[test]
+    fn far_apart_mouse_positions_do_not_overflow_the_distance() {
+        // Client coordinates are signed 16-bit (LPARAM), so two of them differ by up to
+        // 65535 and the square of that does not fit an i32.
+        let (lo, hi) = (i32::from(i16::MIN), i32::from(i16::MAX));
+        let mut ui = Ui::new();
+        assert!(!ui.wakes(lo, lo));
+        assert!(ui.wakes(hi, hi));
+        assert!(ui.wakes(lo, hi));
+
+        let mut ui = Ui::new();
+        ui.lmb = Some(Held {
+            origin: (lo, lo),
+            last: (lo, lo),
+            last_norm: [0.0, 0.0],
+            dragged: false,
+        });
+        assert_eq!(ui.moved(hi, hi, [1.0, 1.0]), Some((hi - lo, hi - lo, [0.0, 0.0])));
+    }
+
+    #[test]
+    fn opening_the_map_starts_without_a_stale_mouse_cursor() {
+        struct RestoreCursorActive(bool);
+        impl Drop for RestoreCursorActive {
+            fn drop(&mut self) {
+                CURSOR_ACTIVE.store(self.0, Ordering::Relaxed);
+            }
+        }
+        let _restore = RestoreCursorActive(CURSOR_ACTIVE.swap(true, Ordering::Relaxed));
+
+        let mut ui = Ui::new();
+        assert!(ui.sync(true));
+        assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
+
+        // Fresh mouse activity while the map stays open survives later polls.
+        CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(ui.sync(true));
+        assert!(CURSOR_ACTIVE.load(Ordering::Relaxed));
+
+        // Closing and opening it again clears a stale cursor again.
+        assert!(!ui.sync(false));
+        CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(ui.sync(true));
+        assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
+    }
+
+    #[test]
     fn a_short_press_is_no_drag() {
         let mut ui = Ui::new();
         ui.lmb = Some(Held {
@@ -1194,6 +1320,39 @@ mod tests {
         });
         assert_eq!(ui.moved(102, 102, [0.5, 0.5]), None);
         assert!(!ui.lmb.unwrap().dragged);
+    }
+
+    #[test]
+    fn a_move_without_the_button_down_ends_its_press() {
+        let held = || {
+            Some(Held {
+                origin: (100, 100),
+                last: (100, 100),
+                last_norm: [0.5, 0.5],
+                dragged: false,
+            })
+        };
+        let mut ui = Ui::new();
+        ui.lmb = held();
+        ui.mmb = held();
+        ui.swallow_lmb = true;
+        // Both buttons still down: nothing changes.
+        ui.buttons_down(MK_LBUTTON | MK_MBUTTON);
+        assert!(ui.lmb.is_some() && ui.mmb.is_some() && ui.swallow_lmb);
+        // The left button was let go outside the window: its press ends, no drag follows.
+        ui.buttons_down(MK_MBUTTON);
+        assert!(ui.lmb.is_none() && ui.mmb.is_some() && !ui.swallow_lmb);
+        assert_eq!(ui.moved(160, 160, [0.6, 0.6]), Some((60, 60, [0.5, 0.5])));
+        ui.buttons_down(MK_MBUTTON);
+        assert!(ui.lmb.is_none());
+        // Likewise the middle one.
+        ui.buttons_down(0);
+        assert!(ui.mmb.is_none());
+        assert_eq!(ui.moved(200, 200, [0.7, 0.7]), None);
+        // A button's other flags in wparam (shift, ctrl, right button) change nothing.
+        ui.lmb = held();
+        ui.buttons_down(MK_LBUTTON | 0x0002 | 0x0004 | 0x0008);
+        assert!(ui.lmb.is_some());
     }
 
     #[test]

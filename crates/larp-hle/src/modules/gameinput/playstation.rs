@@ -1866,7 +1866,12 @@ mod host {
             let active = sony_feedback_active(id);
             let (asked, wanted_triggers) = pad_feedback(active, requested, triggers);
             let wanted = reader_rumble.motors(wired_dualsense, asked);
-            let lightbar = lightbar();
+            // A late USB connection misses the title's initial light command.
+            // Use the normal reset blue until a title or user colour arrives.
+            // Explicit off is Some([0; 3]) and always takes precedence.
+            let lightbar = lightbar().or_else(|| {
+                (wired_dualsense && super::enabled()).then_some(super::LIGHTBAR_DEFAULT)
+            });
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
             let wanted_path = audio_path(haptics::speaker_live(), active, sole_usb, headphones);
             let need_path = sent_path != Some(wanted_path);

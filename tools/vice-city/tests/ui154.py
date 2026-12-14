@@ -128,7 +128,7 @@ Save-All
 $saved = Read-ControlKeys ([IO.File]::ReadAllLines($controlsFile))
 if ($saved.vehicle_auto_center -ne 'auto') { throw 'Lost driving camera mode when saving controls' }
 if ($saved.menu_back -ne 'BACKSPACE' -or $saved.menu_prev_tab -ne 'F3' -or $saved.menu_next_tab -ne 'F4') { throw 'Missing menu binding' }
-'PASS 1.5.6 WPF topic links, DualSense speaker, experiments, driving camera, shortcuts and key capture'
+'PASS 1.5.7 WPF topic links, DualSense speaker, experiments, driving camera, shortcuts and key capture'
 """
 
 
@@ -145,7 +145,7 @@ def run(stock):
         probe = binary / "check154.ps1"
         probe.write_text(PROBE, encoding="utf-8-sig")
         report = powershell(root, probe)
-        check("PASS 1.5.6" in report, report)
+        check("PASS 1.5.7" in report, report)
         print(report.splitlines()[-1])
 
 

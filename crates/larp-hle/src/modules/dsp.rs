@@ -323,7 +323,11 @@ impl ConvolutionState {
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        self.fft_re[..BLOCK_SIZE].copy_from_slice(&input[..BLOCK_SIZE]);
+        // Keep invalid samples out of the entire reverb history, including
+        // subsequent blocks. LarpCity #5132 via VODKA and larp-amd #1258.
+        for (to, &from) in self.fft_re[..BLOCK_SIZE].iter_mut().zip(&input[..BLOCK_SIZE]) {
+            *to = if from.is_finite() { from } else { 0.0 };
+        }
         self.fft_re[BLOCK_SIZE..].fill(0.0);
         self.fft_im.fill(0.0);
 
@@ -914,6 +918,30 @@ mod tests {
             } else {
                 ir.as_ptr()
             },
+        }
+    }
+
+    #[test]
+    fn non_finite_input_does_not_poison_the_reverb() {
+        let mut ir = vec![0.0f32; 2 * FFT_SIZE];
+        ir[2 * 4] = 1.0;
+        ir[FFT_SIZE + 2 * 4] = 1.0;
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut conv = ConvolutionState::from_desc(&desc).expect("two partitions");
+        let mut clean = ConvolutionState::from_desc(&desc).unwrap();
+        let mut input = [0.0; BLOCK_SIZE];
+        input[..4].copy_from_slice(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5]);
+        let mut output = [0.0; BLOCK_SIZE];
+        let mut expected = [0.0; BLOCK_SIZE];
+        // Compare both the input block and the ringing tail to a reference
+        // where only the three invalid samples have been silenced.
+        for _ in 0..4 {
+            conv.process(&input, &mut output, [1.0, 1.0]);
+            input[..3].fill(0.0);
+            clean.process(&input, &mut expected, [1.0, 1.0]);
+            assert!(output.iter().all(|s| s.is_finite()));
+            assert_eq!(output, expected);
+            input.fill(0.0);
         }
     }
 

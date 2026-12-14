@@ -555,8 +555,14 @@ impl Drop for Ended {
         if let Some(heap) = heap()
             && !slots.is_empty()
         {
-            for &slot in &slots {
-                heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
+            // A slot given back still showed its view (of memory let go
+            // below): a null view and no shift first, as `Kept::drop` does
+            // (LarpCity #5145). Placed buffer views only (`Mine::frame`),
+            // whose null needs no title object.
+            for f in &framed {
+                super::host::null_for(&f.view, cpu(heap, f.slot));
+                super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
+                heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
             }
             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
         }
@@ -991,10 +997,12 @@ impl Drop for Kept {
     /// resource, so a returned staging slot never retains a dangling
     /// descriptor to a destroyed host resource.
     fn drop(&mut self) {
-        if self.staged.resource.is_some()
+        if let Some(resource) = &self.staged.resource
             && let Some(heap) = heap()
         {
-            super::host::null_for(&self.view, cpu(heap, self.staged.slot));
+            // The title object the view names may be gone: typed from the
+            // host resource the slot still holds.
+            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + self.staged.slot, 0);
         }
     }
@@ -3139,5 +3147,174 @@ mod tests {
             dt_new_hit.as_secs_f64() * 1e6 / iters as f64,
             dt_old_hit.as_secs_f64() / dt_new_hit.as_secs_f64(),
         );
+    }
+
+    /// LarpCity #5145: a kept view's slot and a per-frame set's slot, once
+    /// the last list that could name them has ended, go back to the free
+    /// list showing no resource. Needs a host device (enhanced barriers)
+    /// and a process of its own (the staging region is set once).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "requires a D3D12 device and its own process for the staging heap"]
+    fn retired_slots_clear_the_descriptor_after_the_last_list() {
+        use windows::core::Interface;
+        let host = crate::host::host().expect("D3D12 host");
+        let device = &host.device;
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 3,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            ..Default::default()
+        };
+        // SAFETY: plain creation and queries on a live device; one reserved
+        // slot, then the two staging slots.
+        let heap_obj: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc) }.unwrap();
+        let base = unsafe { heap_obj.GetCPUDescriptorHandleForHeapStart() };
+        let step = unsafe { device.GetDescriptorHandleIncrementSize(desc.Type) };
+        use_region(&heap_obj, base.ptr, step, 1, 2, None);
+        let heap = heap().unwrap();
+        assert!(region_in(&heap_obj));
+        let buffer = host.upload_buffer(crate::hostmem::Pool::Bind, 256).unwrap().0;
+        let object = buffer.as_raw() as usize;
+        let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV { NumElements: 64, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() },
+            },
+        };
+        let mut live = Live::default();
+        live.begin();
+        for slot in 0..2 {
+            crate::byteviews::srv(device, &buffer, &raw, 4, cpu(heap, slot));
+        }
+        // Slot 0: a kept view whose title object is gone (it names none).
+        let kept = Arc::new(Kept {
+            staged: Staged { slot: 0, index: heap.base, resource: Some(buffer.clone()), why: 0 },
+            view: View::Shader(0, None),
+            key: 0,
+            range: None,
+            stamp: 0,
+            met: AtomicBool::new(false),
+            resolved: None,
+            texture: None,
+            is_texture: false,
+            used: AtomicU64::new(0),
+        });
+        retire(Ended::Kept(kept));
+        // Slot 1: a per-frame set's placed buffer view.
+        let mut placed = [0; 14];
+        placed[0] = BUFFER;
+        let set = FrameSet::new();
+        set.add(
+            heap,
+            Framed {
+                view: View::Placed(false, placed, [0; 16]),
+                slot: 1,
+                index: heap.base + 1,
+                range: (0, 256),
+                stamp: 0,
+                resolved: None,
+                is_texture: false,
+                why: 0,
+            },
+            Some(buffer.clone()),
+        );
+        drop(set);
+        // Both wait for the list made live before they ended.
+        assert!(heap.free.lock().unwrap().is_empty());
+        let shown = || [0, 1].map(|slot| crate::shows::shown_object(cpu(heap, slot).ptr));
+        assert_eq!(shown(), [Some(object); 2]);
+        live.end();
+        assert_eq!(*heap.free.lock().unwrap(), [0, 1]);
+        assert_eq!(shown(), [None; 2], "free kept and per-frame slots still show a resource");
+    }
+
+    /// LarpCity #5145, the part a device without enhanced barriers runs
+    /// (no host device: the null view above is not written): a per-frame
+    /// set's slot goes back with its raw view shift reset. A process of its
+    /// own (the staging region is set once).
+    #[test]
+    #[ignore = "requires a D3D12 device and its own process for the staging heap"]
+    fn retired_per_frame_slot_goes_back_with_no_shift() {
+        // A device of the default adapter, made before the host is asked
+        // for (a host that does not start, then this making, faulted on an
+        // Intel iGPU); the host's where it starts, as the null view is
+        // written with it.
+        let mut own: Option<ID3D12Device> = None;
+        // SAFETY: plain creation on the default adapter.
+        unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0, &mut own) }
+            .expect("a D3D12 device");
+        let device = crate::host::host().map_or_else(|| own.unwrap(), |h| h.device.clone());
+        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 3,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            ..Default::default()
+        };
+        // SAFETY: plain creation and queries on a live device.
+        let heap_obj: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc) }.unwrap();
+        let base = unsafe { heap_obj.GetCPUDescriptorHandleForHeapStart() };
+        let step = unsafe { device.GetDescriptorHandleIncrementSize(desc.Type) };
+        // The table of shifts in memory of ours; the buffer only stands for
+        // the one that holds the mapping.
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let buffer_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation on a live device.
+        unsafe {
+            device.CreateCommittedResource(
+                &props,
+                D3D12_HEAP_FLAG_NONE,
+                &buffer_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        }
+        .unwrap();
+        let table = Box::leak(vec![0u32; larp_shader::emit::SLOT_STRIDES_COUNT as usize].into_boxed_slice());
+        let card = table.as_mut_ptr();
+        let shifts = Arc::new(super::super::host::Shifts::new(buffer.unwrap(), card));
+        use_region(&heap_obj, base.ptr, step, 1, 2, Some(shifts));
+        let heap = heap().unwrap();
+        let index = heap.base + 1;
+        // As `Mine::frame` leaves a raw view that begins 8 bytes early.
+        super::super::host::write_shift(heap.shifts.as_deref(), index, 8);
+        let mut placed = [0; 14];
+        placed[0] = BUFFER;
+        let set = FrameSet::new();
+        set.add(
+            heap,
+            Framed {
+                view: View::Placed(false, placed, [0; 16]),
+                slot: 1,
+                index,
+                range: (0, 256),
+                stamp: 0,
+                resolved: None,
+                is_texture: false,
+                #[cfg(feature = "diagnostics")]
+                why: 0,
+            },
+            None,
+        );
+        // SAFETY: inside the table, which is never freed.
+        let shift = || unsafe { card.add(index as usize).read_volatile() };
+        assert_eq!(shift(), 8);
+        // No list is live: the set is given back as it ends.
+        drop(set);
+        assert_eq!(*heap.free.lock().unwrap(), [1]);
+        assert_eq!(shift(), 0, "a free per-frame slot keeps its old view's shift");
     }
 }

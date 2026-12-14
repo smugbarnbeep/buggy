@@ -162,6 +162,8 @@ def exercise(stock, package, root):
     binary.mkdir()
     for name in ('launcher2.ps1', 'launcher-options.json', 'logo.png'):
         shutil.copyfile(stock / 'bin' / name, binary / name)
+    # 1.5.7 validates the stock shader inputs even on a normal launch.
+    shutil.copytree(stock / 'bin/shader-replace', binary / 'shader-replace')
     (binary / 'larp.exe').touch()
     initial = snapshot(binary)
     (root / 'game_scarlett_master.exe').touch()

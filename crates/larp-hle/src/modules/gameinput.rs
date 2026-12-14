@@ -202,9 +202,9 @@ const RIGHT_SHOULDER: u32 = 0x800;
 const LEFT_STICK: u32 = 0x1000;
 const RIGHT_STICK: u32 = 0x2000;
 
-/// Devices: host pad slots, the keyboard's stand-in pad, the keyboard.
+/// Device IDs persist across reconnects. Leave the old stand-in ID unused
+/// so the separate keyboard keeps its previous ID.
 const PADS: usize = 4;
-const FALLBACK: usize = PADS;
 const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
 
@@ -352,6 +352,7 @@ pub(super) fn sony_feedback_active(id: u64) -> bool {
 }
 
 fn physical_pad_input(slot: usize, style: larp_game::prompts::InputStyle) {
+    crate::vehicle::note_pad_use();
     if FEEDBACK.select(slot, style) {
         playstation::set_levels(0.0, 0.0);
         tracing::info!(slot, ?style, "input: controller feedback active");
@@ -489,7 +490,15 @@ impl Packets {
     /// held button doesn't steal the prompts on returning to the window.
     fn prompt_activity(&mut self, slot: usize, pad: &PadState, focused: impl FnOnce() -> bool) -> bool {
         let previous = std::mem::replace(&mut self.prompt_previous[slot], *pad);
-        prompt_input::pad_activity(&previous, pad) && focused()
+        if !prompt_input::pad_activity(&previous, pad) || !focused() {
+            return false;
+        }
+        // The native Sony HID path reaches this method without a packet
+        // number. Hand off the map here for all three controller backends.
+        if prompt_input::stick_activity(&previous, pad) {
+            crate::mapmouse::on_pad_stick();
+        }
+        true
     }
 
     /// A read of `slot`: its packet number (a count of the host state's
@@ -1040,7 +1049,7 @@ struct Slot {
 
 struct State {
     mapped: bool,
-    taps: [taps::Taps; FALLBACK + 1],
+    taps: [taps::Taps; PADS],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
@@ -1185,6 +1194,7 @@ impl Hub {
         let blocked = bench::watch(&keys) || menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
+        crate::vehicle::tick_notice();
         self.deliver(events);
     }
 
@@ -1237,7 +1247,14 @@ impl State {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
         }
-        let any_pad = pads.iter().any(Option::is_some);
+        // The game binds the player to a GameInput device at sign-in. Leaving
+        // a separate keyboard-only device on the first physical connection
+        // would disconnect that player, even while HID reports were arriving.
+        // Apply this only to title readings. The physical poll, ownership,
+        // feedback, and menu hotkeys must never see a synthetic connection.
+        if pads.iter().all(Option::is_none) {
+            pads[0] = Some(PadState::default());
+        }
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {
             // Relative mouse packets received during the other device's turn
@@ -1246,16 +1263,12 @@ impl State {
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
-        let fallback = (!any_pad).then(PadState::default);
         // The benchmark's (`bench`): the first pad the title is given is the one a route
         // is recorded from; every pad is the route's while a run plays.
         let mut first = true;
-        for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
-            // The keyboard also presses every connected pad: hosts list
-            // pads that press nothing (a keyboard's analog-joystick
-            // interface, a virtual copy of a pad), and with one listed the
-            // stand-in is gone, so a title waiting on "its" pad (at its
-            // start screen) never heard the keyboard.
+        for (slot, pad) in pads.into_iter().enumerate() {
+            // Keep keyboard input reachable on the signed-in device even if
+            // another, idle host gamepad is listed.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
             let pad = pad.map(|p| with_keys(p, &keys));
             let pad = pad.map(|p| bench::pad(std::mem::replace(&mut first, false), p));
@@ -1320,22 +1333,50 @@ fn presented() {
     bench::presented();
 }
 
+#[cfg(test)]
+#[test]
+fn keyboard_sign_in_and_usb_reconnections_keep_one_title_device() {
+    let devices = std::array::from_fn(Device::new);
+    let mut state = State {
+        mapped: true, taps: Default::default(), slots: Default::default(),
+        callbacks: vec![], pending: vec![], running: vec![],
+    };
+    let cross = PadState { buttons: A, ..Default::default() };
+    let primary = &devices[0] as *const Device;
+    // The title retains this object after sign-in. Even a reconnect with
+    // Cross held has to produce a fresh reading on that very same device.
+    for (sequence, physical) in [None, Some(cross), None, Some(cross), None].into_iter().enumerate() {
+        let mut pads = [None; PADS];
+        pads[0] = physical;
+        state.poll(&devices, pads, Vec::new(), false);
+        assert!(state.slots[0].connected);
+        assert!(state.slots[1..KEYBOARD].iter().all(|slot| !slot.connected));
+        let current = state.slots[0].history.back().unwrap();
+        assert_eq!(current.device, primary);
+        assert_eq!(current.sequence, sequence as u64 + 1);
+        assert!(current.value == Value::Pad(physical.unwrap_or_default()));
+    }
+    let mut pads = [None; PADS];
+    pads[2] = Some(cross);
+    state.poll(&devices, pads, Vec::new(), false);
+    assert!(!state.slots[0].connected);
+    assert!(state.slots[2].connected);
+    assert!(state.slots[KEYBOARD].connected);
+}
+
 /// The host's input: pads from SDL when it starts, else from XInput; the
 /// keyboard either way.
 fn host() -> Box<dyn Source> {
-    // SDL reads a DualSense itself, so the title's adaptive trigger and light bar effects,
-    // written to the pad's native HID by `playstation`, would reach nothing: with a
-    // PlayStation pad there at the start, XInput and native HID read the pads instead.
-    // shortcut: a PlayStation pad plugged in after the start still goes through SDL.
-    let sony = || playstation::hid_paths().iter().any(|p| String::from_utf16_lossy(p).to_ascii_lowercase().contains("054c"));
-    if playstation::mode() != playstation::Mode::Off && sony() {
+    // Keep the existing XInput + HID setup for pads present at startup. When
+    // starting with SDL, its free slots also accept later native HID arrivals.
+    if playstation::present() {
         tracing::info!("host pads: from XInput and native HID, for the PlayStation pad's adaptive triggers");
         return Box::new(host::Host::default());
     }
     match sdl::start() {
         Ok(sdl) => sdl,
         Err(why) => {
-            tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
+            tracing::warn!("host pads: using XInput with optional native PlayStation HID: {why}");
             Box::new(host::Host::default())
         }
     }
@@ -2027,12 +2068,41 @@ mod host {
 
     #[derive(Default)]
     pub(super) struct Host {
-        packets: Packets,
+        pub(super) packets: Packets,
         ps_cache: Vec<(u64, PadState)>,
     }
 
     impl Host {
-        fn ps_slot(&mut self, slot: usize, id: u64) {
+        // A poll visits slots in order. Collect one consistent HID snapshot
+        // for the whole poll, regardless of which other backend is running.
+        pub(super) fn refresh_sony(&mut self, slot: usize) {
+            if slot == 0 {
+                if super::playstation::mode() == super::playstation::Mode::Off {
+                    self.ps_cache.clear();
+                } else {
+                    super::playstation::pads_into(&mut self.ps_cache);
+                }
+            }
+        }
+
+        pub(super) fn native_pad(&mut self, slot: usize) -> Option<PadState> {
+            // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
+            // larp-amd: a pad keeps its slot (and its rumble) while another disconnects.
+            if let Some((ps_id, ps_pad)) = super::playstation::hid_for_slot(slot, &self.ps_cache, |i| {
+                PS_SLOT_IDS[i].load(Ordering::Relaxed)
+            }) {
+                self.ps_slot(slot, ps_id);
+                if self.packets.prompt_activity(slot, &ps_pad, focused) {
+                    physical_pad_input(slot, larp_game::prompts::InputStyle::PlayStation);
+                }
+                ACTIVITY.observe(slot, &ps_pad, now());
+                return Some(ps_pad);
+            }
+            self.ps_slot(slot, u64::MAX);
+            None
+        }
+
+        pub(super) fn ps_slot(&mut self, slot: usize, id: u64) {
             if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != id {
                 // A replacement pad can arrive with the very same button down.
                 self.packets.gone(slot);
@@ -2040,6 +2110,16 @@ mod host {
                 PS_SLOT_IDS[slot].store(id, Ordering::Release);
             }
         }
+    }
+
+    /// Never queue a Sony pad's motor request on the other backend.
+    pub(super) fn route_sony_rumble(slot: usize, low: u16, high: u16) -> bool {
+        let id = PS_SLOT_IDS[slot].load(Ordering::Acquire);
+        if id == u64::MAX {
+            return false;
+        }
+        super::playstation::rumble(id, low, high);
+        true
     }
 
     impl Source for Host {
@@ -2057,13 +2137,7 @@ mod host {
                     }
                 });
             });
-            if slot == 0 {
-                if super::playstation::mode() == super::playstation::Mode::Off {
-                    self.ps_cache.clear();
-                } else {
-                    super::playstation::pads_into(&mut self.ps_cache);
-                }
-            }
+            self.refresh_sony(slot);
             if CONNECTED[slot].load(Ordering::Relaxed) {
                 let mut state = XINPUT_STATE::default();
                 let asked = Instant::now();
@@ -2082,20 +2156,7 @@ mod host {
                 CONNECTED[slot].store(false, Ordering::Relaxed);
                 self.packets.gone(slot);
             }
-            // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
-            // larp-amd: a pad keeps its slot (and its rumble) while another disconnects.
-            if let Some((ps_id, ps_pad)) = super::playstation::hid_for_slot(slot, &self.ps_cache, |i| {
-                PS_SLOT_IDS[i].load(Ordering::Relaxed)
-            }) {
-                self.ps_slot(slot, ps_id);
-                if self.packets.prompt_activity(slot, &ps_pad, focused) {
-                    physical_pad_input(slot, larp_game::prompts::InputStyle::PlayStation);
-                }
-                ACTIVITY.observe(slot, &ps_pad, now());
-                return Some(ps_pad);
-            }
-            self.ps_slot(slot, u64::MAX);
-            None
+            self.native_pad(slot)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
@@ -2104,9 +2165,7 @@ mod host {
 
         fn rumbler(&self) -> Rumbler {
             Box::new(|slot, low, high| {
-                let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
-                if ps_id != u64::MAX {
-                    super::playstation::rumble(ps_id, low, high);
+                if route_sony_rumble(slot, low, high) {
                     return;
                 }
                 let speeds = XINPUT_VIBRATION {

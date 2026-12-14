@@ -26,6 +26,7 @@ use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,8 +36,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, PadState, RIGHT,
+    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock, playstation,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -131,6 +132,8 @@ api! {
     set_gamepad_events_enabled: c"SDL_SetGamepadEventsEnabled" => unsafe extern "C" fn(bool),
     update_gamepads: c"SDL_UpdateGamepads" => unsafe extern "C" fn(),
     get_gamepads: c"SDL_GetGamepads" => unsafe extern "C" fn(*mut c_int) -> *mut u32,
+    vendor_for_id: c"SDL_GetGamepadVendorForID" => unsafe extern "C" fn(u32) -> u16,
+    product_for_id: c"SDL_GetGamepadProductForID" => unsafe extern "C" fn(u32) -> u16,
     open_gamepad: c"SDL_OpenGamepad" => unsafe extern "C" fn(u32) -> Gamepad,
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
@@ -208,12 +211,16 @@ unsafe fn text(s: *const c_char) -> String {
     }
 }
 
+fn native_owner(mode: playstation::Mode, vendor: u16, product: u16) -> bool {
+    mode != playstation::Mode::Off && playstation::Sony::of(vendor, product).is_some()
+}
+
 /// A slot's pad as the poll reads it.
 #[derive(Clone, Copy)]
 struct Snapshot {
     style: larp_game::prompts::InputStyle,
     state: PadState,
-    /// What is down, in [`Packets`]' layout.
+    /// What is down, in [`super::Packets`]' layout.
     down: u32,
     /// The changes of the slot's state the thread has seen.
     changes: u32,
@@ -230,16 +237,23 @@ struct Shared {
 /// The source: SDL's pads, the keyboard as with XInput.
 pub(super) struct Sdl {
     shared: Arc<Shared>,
-    packets: Packets,
+    input: host::Host,
 }
 
 impl Source for Sdl {
     fn pad(&mut self, slot: usize) -> Option<PadState> {
-        let Some(pad) = lock(&self.shared.pads)[slot] else {
-            self.packets.gone(slot);
+        self.input.refresh_sony(slot);
+        // Release the SDL lock before reading HID and notifying the title.
+        let sdl = lock(&self.shared.pads)[slot];
+        let Some(pad) = sdl else {
+            if let Some(state) = self.input.native_pad(slot) {
+                return Some(state);
+            }
+            self.input.packets.gone(slot);
             return None;
         };
-        self.packets.read(slot, pad.changes, pad.down, &pad.state, pad.style);
+        self.input.ps_slot(slot, u64::MAX);
+        self.input.packets.read(slot, pad.changes, pad.down, &pad.state, pad.style);
         Some(pad.state)
     }
 
@@ -250,7 +264,11 @@ impl Source for Sdl {
     /// Leaves the speeds for the thread, which owns SDL.
     fn rumbler(&self) -> Rumbler {
         let shared = self.shared.clone();
-        Box::new(move |slot, low, high| lock(&shared.rumble)[slot] = Some((low, high)))
+        Box::new(move |slot, low, high| {
+            if !host::route_sony_rumble(slot, low, high) {
+                lock(&shared.rumble)[slot] = Some((low, high));
+            }
+        })
     }
 }
 
@@ -274,7 +292,7 @@ pub(super) fn start() -> Result<Box<dyn Source>, String> {
             tracing::info!("host pads: from {what}");
             Ok(Box::new(Sdl {
                 shared,
-                packets: Packets::default(),
+                input: host::Host::default(),
             }))
         }
         Ok(Err(why)) => Err(why),
@@ -377,7 +395,7 @@ impl Raw {
         }
     }
 
-    /// What is down, in [`Packets`]' layout: XInput's button bits, the
+    /// What is down, in [`super::Packets`]' layout: XInput's button bits, the
     /// triggers past half way above them.
     fn down(&self) -> u32 {
         u32::from(host::xinput_buttons(self.buttons))
@@ -466,7 +484,18 @@ impl Thread<'_> {
             if self.refused.contains(&id) || self.pads.iter().flatten().any(|p| p.id == id) {
                 continue;
             }
-            let Some(slot) = self.pads.iter().position(Option::is_none) else {
+            // Query IDs before opening. Two readers of the same controller can
+            // duplicate input and overwrite each other's light/trigger reports.
+            // SAFETY: this is a currently listed id, on the SDL owner thread.
+            let (vendor, product) = unsafe { ((self.api.vendor_for_id)(id), (self.api.product_for_id)(id)) };
+            if native_owner(playstation::mode(), vendor, product) {
+                tracing::info!(id, vendor, product, "host pads: reserving PlayStation controller for native HID");
+                self.refused.push(id); // expires on removal, just like an open failure
+                continue;
+            }
+            let Some(slot) = (0..PADS).find(|&slot| {
+                self.pads[slot].is_none() && host::PS_SLOT_IDS[slot].load(Ordering::Acquire) == u64::MAX
+            }) else {
                 return;
             };
             // SAFETY: an id SDL listed.
@@ -609,6 +638,19 @@ fn prompt_style(api: &Api, pad: Gamepad) -> larp_game::prompts::InputStyle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_playstation_pads_have_a_single_backend_and_respect_opt_out() {
+        use playstation::Mode::{Auto, Both, Off};
+        for id in [0x0ce6, 0x0df2, 0x05c4, 0x09cc, 0x0ba0] {
+            assert!(native_owner(Auto, 0x054c, id));
+            assert!(native_owner(Both, 0x054c, id));
+            assert!(!native_owner(Off, 0x054c, id));
+            assert!(!native_owner(Auto, 0x045e, id));
+        }
+        assert!(!native_owner(Auto, 0x054c, 0));
+        assert!(!native_owner(Auto, 0, 0));
+    }
 
     #[test]
     fn touchpad_click_and_back_both_map_to_view() {

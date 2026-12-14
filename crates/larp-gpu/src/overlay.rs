@@ -248,7 +248,9 @@ pub(crate) fn hide_top() {
 /// shows, from the next present on: `title` and under it `detail` (the benchmark's,
 /// `larp-hle`'s `gameinput::bench`).
 pub fn show_notice(title: &str, detail: &str) {
-    let columns = (title.chars().count().max(detail.chars().count()) as u16 + 2).max(24);
+    // Columns as drawn: a CJK character takes two.
+    let width = |text: &str| larp_core::i18n::display_width(text);
+    let columns = (width(title).max(width(detail)) as u16 + 2).max(24);
     let line = |text: &str, tone| Row { band: Band::Plain, spans: vec![Span { column: 1, text: text.to_owned(), tone }] };
     show_at_top(Panel { columns, rows: vec![line(title, Tone::Heading), line(detail, Tone::Dim)] });
 }

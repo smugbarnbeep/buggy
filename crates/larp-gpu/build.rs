@@ -72,8 +72,13 @@ fn main() {
         .include("d3d12ma")
         .file("d3d12ma/D3D12MemAlloc.cpp")
         .file("d3d12ma/shim.cpp")
-        .warnings(false)
-        .compile("larp_d3d12ma");
+        .warnings(false);
+    // Let C++ lock guards release their mutex when a shim allocation throws.
+    // Keep exception handling specific to the C++ sources (larpcity/larp#5691).
+    if build.get_compiler().is_like_msvc() {
+        build.flag("/EHsc");
+    }
+    build.compile("larp_d3d12ma");
     cc::Build::new()
         .file("d3d12ma/seh_guard.c")
         .warnings(false)

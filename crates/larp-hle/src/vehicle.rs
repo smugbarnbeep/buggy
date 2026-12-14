@@ -17,14 +17,18 @@
 //! - No vehicle camera auto-center (`controls.ini` `vehicle_auto_center = 0`,
 //!   or `LARP_VEHICLE_AUTO_CENTER=0`): the call to the follow camera's
 //!   auto-center update is hooked; while the player is in a vehicle the
-//!   camera is held where the player left it, its springs at rest.
+//!   camera is held where the player left it, its springs at rest. F8 shows
+//!   the mode at the top of the picture; F8 again while that shows changes
+//!   it (on -> auto -> off), and `controls.ini` keeps it. A resting mouse's
+//!   motion while a pad is in use neither turns the camera nor puts the
+//!   recenter off ([`note_mouse_motion`], issue 1232).
 //!
 //! Ported (reduced) from Darner (`crates/darner-hle/src/mousehook.rs`,
 //! GPL-3.0, TrustNo1; the same upstream as `crate::mousehook`): the seat read from the
 //! title's entity / component state, and the auto-center bypass.
 
 use std::cell::RefCell;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -101,12 +105,172 @@ fn now_us() -> u64 {
     START.elapsed().as_micros() as u64 + 1
 }
 
-/// Records live mouse motion for `vehicle_auto_center = auto` (1.5 s hold).
-pub fn note_mouse_motion() {
-    if AC_HOOKED.load(Ordering::Relaxed)
+/// The mouse counts as used by the player (not a resting mouse's odd count)
+/// at this much motion within [`MOUSE_USE_WINDOW_US`]: as the prompts'
+/// (`gameinput::mouse`'s `PromptMotion`, larp-amd issue 1108).
+const MOUSE_USE_COUNTS: u32 = 48;
+const MOUSE_USE_WINDOW_US: u64 = 250_000;
+/// In `auto` mode the camera is held only for motion of at least this many
+/// counts within [`MOUSE_USE_WINDOW_US`]: the odd count of a resting mouse
+/// does not put the recenter off (issue 1232).
+const MOUSE_HOLD_COUNTS: u32 = 6;
+/// After a pad's use the mouse still turns the camera for this long after it
+/// was last used (a pad and the mouse at once); later, only once it is used
+/// again.
+const MOUSE_KEEP_US: u64 = 1_000_000;
+/// F8 pressed again within this time of the press before changes the mode;
+/// a lone press only shows it. The notice stays as long.
+const F8_WINDOW_US: u64 = 3_000_000;
+
+/// When a host pad was last used (µs since [`START`]; 0: never).
+static LAST_PAD_US: AtomicU64 = AtomicU64::new(0);
+static MOUSE_USE: Mutex<MouseUse> = Mutex::new(MouseUse::new());
+/// Whether the mouse's motion went to the camera at its last report (for the log).
+static MOUSE_TO_CAMERA: AtomicBool = AtomicBool::new(true);
+/// The F8 press before (µs since [`START`]; 0: none yet).
+static F8_LAST_US: AtomicU64 = AtomicU64::new(0);
+/// When the F8 notice is to go (µs since [`START`]; 0: none shown).
+static NOTICE_UNTIL_US: AtomicU64 = AtomicU64::new(0);
+
+/// The mouse's raw motion added up over [`MOUSE_USE_WINDOW_US`], and when it
+/// was last used.
+#[derive(Clone, Copy, Debug)]
+struct MouseUse {
+    since_us: u64,
+    counts: u32,
+    /// When the motion last came to [`MOUSE_USE_COUNTS`] (0: never).
+    used_us: u64,
+}
+
+impl MouseUse {
+    const fn new() -> Self {
+        Self { since_us: 0, counts: 0, used_us: 0 }
+    }
+
+    /// A report of `dx`, `dy` counts at `now`, a pad last used at `pad_us`
+    /// (0: never): `(to the camera, holds the camera in auto mode)`. While
+    /// no pad was used the motion always turns the camera (no dead zone for
+    /// the mouse alone); after a pad's use, only while the mouse was used
+    /// after it or within [`MOUSE_KEEP_US`]. It holds the camera only from
+    /// [`MOUSE_HOLD_COUNTS`] on.
+    fn report(&mut self, dx: i32, dy: i32, pad_us: u64, now: u64) -> (bool, bool) {
+        let step = dx.unsigned_abs().saturating_add(dy.unsigned_abs());
+        if self.since_us == 0 || now.saturating_sub(self.since_us) > MOUSE_USE_WINDOW_US {
+            self.since_us = now;
+            self.counts = step;
+        } else {
+            self.counts = self.counts.saturating_add(step);
+        }
+        if self.counts >= MOUSE_USE_COUNTS {
+            self.used_us = now;
+        }
+        let in_use = pad_us == 0
+            || (self.used_us != 0
+                && (self.used_us >= pad_us || now.saturating_sub(self.used_us) < MOUSE_KEEP_US));
+        (in_use, in_use && self.counts >= MOUSE_HOLD_COUNTS)
+    }
+}
+
+/// A host pad was used (a press, a stick or trigger moved): a resting
+/// mouse's motion then no longer turns the camera nor puts the vehicle
+/// camera's recenter off, until the mouse is used again (issue 1232).
+pub(crate) fn note_pad_use() {
+    LAST_PAD_US.store(now_us(), Ordering::Relaxed);
+}
+
+/// A raw mouse report (counts, the mouse captured): notes the mouse's use,
+/// and in `vehicle_auto_center = auto` holds the camera (1.5 s). Returns
+/// whether the motion is to turn the camera (`crate::mousehook`): not while
+/// a pad is in use and the mouse only rests ([`MouseUse::report`]).
+pub fn note_mouse_motion(dx: i32, dy: i32) -> bool {
+    if dx == 0 && dy == 0 {
+        return true;
+    }
+    let now = now_us();
+    let (camera, hold) = MOUSE_USE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .report(dx, dy, LAST_PAD_US.load(Ordering::Relaxed), now);
+    if hold
+        && AC_HOOKED.load(Ordering::Relaxed)
         && AUTO_CENTER_MODE.load(Ordering::Relaxed) == AutoCenterMode::Auto as u8
     {
-        LAST_MOUSE_MOVE_US.store(now_us(), Ordering::Relaxed);
+        LAST_MOUSE_MOVE_US.store(now, Ordering::Relaxed);
+    }
+    if MOUSE_TO_CAMERA.swap(camera, Ordering::Relaxed) != camera {
+        tracing::info!(
+            camera,
+            "vehicle controls: mouse motion {}",
+            if camera {
+                "turns the camera again (the mouse was used)"
+            } else {
+                "ignored (a pad is in use, the mouse rests)"
+            }
+        );
+    }
+    camera
+}
+
+/// Whether an F8 at `now` changes the mode: the F8 before was within
+/// [`F8_WINDOW_US`] (its notice still shows). A lone press only shows it.
+fn f8_changes(last_us: u64, now: u64) -> bool {
+    last_us != 0 && now.saturating_sub(last_us) < F8_WINDOW_US
+}
+
+/// F8: shows the vehicle camera auto-center mode at the top of the picture;
+/// pressed again while that shows, changes it (on -> auto -> off -> on).
+/// Returns the new mode when it changed (to be saved in `controls.ini`).
+pub fn f8_pressed() -> Option<AutoCenterMode> {
+    let now = now_us();
+    let last = F8_LAST_US.swap(now, Ordering::AcqRel);
+    let changed = f8_changes(last, now).then(cycle_auto_center);
+    let mode = changed
+        .unwrap_or_else(|| AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Acquire)));
+    if changed.is_none() {
+        tracing::info!(
+            mode = mode.as_str(),
+            "vehicle controls: camera auto-center shown (F8; F8 again changes it)"
+        );
+    }
+    show_notice(mode, changed.is_some(), now);
+    changed
+}
+
+/// A benchmark's notice has the top of the picture.
+fn bench_notice() -> bool {
+    crate::modules::gameinput::bench::running() || crate::modules::gameinput::bench::recording()
+}
+
+fn show_notice(mode: AutoCenterMode, changed: bool, now: u64) {
+    if bench_notice() {
+        return;
+    }
+    let name = larp_core::i18n::text(match mode {
+        AutoCenterMode::On => "menu.choice.on",
+        AutoCenterMode::Auto => "menu.choice.auto",
+        AutoCenterMode::Off => "menu.choice.off",
+    });
+    let title = larp_core::i18n::format("controls.auto_center.notice", &[&name]);
+    let detail = larp_core::i18n::text(if changed {
+        "controls.auto_center.notice.changed"
+    } else {
+        "controls.auto_center.notice.again"
+    });
+    larp_gpu::overlay::show_notice(&title, detail);
+    NOTICE_UNTIL_US.store(now.saturating_add(F8_WINDOW_US), Ordering::Release);
+}
+
+/// From the input poll: takes the F8 notice away once its time is up.
+pub(crate) fn tick_notice() {
+    let until = NOTICE_UNTIL_US.load(Ordering::Acquire);
+    if until != 0
+        && now_us() >= until
+        && NOTICE_UNTIL_US
+            .compare_exchange(until, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        && !bench_notice()
+    {
+        larp_gpu::overlay::hide_notice();
     }
 }
 
@@ -135,7 +299,7 @@ pub fn set_auto_center_mode(mode: AutoCenterMode) {
     AUTO_CENTER_MODE.store(mode as u8, Ordering::Release);
 }
 
-/// Cycles vehicle camera auto-center mode live (`F8`: `auto -> off -> on -> auto`).
+/// Cycles vehicle camera auto-center mode live (`on -> auto -> off -> on`; F8 twice, [`f8_pressed`]).
 pub fn cycle_auto_center() -> AutoCenterMode {
     let mut cur = AUTO_CENTER_MODE.load(Ordering::Acquire);
     let next = loop {
@@ -253,7 +417,7 @@ unsafe fn install_auto_center(base: usize, mode: AutoCenterMode) {
             AC_HOOKED.store(true, Ordering::Release);
             tracing::info!(
                 mode = mode.as_str(),
-                "vehicle controls: camera auto-center hook installed (F8 cycles auto/off/on)"
+                "vehicle controls: camera auto-center hook installed (F8 shows the mode, F8 again changes it)"
             );
         }
         Err(e) => {
@@ -826,5 +990,60 @@ mod tests {
             write_u32(&mut comp_pool, PED_WEAPON_HASH_OFF as usize, 0xd5dc_4865);
             assert_eq!(equipped_weapon_hash_in(base), Some(0xd5dc_4865));
         }
+    }
+
+    #[test]
+    fn mouse_alone_always_turns_the_camera_and_jitter_does_not_hold_it() {
+        let mut m = MouseUse::new();
+        // No pad used: every count turns the camera (no dead zone), but one
+        // count does not hold the camera in auto mode.
+        assert_eq!(m.report(1, 0, 0, 1_000), (true, false));
+        assert_eq!(m.report(0, -1, 0, 200_000), (true, false));
+        // A window later the counts start again.
+        assert_eq!(m.report(2, 0, 0, 600_000), (true, false));
+        assert_eq!(m.report(2, 2, 0, 610_000), (true, true));
+    }
+
+    #[test]
+    fn a_resting_mouse_is_ignored_while_a_pad_is_in_use() {
+        let mut m = MouseUse::new();
+        let pad = 1_000;
+        // The pad was used, the mouse never: jitter turns and holds nothing.
+        assert_eq!(m.report(1, 0, pad, 5_000), (false, false));
+        assert_eq!(m.report(3, 3, pad, 6_000), (false, false));
+        // Ten seconds of jitter later, still nothing.
+        assert_eq!(m.report(1, 1, pad, 10_000_000), (false, false));
+        // The mouse moved on purpose (48 counts within 250 ms): it is the
+        // device in use again, and its motion holds the camera.
+        assert_eq!(m.report(30, 0, pad, 10_100_000), (false, false));
+        assert_eq!(m.report(20, 0, pad, 10_150_000), (true, true));
+        assert_eq!(m.report(1, 0, pad, 10_160_000), (true, true));
+    }
+
+    #[test]
+    fn the_mouse_keeps_the_camera_for_a_second_after_a_pad_is_used_again() {
+        let mut m = MouseUse::new();
+        assert_eq!(m.report(60, 0, 0, 1_000_000), (true, true));
+        // A pad used after the mouse: within a second of the mouse's use it
+        // still turns the camera (a pad and the mouse at once), and holds it
+        // from a few counts on.
+        let pad = 1_200_000;
+        assert_eq!(m.report(2, 0, pad, 1_300_000), (true, false));
+        assert_eq!(m.report(5, 0, pad, 1_400_000), (true, true));
+        assert_eq!(m.report(1, 0, pad, 1_999_999), (true, false));
+        // Later, a resting mouse no longer does.
+        assert_eq!(m.report(1, 0, pad, 2_000_000), (false, false));
+        assert_eq!(m.report(5, 5, pad, 2_100_000), (false, false));
+    }
+
+    #[test]
+    fn f8_changes_the_mode_only_when_pressed_again_within_the_window() {
+        // The first press ever, or one long after the last, only shows the mode.
+        assert!(!f8_changes(0, 5_000_000));
+        assert!(!f8_changes(1_000_000, 1_000_000 + F8_WINDOW_US));
+        assert!(!f8_changes(1_000_000, 60_000_000));
+        // A second press while the notice shows changes it.
+        assert!(f8_changes(1_000_000, 1_400_000));
+        assert!(f8_changes(1_000_000, 1_000_000 + F8_WINDOW_US - 1));
     }
 }

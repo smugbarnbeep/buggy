@@ -13,10 +13,14 @@ pub(super) fn pad_activity(before: &PadState, now: &PadState) -> bool {
     now.buttons & !before.buttons != 0
         || axis_activity(before.left_trigger, now.left_trigger, 0.15)
         || axis_activity(before.right_trigger, now.right_trigger, 0.15)
-        || [
-            (before.left_x, now.left_x), (before.left_y, now.left_y),
-            (before.right_x, now.right_x), (before.right_y, now.right_y),
-        ].into_iter().any(|(before, now)| axis_activity(before, now, 0.25))
+        || stick_activity(before, now)
+}
+
+pub(super) fn stick_activity(before: &PadState, now: &PadState) -> bool {
+    [
+        (before.left_x, now.left_x), (before.left_y, now.left_y),
+        (before.right_x, now.right_x), (before.right_y, now.right_y),
+    ].into_iter().any(|(before, now)| axis_activity(before, now, 0.25))
 }
 
 struct KeyEdges {
@@ -109,6 +113,18 @@ mod tests {
         assert!(!pad_activity(&held, &PadState { left_x: 0.81, ..held }));
         assert!(pad_activity(&held, &PadState { left_x: -0.8, ..held }));
     }
+    #[test]
+    fn only_a_deliberate_stick_takes_back_the_map() {
+        let idle = PadState::default();
+        let press = PadState { buttons: 1, right_trigger: 0.7, left_x: 0.12, ..idle };
+        assert!(pad_activity(&idle, &press));
+        assert!(!stick_activity(&idle, &press));
+        let turn = PadState { right_y: -0.75, ..press };
+        assert!(stick_activity(&press, &turn));
+        assert!(!stick_activity(&turn, &turn));
+        assert!(!stick_activity(&turn, &idle));
+    }
+
     #[test]
     fn triggers_buttons_and_nonfinite_axes() {
         let idle = PadState::default();

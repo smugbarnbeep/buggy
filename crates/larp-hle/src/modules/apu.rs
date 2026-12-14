@@ -210,7 +210,42 @@ enum Command {
     Deactivate,
     Reset { decoder_only: bool },
     Notify,
-    Process(Process),
+    Process { command: Process, snapshot: Option<Vec<u8>> },
+}
+
+impl Connection {
+    /// Validate before constructing a slice or reserving space for an
+    /// untrusted packet length. Keep null handling in the decoder.
+    fn contains_buffer(&self, address: *const u8, len: usize) -> bool {
+        address.is_null() || len == 0 || (address as usize)
+            .checked_sub(self.memory as usize)
+            .and_then(|offset| offset.checked_add(len))
+            .is_some_and(|end| end <= self.layout.size())
+    }
+
+    /// The caller can reuse packet memory as soon as enqueue returns.
+    /// Snapshot before handing work to the decoder (basrodriguezr, larp-amd
+    /// #1294). The ABI command still holds the original address to echo.
+    fn process_command(&self, command: Process) -> Result<Command, HRESULT> {
+        let (input, len) = (command.input, command.input_length as usize);
+        let (output, room) = (command.output, command.output_length as usize);
+        if !self.contains_buffer(input, len) || !self.contains_buffer(output, room) {
+            return Err(E_INVALIDARG);
+        }
+        let overlaps = (input as usize) < (output as usize).saturating_add(room)
+            && (output as usize) < (input as usize).saturating_add(len);
+        let snapshot = if !input.is_null() && len != 0 && (self.asynchronous || overlaps) {
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(len).map_err(|_| E_OUTOFMEMORY)?;
+            // SAFETY: the title supplies initialized input during this call.
+            // The complete range lies in the live connection allocation.
+            bytes.extend_from_slice(unsafe { std::slice::from_raw_parts(input, len) });
+            Some(bytes)
+        } else {
+            None
+        };
+        Ok(Command::Process { command, snapshot })
+    }
 }
 
 struct Job {
@@ -223,8 +258,8 @@ struct Job {
     slot: Arc<Slot>,
 }
 
-// SAFETY: a process command's pointers are into the connection's memory,
-// which `XApuDisconnect` frees only once `shared.in_flight` reaches 0.
+// SAFETY: queued input bytes are owned by the job. The output stays in
+// connection memory until completion. Disconnect waits for shared.in_flight.
 unsafe impl Send for Job {}
 
 /// Pure helper for env opt-out parsing (`LARP_AUDIO_OFFLOAD` / `LARP_APU_ASYNC`).
@@ -379,6 +414,17 @@ fn run_job(job: Job) {
         command,
         slot,
     } = job;
+    // Keep diagnostics on the same bytes used for decoding, even if a job
+    // fails and the original packet has already been overwritten.
+    let bytes = match &command {
+        Command::Process { snapshot: Some(input), .. } => input.as_slice(),
+        Command::Process { command: p, .. } if !p.input.is_null() && p.input_length != 0 => {
+            // SAFETY: only disjoint, inline input reaches this branch. Its
+            // range was checked and XApuEnqueueCommand has not returned.
+            unsafe { std::slice::from_raw_parts(p.input, p.input_length as usize) }
+        }
+        _ => &[],
+    };
     let mut result = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
     let exec = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut guard = shared.streams[stream]
@@ -426,7 +472,7 @@ fn run_job(job: Job) {
                 }
             }
             Command::Notify => {}
-            Command::Process(command) => {
+            Command::Process { command, .. } => {
                 match guard.as_mut() {
                     Some(Stream {
                         decoder: Some(d),
@@ -434,12 +480,12 @@ fn run_job(job: Job) {
                         ..
                     }) => {
                         with_pcm_scratch(|pcm| {
-                            process(d, options, &command, pcm, &mut result);
+                            process(d, options, &command, bytes, pcm, &mut result);
                         });
                     }
                     Some(s) => {
                         with_pcm_scratch(|pcm| {
-                            s.convert(options, chunk, &command, pcm, &mut result);
+                            s.convert(options, chunk, &command, bytes, pcm, &mut result);
                         });
                     }
                     None => result.error = INVALID_STREAM,
@@ -460,7 +506,7 @@ fn run_job(job: Job) {
     if result.id.kind == PROCESS && result.error != S_OK {
         super::audio::diag::record_apu_error();
     }
-    report(&result.id, process_kind, &result);
+    report(&result.id, process_kind, &result, bytes);
     *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = result;
     slot.done.store(true, Ordering::Release);
     if shared.event != 0 {
@@ -655,8 +701,14 @@ pub extern "system" fn XApuEnqueueCommand(
             decoder_only: id.options & RESET_DECODER != 0,
         },
         NOTIFY => Command::Notify,
-        // SAFETY: a process command is this struct.
-        PROCESS => Command::Process(unsafe { command.cast::<Process>().read_unaligned() }),
+        PROCESS => {
+            // SAFETY: a process command is this packed struct.
+            let process = unsafe { command.cast::<Process>().read_unaligned() };
+            match connection.process_command(process) {
+                Ok(cmd) => cmd,
+                Err(error) => return error,
+            }
+        }
         _ => return INVALID_COMMAND,
     };
     let slot = Arc::new(Slot {
@@ -708,12 +760,12 @@ pub extern "system" fn XApuEnqueueCommand(
 /// The first commands of each outcome are logged (CodeFloe #243: music silent while voices and
 /// effects play, with nothing in the log): the first packet decoded, and the first 16 refused
 /// with what they were.
-fn report(id: &CommandId, process: u32, result: &ApuResult) {
+fn report(id: &CommandId, process: u32, result: &ApuResult, input: &[u8]) {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     static DECODED: AtomicBool = AtomicBool::new(false);
     static REFUSED: AtomicU32 = AtomicU32::new(0);
     let (kind, stream, error) = (id.kind, id.stream, result.error);
-    let (frames, bytes, input) = (result.frames, result.input_length, result.input);
+    let (frames, bytes) = (result.frames, result.input_length);
     if error == S_OK {
         if kind == PROCESS && frames > 0 && !DECODED.swap(true, Ordering::Relaxed) {
             tracing::info!(process, frames, bytes, "audio decoder: first packet decoded");
@@ -723,12 +775,7 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
     if REFUSED.fetch_add(1, Ordering::Relaxed) >= 16 {
         return;
     }
-    let head: Vec<u8> = if input.is_null() || bytes == 0 {
-        Vec::new()
-    } else {
-        // SAFETY: the title's input in its connection memory, as decoded above.
-        unsafe { std::slice::from_raw_parts(input, (bytes as usize).min(8)) }.to_vec()
-    };
+    let head = &input[..input.len().min(8)];
     tracing::warn!(
         kind,
         stream,
@@ -783,6 +830,7 @@ impl Stream {
         options: u32,
         chunk: usize,
         command: &Process,
+        bytes: &[u8],
         pcm: &mut Vec<f32>,
         result: &mut ApuResult,
     ) {
@@ -798,8 +846,6 @@ impl Stream {
             result.error = E_INVALIDARG;
             return;
         }
-        // SAFETY: the title's input in its connection memory.
-        let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
         match &mut self.decoder {
             Some(decoder) => {
                 let Some(kept) = decode_into_scratch(
@@ -1056,6 +1102,7 @@ fn process(
     decoder: &mut OpusDecoder,
     options: u32,
     command: &Process,
+    packet: &[u8],
     pcm: &mut Vec<f32>,
     result: &mut ApuResult,
 ) {
@@ -1069,8 +1116,6 @@ fn process(
         result.error = E_INVALIDARG;
         return;
     }
-    // SAFETY: the title's packet in its connection memory.
-    let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
     let max_frames = (command.frame_count as usize).min(output_length as usize / (4 * channels));
     let Some(kept) = decode_into_scratch(decoder, packet, pcm, command.first_frame, max_frames) else {
         result.error = BAD_PACKET;
@@ -1434,6 +1479,144 @@ mod tests {
         let result = run(handle, (&raw const command).cast());
         let (error, frames, pitch) = (result.error, result.frames, result.pitch);
         assert_eq!((error, frames, pitch), (S_OK, 480, 2.0));
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn snapshot_rejects_invalid_ranges_before_queueing() {
+        let (handle, base) = connect(DECODE_OPUS, 0, 0);
+        // SAFETY: this test is the only user of the new connection.
+        unsafe { (*handle).asynchronous = true };
+        let mut cmd = Process {
+            id: id(PROCESS, 0),
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: 960,
+            input_length: 1,
+            input: base,
+            output_length: 960 * 4,
+            output: base.wrapping_add(0x1000),
+        };
+        // SAFETY: the connection outlives these checks. Check snapshot
+        // ownership independently of when the decoder thread runs.
+        let conn = unsafe { &*handle };
+        let Ok(Command::Process { snapshot: Some(bytes), .. }) = conn.process_command(cmd) else {
+            panic!("expected an owned packet");
+        };
+        // SAFETY: the live zero-initialized connection contains this byte.
+        unsafe { base.write(0xAB) };
+        assert_eq!(bytes, [0]);
+        let size = conn.layout.size();
+        let enqueue = |cmd: &Process| XApuEnqueueCommand(handle, std::ptr::from_ref(cmd).cast(), std::ptr::null_mut());
+        cmd.input_length = u32::MAX;
+        assert_eq!(enqueue(&cmd), E_INVALIDARG);
+        cmd.input_length = 2;
+        cmd.input = base.wrapping_add(size - 1);
+        assert_eq!(enqueue(&cmd), E_INVALIDARG);
+        cmd.input = base.wrapping_sub(1);
+        assert_eq!(enqueue(&cmd), E_INVALIDARG);
+        cmd.input = base;
+        cmd.output = base.wrapping_add(size);
+        assert_eq!(enqueue(&cmd), E_INVALIDARG);
+        assert!(lock(conn).results.is_empty());
+        assert_eq!(conn.shared.in_flight.load(Ordering::Acquire), 0);
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    /// Adapted from basrodriguezr's larp-amd #1294 for M3's nonblocking
+    /// result queue. Activate and then submit three interleaved packets per
+    /// stream, immediately overwriting the single shared input slot.
+    #[test]
+    fn many_streams_queued_together_decode_in_order() {
+        const STREAMS: u32 = 24;
+        const PACKETS: usize = 3;
+        const FRAMES: usize = 960;
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: STREAMS,
+            commands_per_stream: 4,
+            memory: 0x10_0000,
+            frames_per_output: 0,
+            options: 0,
+        };
+        let mut output = ConnectOutput { memory: std::ptr::null_mut(), result_event: std::ptr::null_mut() };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        // SAFETY: no jobs or other users until the first enqueue below.
+        unsafe { (*handle).asynchronous = true };
+        let base = output.memory.cast::<u8>();
+        let mut streams: Vec<_> = (0..STREAMS)
+            .map(|s| {
+                let hz = 200.0 + 37.0 * s as f32;
+                let encoder = OpusEncoder::new(48_000, 1, Application::Audio).unwrap();
+                let decoder = OpusDecoder::new(48_000, 1).unwrap();
+                let act = activate(s, 1, 1.0);
+                assert_eq!(XApuEnqueueCommand(handle, (&raw const act).cast(), std::ptr::null_mut()), S_OK);
+                (hz, encoder, decoder)
+            })
+            .collect();
+        let mut expected = Vec::new();
+        for p in 0..PACKETS {
+            for (s, (hz, encoder, decoder)) in streams.iter_mut().enumerate() {
+                let tone: Vec<f32> = (0..FRAMES)
+                    .map(|i| ((p * FRAMES + i) as f32 * *hz * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+                    .collect();
+                let mut packet = [0u8; 1500];
+                let len = encoder.encode(&tone, FRAMES, &mut packet).unwrap();
+                let mut pcm = vec![0.0; MAX_FRAMES];
+                let frames = decoder.decode(&packet[..len], MAX_FRAMES, &mut pcm).unwrap();
+                assert_eq!(frames, FRAMES);
+                pcm.truncate(frames);
+                let sequence = expected.len();
+                let dest = base.wrapping_add(0x1000 + sequence * FRAMES * 4);
+                let mut cmd = Process {
+                    id: id(PROCESS, s as u32),
+                    pitch_ramp: 0.0,
+                    target_pitch: 1.0,
+                    first_frame: 0,
+                    frame_count: FRAMES as u32,
+                    input_length: len as u32,
+                    input: base,
+                    output_length: (FRAMES * 4) as u32,
+                    output: dest,
+                };
+                cmd.id.sequence = sequence as u32;
+                // SAFETY: the first 1500 bytes are reserved for input.
+                unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, len) };
+                assert_eq!(XApuEnqueueCommand(handle, (&raw const cmd).cast(), std::ptr::null_mut()), S_OK);
+                // SAFETY: the input is free to reuse on return.
+                unsafe { std::ptr::write_bytes(base, 0xAB, packet.len()) };
+                expected.push((s as u32, dest, pcm));
+            }
+        }
+        let count = STREAMS as usize + expected.len();
+        let start = std::time::Instant::now();
+        while (XApuGetResultCount(handle, std::ptr::null_mut()) as usize) < count {
+            assert!(start.elapsed().as_secs() < 10, "decoder threads never finished");
+            std::thread::yield_now();
+        }
+        for i in 0..count {
+            let mut slot = std::mem::MaybeUninit::<ApuResult>::uninit();
+            assert_eq!(XApuDequeueResult(handle, slot.as_mut_ptr()), S_OK);
+            // SAFETY: a successful dequeue initialized the result.
+            let r = unsafe { slot.assume_init() };
+            let (kind, stream, seq, error) = (r.id.kind, r.id.stream, r.id.sequence, r.error);
+            if i < STREAMS as usize {
+                assert_eq!((kind, stream, error), (ACTIVATE, i as u32, S_OK));
+                continue;
+            }
+            let index = i - STREAMS as usize;
+            let (s, dest, pcm) = &expected[index];
+            assert_eq!((kind, stream, seq, error), (PROCESS, *s, index as u32, S_OK));
+            let (addr, frames, out) = (r.input, r.frames, r.output);
+            assert_eq!((addr, frames, out), (base.cast_const(), FRAMES as u32, *dest));
+            // SAFETY: each completed command has a distinct, aligned output
+            // range in the connection, held until disconnect below.
+            let actual = unsafe { std::slice::from_raw_parts(out.cast::<f32>(), FRAMES) };
+            assert_eq!(actual, pcm.as_slice(), "packet {index} on stream {s}");
+        }
+        assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), 0);
         assert_eq!(XApuDisconnect(handle), S_OK);
     }
 

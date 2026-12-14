@@ -1,14 +1,31 @@
-# Vice City UI 1.5.6 for LARP AMD 4.7.3
+# Vice City UI 1.5.7 for LARP AMD 4.7.3
 
 An optional Windows launcher for the [AMD 4.7.3 Windows package](https://github.com/iceboerg00/larp-amd/releases/tag/amd-4.7.3). Installation preserves existing controls and keeps `bin\larp.exe` in place.
 
+## Installing the standard build
+
+Close the launcher and game. Extract the entire ZIP into a separate folder. Open **vice-city/Install.cmd** and select a clean AMD 4.7.3 installation. If an earlier theme is installed, restore it using that version's installer and move its vice-city folder aside first. Keep a backup of your saves and settings. The standard package contains no trainer.
+
+## What's new in 1.5.7
+
+- **DualSense reconnect.** Player one keeps the same device ID when moving between the keyboard and a single USB pad. Connect the controller after starting the game, then press a button. Automatic prompts follow your input. Try a bound keyboard key and switch back to the pad. For the optional USB speaker, see [DualSense feedback](#dualsense-feedback).
+- **Quit with a controller.** Save your progress first. Open LARP settings with **F10**, **View + Menu** or **Create + Options**. Select **Display → Menu → Quit game** or the last row of the first classic page. Confirm twice. Moving away cancels confirmation.
+- **Driving.** Hold the wheel key and press the cover key to change panels (normally **Tab + Q**). Shift, Ctrl and the handbrake key use their regular bindings in the wheel and shop menus. Pattern 2 keeps its dedicated horn and headlight keys in normal driving.
+- **Camera.** Press **F8** to see the current mode. Press it again within three seconds to change and save it. In **Auto**, the camera can return behind the vehicle after 1.5 seconds of mouse inactivity. The camera filters out small mouse movements while you use the controller.
+- **Map.** Move a stick to take the cursor back. Move the mouse at least two pixels or click to resume mouse control.
+- **Graphics and audio.** This build updates shadow shaders, checks ray tracing input ranges, clears retired descriptor slots and keeps translated shaders usable when cache writes fail. It also improves XMA audio continuity and checks reverb samples for invalid values.
+
+The Windows allocator also releases its lock after a failed allocation. Credit to [larpcity/larp #5691](https://github.com/larpcity/larp/pull/5691) for the MSVC exception handling fix.
+
+On a fresh profile the benchmark now counts completed drives and skips the CSV header, so requesting two drives runs both.
+
 ## Build M3
 
-[Standard Windows package and checksum](https://github.com/bizzlebug/larp-vice-city-ui/releases/tag/v1.5.6) · [Benchmark results](https://github.com/iceboerg00/larp-amd/issues/1235)
+[Standard Windows releases](https://github.com/bizzlebug/larp-vice-city-ui/releases) · [Earlier M3 benchmarks](https://github.com/iceboerg00/larp-amd/issues/1235)
 
 **Experimental → Performance → M3 performance profile** defaults to on in this optional launcher. It changes pipeline preparation and CPU scheduling while keeping graphics settings intact. Restart the game after changing the profile. For a baseline, turn off M3 separately from the nine linked experiments and remove any overlapping Advanced switches. **Turn all off** only affects the linked experiments.
 
-On a Ryzen 7 9800X3D and Radeon RX 9070 XT, four Route 1 drives averaged 50.71 rendered FPS versus 49.76 in the earlier baseline. The mean 1% low dropped from 31.35 to 30.04 FPS. These figures exclude generated frames and describe one machine.
+In the original M3 benchmark on a Ryzen 7 9800X3D and Radeon RX 9070 XT, four Route 1 drives averaged 50.71 rendered FPS versus 49.76 in the earlier baseline. The mean 1% low dropped from 31.35 to 30.04 FPS. These figures exclude generated frames and describe one machine.
 
 ## DualSense feedback
 
@@ -16,9 +33,11 @@ Using the keyboard or mouse stops controller vibration, adaptive trigger effects
 
 ### Try the speaker over USB
 
-1. Connect one DualSense over USB before launch. Leave its headphone jack empty and keep haptics enabled.
+1. Connect one DualSense over USB before launch or while the game is running. Allow a few seconds for Windows to detect the controller, then press a button. Leave its headphone jack empty and keep haptics enabled.
 2. In **Experimental → DualSense**, turn on **DualSense speaker**. Start at **0 dB**. **Police radio on controller** is a separate option that requires the speaker. Both switches default to off.
 3. Save and restart. With the game in focus, use the controller to preview ringtones in the in-game phone settings. Try the mouse, then use the pad again. Switching windows pauses feedback and new phone sounds return to the main audio device.
+
+Steam is optional. For a direct USB test, disable Steam Input and other controller remappers. The wired DualSense uses blue until the title chooses a colour, unless you have selected a fixed colour or turned the light off.
 
 **If audio is quiet, broken or missing**, try closing SignalRGB before launch. Its Sony DualSense plugin can overwrite the speaker volume and output routing when it updates the lights. To keep other lights running, try disabling just the controller in SignalRGB. Check for other controller utilities before increasing gain. Boosting loud sounds can introduce distortion.
 
@@ -28,7 +47,7 @@ Thanks to [Harmer2 for the request and testing leads](https://github.com/iceboer
 
 ## PC controls and menus
 
-This release adapts [DanOSG’s menu and input work](https://github.com/iceboerg00/larp-amd/pull/1189), including Nicolas Ferreira’s menu pointer and [Triston1228’s native Settings work](https://github.com/larpcity/larp/pull/4099). Standard Play, shader preparation and benchmarks use the 1.5.6 companion, leaving the original executable intact. Click a numbered reference in the launcher to open its GitHub discussion.
+This release adapts [DanOSG’s menu and input work](https://github.com/iceboerg00/larp-amd/pull/1189), including Nicolas Ferreira’s menu pointer and [Triston1228’s native Settings work](https://github.com/larpcity/larp/pull/4099). Standard Play, shader preparation and benchmarks use the 1.5.7 companion, leaving the original executable intact. Click a numbered reference in the launcher to open its GitHub discussion.
 
 - **Controls → Driving camera recenter → After 1.5 s** lets you look around with the mouse. Once movement stops, the game takes over centring the camera. **Free look** disables this. **Game default** follows the regular camera.
 - Use Esc to go back in menus, Q/E to change tabs and Enter to select. Rebind the three menu shortcuts in Controls. On AZERTY, the movement keys follow their physical positions.
@@ -85,7 +104,7 @@ For a comparison, first try the same spot or benchmark route with all nine off. 
 
 These are experimental builds. Save before testing. If a change causes a crash, turn it off and restart. A change of executable can trigger a pipeline cache check. Keep your cache.
 
-## Build and install
+## Building from source
 
 Set the DXC environment variable to the path of dxc.exe from Windows SDK 10.0.26100.0. Use DXC 1.8.2502.11 to build the separate optional ray checks from the unmodified shader sources. Supply a clean, unpacked 4.7.3 release. The builder checks every original target against the shipped bytes, verifies the shader interfaces and counts all 23 guarded queries after optimisation. Include the generated folder alongside `ray-guard.ps1` in the launcher package.
 
@@ -96,14 +115,18 @@ python tools/vice-city/build_ray_guard.py C:/LARP/stock473 tools/vice-city/ray-g
 Use the project's Windows build prerequisites, including Rust, MSVC, the Windows SDK and DXC. Save Manager runs entirely in the launcher. From the root of this source checkout, build the companion and copy it into the theme folder.
 
 ```powershell
-$env:LARP_VERSION = 'amd-4.7.3-vice-1.5.6'
+$env:LARP_VERSION = 'amd-4.7.3-vice-1.5.7'
 $env:LARP_RELEASE_VERSION = $env:LARP_VERSION
 $env:CARGO_PROFILE_RELEASE_LTO = 'off'
 $env:CARGO_PROFILE_RELEASE_DEBUG = '0'
 $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=/build"
 cargo build --release --locked -p larp
 Copy-Item -LiteralPath target\release\larp.exe -Destination tools\vice-city\larp-vice.exe
+Copy-Item -LiteralPath LICENSE -Destination tools\vice-city\LICENSE.txt
+python tools/vice-city/build_shadow_fixes.py C:/LARP/stock473 tools/vice-city/shadow-fixes
 ```
+
+Keep the generated `shadow-fixes` folder in the package. The builder checks the clean AMD 4.7.3 shader set and packages six updated shadow shaders and the new tile counter.
 
 1. Finish any shader build and close the launcher and game. If an earlier theme is installed, restore it using its own folder before replacing anything.
 2. Copy the full `tools\vice-city` folder next to `launcher.cmd` in an unpacked AMD 4.7.3 release. Keep the folder there for the artwork and restore script.
@@ -163,17 +186,30 @@ From the checkout root, supply a clean unpacked release and the companion built 
 
 ```powershell
 cargo test --release --locked -p larp-hle --lib modules::gameinput::
+cargo test --release --locked -p larp-hle --lib -- settings:: mapmouse:: vehicle::
 python tools\vice-city\tests\ui154.py 'C:\path\to\stock-4.7.3'
 python tools\vice-city\tests\standard.py 'C:\path\to\stock-4.7.3' tools\vice-city\larp-vice.exe
 python tools\vice-city\tests\controls_migration.py 'C:\path\to\stock-4.7.3' tools\vice-city\larp-vice.exe
 powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File tools\vice-city\tests\save_manager.ps1
 cargo test --release --locked -p larp-hle --lib -- modules::apu:: modules::dsp:: modules::audio::
-python tools\vice-city\tests\experimental153.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.6.zip'
-python tools\vice-city\tests\experimental152.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.6.zip'
-python tools\vice-city\tests\save_ui.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.6.zip'
+python tools\vice-city\tests\experimental153.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.7.zip'
+python tools\vice-city\tests\experimental152.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.7.zip'
+python tools\vice-city\tests\save_ui.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.7.zip'
 ```
 
 ## Credits
+
+The Vice City UI team added the DualSense connection change for [#1174](https://github.com/iceboerg00/larp-amd/issues/1174). It shares the existing prompt and feedback handling across native PlayStation, SDL and XInput devices.
+
+Thanks to [Triv89](https://github.com/Triv89) for the following LARP AMD contributions adapted in 1.5.7.
+
+- Driving controls [#1274](https://github.com/iceboerg00/larp-amd/pull/1274), camera [#1261](https://github.com/iceboerg00/larp-amd/pull/1261), map cursor [#1269](https://github.com/iceboerg00/larp-amd/pull/1269) and controller quit [#1270](https://github.com/iceboerg00/larp-amd/pull/1270).
+- Barrier merging [#1256](https://github.com/iceboerg00/larp-amd/pull/1256), descriptor reuse [#1291](https://github.com/iceboerg00/larp-amd/pull/1291), ray tracing bounds [#1279](https://github.com/iceboerg00/larp-amd/pull/1279), invalid geometry handling [#1286](https://github.com/iceboerg00/larp-amd/pull/1286), local and sun shadows [#1266](https://github.com/iceboerg00/larp-amd/pull/1266) and shader cache recovery [#1289](https://github.com/iceboerg00/larp-amd/pull/1289).
+- XMA voice continuity [#1273](https://github.com/iceboerg00/larp-amd/pull/1273) and the finite-value reverb guard from [#1258](https://github.com/iceboerg00/larp-amd/pull/1258). Decoder priority stays unchanged.
+
+Thanks to [basrodriguezr](https://github.com/basrodriguezr) for the packet ownership changes in [#1294](https://github.com/iceboerg00/larp-amd/pull/1294). This build adopts the packet lifetime fix only and keeps its existing audio threads.
+
+The linked ports credit the original [LarpCity](https://github.com/larpcity/larp) and [VODKA](https://github.com/skuza-oss/vodka) contributors. The shadow changes build on work by Hoernchen, lysergia25 and michaelcaxias. The ray tracing and XMA changes draw on work by DixonEurAnoos, gamingwithhomie and s3lverd.
 
 Thanks to [gussXX for the audio patch and investigation](https://github.com/iceboerg00/larp-amd/issues/1161), [HolyRoses for the unity-rate conversion work](https://github.com/larpcity/larp/pull/2903), and the upstream contributors credited there, including Androtim/MiniXS, ReTerryDavis/ReVIctory #37, DropItLikeItsHot and LarpCity. This opt-in adaptation includes APU and DSP workers, buffered PCM and non-blocking refill. It keeps the AMD 4.7.3 XMA decoder. Parallel XMA decoding and frame carry from the attachment are excluded.
 

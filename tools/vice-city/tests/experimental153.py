@@ -19,6 +19,11 @@ from standard import check, powershell, snapshot
 GUARDED = {Path(h + '.compute.dxil') for h in (
     'b58eb3ca6ee46427', '3592426e3e9142d8', '6d7fe7745ab9c6d8',
 )}
+SHADOWS = {Path(h + '.compute.dxil') for h in (
+    '002e93a6cc2aa355', '0e64f14fae060d04', '191ecaed66eea3b1',
+    '96ccb14ef981fd85', 'b8f3f7979d6bbc50', 'dbdbf36298727135',
+    'eae3498e6553afa8',
+)}
 
 ROUTE = r"""
 [ordered]@{
@@ -72,6 +77,11 @@ def check_mode(root, trainer, stock_files):
     options = root / 'options.ini'
     state = root / 'launcher.ini'
     state.write_text('x\n', encoding='ascii')
+    shadows = snapshot(root / 'vice-city/shadow-fixes')
+    check(set(shadows) == SHADOWS | {Path('manifest.json')}, 'Incomplete shadow package')
+    check(SHADOWS - stock_files.keys() == {Path('eae3498e6553afa8.compute.dxil')},
+          'Unexpected stock shadow set')
+    guard_files = snapshot(root / 'vice-city/ray-guard')
 
     def save(settings):
         result = powershell(root, launcher, '-NoStart', '-Shot', 'unused.png', '-TestSet', settings)
@@ -88,21 +98,21 @@ def check_mode(root, trainer, stock_files):
         check(actual['dred'] == ('1' if dred else None), f'Wrong crash diagnostics in {actual}')
         check(actual['audio'] == ('1' if audio else None), f'Wrong audio mode in {actual}')
         check(snapshot(binary / 'shader-replace') == stock_files, 'Stock replacement files changed')
-        if not guard:
-            check(actual['shaders'] is None, f'Unexpected shader override in {actual}')
-            return
-        check(actual['shaders'], 'Ray guard did not select a replacement directory')
+        check(actual['shaders'], 'Missing shadow replacement directory')
         folder = Path(actual['shaders']).resolve(strict=True)
         check(root.resolve() in folder.parents and folder != binary / 'shader-replace',
               f'Expected a separate shader folder inside the test installation, got {folder}')
         files = snapshot(folder)
-        # Metadata files may live alongside an overlay. A stray DXIL or sidecar
-        # would silently widen the experiment to another shader.
-        assets = {p for p in files if p.suffix.lower() in ('.dxil', '.views', '.interface')}
-        check(assets == stock_files.keys(), 'Unexpected or missing shaders or sidecars')
-        changed = {p for p in stock_files if stock_files[p] != files[p]}
-        check(changed == GUARDED, f'Unexpected replacement differences: {changed}')
-        for path in GUARDED:
+        # Both routes use the same seven shadow shaders. Enabling ray guard
+        # adds exactly three changes and leaves all stock sidecars intact.
+        expected = stock_files | {p: shadows[p] for p in SHADOWS}
+        if guard:
+            expected.update({p: guard_files[p] for p in GUARDED})
+        check(files == expected, 'Unexpected shader content, file or missing sidecar')
+        changed = {p for p in files if stock_files.get(p) != files[p]}
+        check(changed == (SHADOWS | GUARDED if guard else SHADOWS),
+              f'Unexpected replacement differences: {changed}')
+        for path in changed:
             with (folder / path).open('rb') as program:
                 check(program.read(4) == b'DXBC', f'Invalid DirectX shader container: {path}')
         return folder
@@ -139,7 +149,15 @@ def check_mode(root, trainer, stock_files):
     state.write_text('x\nexp_ray_guard=on\n', encoding='ascii')
     options.write_bytes(original.replace(b'shader_replace = on', b'shader_replace = off'))
     powershell(root, probe, reject=True)
+    state.write_text('x\nexp_ray_guard=off\n', encoding='ascii')
+    disabled = json.loads(powershell(root, probe).splitlines()[-1])
+    empty = binary / 'shader-replace-none'
+    check(disabled['shaders'] and Path(disabled['shaders']) == empty and empty.is_dir()
+          and not snapshot(empty), 'Disabled replacements must select the empty shader directory')
     options.write_bytes(original)
+    state.write_text('x\nexp_ray_guard=off\nadvanced = SHADER_REPLACE=other\n', encoding='ascii')
+    custom = json.loads(powershell(root, probe).splitlines()[-1])
+    check(custom['shaders'] == 'other', 'Explicit shader directories must bypass shadow fixes')
     state.write_text('x\nexp_ray_guard=on\nadvanced = SHADER_REPLACE=other\n', encoding='ascii')
     powershell(root, probe, reject=True)
     state.write_text('x\nexp_ray_guard=on\n', encoding='ascii')

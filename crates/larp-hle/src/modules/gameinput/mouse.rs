@@ -386,7 +386,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "radio_wheel",
         aliases: &[],
         label: "Radio / vehicle menu (in vehicle)",
-        about: "While driving (keyboard_driving): D-pad Left, which is radio on foot and the indicator / vehicle menu at the wheel. Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        about: "While driving (keyboard_driving): D-pad Left, which is radio on foot and the indicator / vehicle menu at the wheel. Replaces that key's on-foot action in a vehicle, except while the weapon wheel key is held (Tab + Q switches its panel). Unbound by default.",
         default_text: "none",
     },
     ControlMeta {
@@ -2453,7 +2453,8 @@ struct MapRoute {
     to_map: bool,
 }
 
-/// [`MapRoute`] of `message` while the map is open. With
+/// [`MapRoute`] of `message` while the map is open (the mouse is let go only
+/// for mouse messages, and for raw input). With
 /// `LARP_MAP_MOUSE=wheel` (`wheel_only`) the mouse is never let go and the
 /// map gets the wheel alone: moves, raw input and the buttons stay on the
 /// captured path, as in play.
@@ -2478,7 +2479,14 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
             | wm::WM_XBUTTONDOWN
             | wm::WM_MOUSEWHEEL
     );
-    MapRoute { let_go: true, to_map }
+    // Only physical mouse activity lets go of the capture: any other window
+    // message leaves a pad-driven map alone, so opening the map with a pad
+    // never pops the OS cursor. Touching the mouse still takes over at once
+    // (raw input lets go; the next move or click drives the map).
+    MapRoute {
+        let_go: to_map || message == wm::WM_INPUT,
+        to_map,
+    }
 }
 
 #[cfg(windows)]
@@ -2726,7 +2734,8 @@ pub fn handle_window_message(
         }
         wm::WM_KEYDOWN => {
             // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
-            // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
+            // F6 toggles capture. F8 shows the camera mode, a second press changes it.
+            // Keep Ctrl+F8 available to the route recorder.
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x79 /* VK_F10 */ {
@@ -2749,9 +2758,14 @@ pub fn handle_window_message(
                     return true;
                 } else if wparam == 0x77 /* VK_F8 */
                     && crate::vehicle::auto_center_hook_active()
+                    // SAFETY: query this thread's message-time Ctrl state.
+                    && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) } >= 0
                 {
-                    let next = crate::vehicle::cycle_auto_center();
-                    let _ = set_vehicle_auto_center_mode(next);
+                    if let Some(next) = crate::vehicle::f8_pressed()
+                        && let Err(e) = set_vehicle_auto_center_mode(next)
+                    {
+                        tracing::warn!(error = %e, "vehicle controls: camera auto-center not saved to controls.ini");
+                    }
                     return true;
                 } else if CAPTURED.load(Ordering::Relaxed) {
                     if wparam == 0xDB /* '[' */ {
@@ -2805,11 +2819,9 @@ pub fn handle_window_message(
                         // Relative motion
                         RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
                         RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
-                        if m.lLastX != 0 || m.lLastY != 0 {
-                            crate::vehicle::note_mouse_motion();
-                        }
+                        let to_camera = crate::vehicle::note_mouse_motion(m.lLastX, m.lLastY);
                         // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
-                        if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+                        if to_camera && !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
                             crate::mousehook::add_motion(m.lLastX, m.lLastY);
                         }
                     }
@@ -2960,7 +2972,7 @@ fn take_vehicle_x<'a>(
     mb: u32,
 ) -> (std::borrow::Cow<'a, [KeyState]>, u32, u32) {
     let binds = &cfg.vehicle_x_vks;
-    if !driving || binds.is_empty() || !any_bound_vk_held(keys, mb, binds) {
+    if !driving || binds.is_empty() || !any_bound_vk_held(keys, mb, binds) || lb_key_held(cfg, keys, mb) {
         return (std::borrow::Cow::Borrowed(keys), mb, 0);
     }
     let (rest, mb) = without_claimed(keys, mb, binds);
@@ -2992,28 +3004,46 @@ fn without_claimed<'a>(
     (rest, mb)
 }
 
-fn eval_buttons(
+/// A custom wheel binding can be a mouse button as well as a key.
+fn lb_key_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
+    cfg.buttons
+        .iter()
+        .any(|&(vk, bit)| bit == LEFT_SHOULDER && bound_vk_held(keys, mb, vk))
+}
+
+fn driving_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
     mb: u32,
     driving: bool,
     cinematic: bool,
+    wheel_open: bool,
     direct_active: bool,
 ) -> u32 {
-    // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
-    let in_vehicle = driving;
-    // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
-    // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
-    // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
-    // enables/disables Auto Drive as prompted on screen.
+    eval_buttons(cfg, keys, mb, driving, cinematic || wheel_open, direct_active)
+}
+
+fn eval_buttons(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    driving: bool,
+    controls_yield: bool,
+    direct_active: bool,
+) -> u32 {
+    // Both cinematic/shop cameras and open wheels use the profile's controls.
+    // LB can arrive before the first wheel frame. Keep Tab+Q available even
+    // with radio and cover bound to Q, including on the Pattern 2 layout.
+    let lean_active = driving && !controls_yield;
+    let in_vehicle = lean_active && !lb_key_held(cfg, keys, mb);
     let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
-    let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
+    let handbrake_active = lean_active && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
         .iter()
         .filter(|&&(vk, bit)| {
-            !(driving && lean_key(vk))
-                && !(driving && cfg.dedicated_horn && bit == LEFT_STICK)
+            !(lean_active && lean_key(vk))
+                && !(in_vehicle && cfg.dedicated_horn && bit == LEFT_STICK)
                 && !(handbrake_active && vk == cfg.handbrake_vk)
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
                 && !(in_vehicle
@@ -3099,17 +3129,32 @@ fn apply_driving_overrides(
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
     // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
-    if cinematic {
-        *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
-        *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
-    } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
-        if !radial_wheel_active && (mb & MB_LEFT) != 0 {
-            *buttons |= RIGHT_SHOULDER;
+    // While the radial wheel is open, leave the on-foot LT / RT triggers
+    // (RMB / LMB) intact for cycling items inside a slot without letting W / S
+    // latch the triggers or LMB fire RB.
+    if !radial_wheel_active {
+        if cinematic {
+            *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
+            *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
+        } else {
+            *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
+            *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
+            if (mb & MB_LEFT) != 0 {
+                *buttons |= RIGHT_SHOULDER;
+            }
         }
     }
-    *left_y = on(0x10) - on(0x11);
+    // With the gameplay camera Shift / Ctrl lean, and W / S, being gas / brake,
+    // leave the stick; with the wheel open neither moves it, as Shift / Ctrl press
+    // their bindings there (`eval_buttons`). In a non-gameplay camera the move
+    // keys keep the left stick (menu up / down).
+    if !cinematic {
+        *left_y = if radial_wheel_active {
+            0.0
+        } else {
+            on(0x10) - on(0x11)
+        };
+    }
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -3311,7 +3356,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         crate::vehicle::Seat::None
     };
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
-    let (remaining, mb, vehicle_buttons) = take_vehicle_x(&cfg, driving, keys, mb);
+    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    let (remaining, mb, vehicle_buttons) = take_vehicle_x(&cfg, driving && !cinematic && !wheel_open, keys, mb);
     let keys = remaining.as_ref();
     let on = |vk: u8| if key_held(keys, vk) { 1.0f32 } else { 0.0 };
     let on_any = |vks: &[u8]| if any_bound_vk_held(keys, mb, vks) { 1.0f32 } else { 0.0 };
@@ -3339,11 +3385,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         crate::mousehook::clear_motion();
     }
 
-    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        vehicle_buttons | eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        vehicle_buttons | driving_buttons(&cfg, keys, mb, driving, cinematic, wheel_open, direct_active)
     };
 
     buttons |= menu_buttons;
@@ -3946,6 +3991,24 @@ mod tests {
     }
 
     #[test]
+    fn pattern2_custom_wheel_chords_do_not_leak_into_vehicle_controls() {
+        let cfg = bindings_for_layout(&parse_ini_text(
+            "weapon_wheel=TAB, Mouse4\ncover=Q\nradio_wheel=Q\nhorn=E\ninteract=E\nheadlights=H\nvehicle_action=Shift\n",
+        ), true);
+        assert_eq!(driving_input(&cfg, &[ks(b'Q')], 0).0, LEFT);
+        assert_eq!(driving_input(&cfg, &[ks(b'E')], 0).0, LEFT_STICK);
+        assert_eq!(driving_input(&cfg, &[ks(b'H')], 0).0, X);
+        assert_eq!(driving_input(&cfg, &[ks(0xA0)], 0).0, X);
+        assert_eq!(driving_input(&cfg, &[ks(0x09), ks(b'Q')], 0).0, LEFT_SHOULDER | RIGHT_SHOULDER);
+        assert_eq!(driving_input(&cfg, &[ks(b'Q')], MB_X1).0, LEFT_SHOULDER | RIGHT_SHOULDER);
+        assert_eq!(driving_input(&cfg, &[ks(b'H')], MB_X1).0, LEFT_SHOULDER);
+        assert_eq!(driving_input(&cfg, &[ks(b'E')], MB_X1).0, LEFT_SHOULDER | RIGHT);
+        // A wheel consumes neither profile Shift nor Ctrl as a vehicle action or dedicated horn.
+        assert_eq!(driving_buttons(&cfg, &[ks(0xA0)], 0, true, false, true, false), A);
+        assert_eq!(driving_buttons(&cfg, &[ks(0xA2)], 0, true, false, true, false), LEFT_STICK);
+    }
+
+    #[test]
     fn pattern2_uses_launcher_selection_with_custom_controls() {
         let mut text = String::from(
             "profile=custom\nkeyboard_driving=1\njump=J\nheadlights=M\ncrouch=C\nlook_behind=Z\nhorn=Mouse3\nvehicle_action=Shift\n",
@@ -4095,22 +4158,37 @@ mod tests {
         // `LARP_MAP_MOUSE=wheel`: the wheel goes to the map and only there
         // (the play handling, which makes D-pad presses of it, never sees it).
         assert_eq!(map_route(true, wm::WM_MOUSEWHEEL), MapRoute { let_go: false, to_map: true });
-        // Moves, raw input, the buttons and the focus stay on the captured
-        // path, as in play. The mouse is never let go, so nothing is taken
-        // back when the map closes.
+        // Moves, raw input, the buttons, the focus and other window messages
+        // stay on the captured path, as in play. The mouse is never let go, so
+        // nothing is taken back when the map closes.
+        let non_mouse = [
+            wm::WM_KEYDOWN,
+            wm::WM_PAINT,
+            wm::WM_TIMER,
+            wm::WM_SIZE,
+            wm::WM_KILLFOCUS,
+            wm::WM_SETCURSOR,
+            wm::WM_NCHITTEST,
+            wm::WM_XBUTTONUP,
+        ];
         for m in [wm::WM_MOUSEMOVE, wm::WM_INPUT, wm::WM_KILLFOCUS, wm::WM_SETFOCUS, wm::WM_ACTIVATE]
             .into_iter()
             .chain(buttons)
+            .chain(non_mouse)
         {
             assert_eq!(map_route(true, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
         }
-        // The full map mouse, as before: let go, and the map takes the moves,
-        // the buttons (not an X button's up) and the wheel.
+        // The full map mouse: the map takes the moves, the buttons (not an X
+        // button's up) and the wheel, and only physical mouse activity lets go
+        // of the capture, so other window messages leave a pad-opened map alone.
         for m in [wm::WM_MOUSEMOVE, wm::WM_MOUSEWHEEL].into_iter().chain(buttons) {
             let to_map = m != wm::WM_XBUTTONUP;
-            assert_eq!(map_route(false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
+            assert_eq!(map_route(false, m), MapRoute { let_go: to_map, to_map }, "message {m:#x}");
         }
         assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
+        for m in non_mouse {
+            assert_eq!(map_route(false, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
+        }
     }
 
     #[test]
@@ -4398,6 +4476,144 @@ mod tests {
         mb_cfg.handbrake_vk = 0x05;
         assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, false, false, false), LEFT_SHOULDER);
         assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, true, false, false), A);
+    }
+
+    /// 9soqko, 2026-12-09 (LarpCity): on a bike, Tab opened the item wheel but Q
+    /// (its "next panel" RB prompt) did nothing, because Q was the radio key there.
+    #[test]
+    fn vehicle_keys_keep_their_on_foot_action_while_the_wheel_key_is_held() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        let tab_q = [ks(0x09), ks(b'Q')];
+        // At the wheel, Tab + Q is LB + RB (switch the wheel's panel), not LB + D-pad Left.
+        assert_eq!(eval_buttons(&b, &tab_q, 0, true, false, false), LEFT_SHOULDER | RIGHT_SHOULDER);
+        // Q alone at the wheel is still the radio / vehicle menu.
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
+        // On foot nothing changes.
+        assert_eq!(eval_buttons(&b, &tab_q, 0, false, false, false), LEFT_SHOULDER | RIGHT_SHOULDER);
+        // Tab + H at the wheel: H has no on-foot action, so no headlights either.
+        assert_eq!(eval_buttons(&b, &[ks(0x09), ks(b'H')], 0, true, false, false), LEFT_SHOULDER);
+        // The same through an open wheel (`driving_buttons`): Tab + Q stays LB + RB.
+        assert_eq!(
+            driving_buttons(&b, &tab_q, 0, true, false, true, false),
+            LEFT_SHOULDER | RIGHT_SHOULDER
+        );
+    }
+
+    /// Cinematic Camera and the shop menus (LarpCity #3227 / #3449): Classic PC
+    /// Ctrl is B (back / exit), Shift is L3, and the left stick is left alone.
+    #[test]
+    fn lean_keys_keep_their_bindings_in_non_gameplay_vehicle_cameras() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        for vk in [0xA2u8, 0xA3] {
+            let mut buttons = eval_buttons(&b, &[ks(vk)], 0, true, true, false);
+            assert_eq!(buttons, B);
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.25);
+            apply_driving_overrides(&b, &[ks(vk)], 0, false, true, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!(ly, 0.25, "no lean in a non-gameplay camera");
+            // With the gameplay camera Ctrl still only leans.
+            let mut buttons = eval_buttons(&b, &[ks(vk)], 0, true, false, false);
+            assert_eq!(buttons, 0);
+            apply_driving_overrides(&b, &[ks(vk)], 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!(ly, -1.0);
+        }
+        assert_eq!(eval_buttons(&b, &[ks(0xA0)], 0, true, true, false), LEFT_STICK);
+    }
+
+    /// With the radial wheel open at the wheel the mouse buttons keep their
+    /// on-foot triggers (RMB LT, LMB RT; cycling items inside a slot), LMB does
+    /// not fire RB, and W / S do not latch the triggers (LarpCity #5524).
+    #[test]
+    fn driving_radial_wheel_keeps_mouse_triggers_without_ws_latching() {
+        let cfg = default_bindings();
+        // The on-foot triggers `mnk_pad` computed from the mouse buttons.
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 1.0, 0.0, 0.0);
+        apply_driving_overrides(&cfg, &[], MB_RIGHT, true, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!((buttons, lt, rt), (0, 1.0, 0.0));
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 1.0, 0.0);
+        apply_driving_overrides(&cfg, &[], MB_LEFT, true, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!((buttons, lt, rt), (0, 0.0, 1.0));
+        // Holding W / S as the wheel opens must not latch RT / LT (which would
+        // block fresh LMB / RMB clicks or cycle the slot's items).
+        let ws = [ks(b'W'), ks(b'S')];
+        for cinematic in [false, true] {
+            let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
+            apply_driving_overrides(&cfg, &ws, 0, true, cinematic, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!(
+                (buttons, lt, rt),
+                (0, 0.0, 0.0),
+                "W / S must not drive LT / RT with the wheel open (cinematic {cinematic})"
+            );
+        }
+        // Closed, W is still the gas.
+        let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
+        apply_driving_overrides(&cfg, &[ks(b'W')], 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!((lt, rt), (0.0, 1.0));
+    }
+
+    /// The left stick at the wheel, as `mnk_pad` hands it in from the move keys
+    /// (W up, S down). Wheel closed: the gameplay camera leans with Shift /
+    /// Ctrl (W / S are gas / brake, not the stick). Wheel open: nothing moves
+    /// the stick, neither the lean keys nor W / S. A non-gameplay camera keeps
+    /// the move keys' stick (menu up / down), wheel open or not (LarpCity #6583).
+    #[test]
+    fn the_radial_wheel_stops_the_lean_and_the_move_keys_on_the_stick() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        for (keys, stick, lean) in [
+            ([ks(b'W'), ks(0xA2)], 1.0, -1.0),
+            ([ks(b'S'), ks(0xA0)], -1.0, 1.0),
+            ([ks(b'W'), ks(b'D')], 1.0, 0.0),
+        ] {
+            for (wheel_open, cinematic, expected) in [
+                (true, false, 0.0),
+                (true, true, stick),
+                (false, false, lean),
+                (false, true, stick),
+            ] {
+                let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, stick);
+                apply_driving_overrides(&b, &keys, 0, wheel_open, cinematic, &mut buttons, &mut lt, &mut rt, &mut ly);
+                assert_eq!(ly, expected, "wheel open {wheel_open}, cinematic {cinematic}");
+            }
+        }
+    }
+
+    /// With the weapon / item wheel open at the wheel (`driving_buttons`), the
+    /// lean keys and the handbrake key press what the profile binds them to, as
+    /// the wheel's prompts name them: Modern PC (the built-in bindings) has
+    /// Shift A (put an item on), Ctrl L3 and Space X (use an item); Classic PC
+    /// has Shift L3, Ctrl B and Space A. Closed, Shift / Ctrl only lean and
+    /// Space is the handbrake (A). The Cinematic Camera gives them their
+    /// bindings with the wheel open or not (LarpCity #6583).
+    #[test]
+    fn an_open_wheel_gives_the_lean_and_handbrake_keys_their_bindings() {
+        let modern = build_bindings(&HashMap::new());
+        let classic = build_bindings(&preset_entries(Profile::Classic));
+        for (b, vk, open, closed) in [
+            (&modern, 0xA0u8, A, 0),
+            (&modern, 0xA1, A, 0),
+            (&modern, 0xA2, LEFT_STICK, 0),
+            (&modern, 0x20, X, A),
+            (&classic, 0xA0, LEFT_STICK, 0),
+            (&classic, 0xA3, B, 0),
+            (&classic, 0x20, A, A),
+        ] {
+            for (cinematic, wheel_open, expected) in [
+                (false, true, open),
+                (false, false, closed),
+                (true, true, open),
+                (true, false, open),
+            ] {
+                assert_eq!(
+                    driving_buttons(b, &[ks(vk)], 0, true, cinematic, wheel_open, false),
+                    expected,
+                    "{vk:#x}, cinematic {cinematic}, wheel open {wheel_open}"
+                );
+            }
+            // On foot the wheel flag changes nothing.
+            assert_eq!(
+                driving_buttons(b, &[ks(vk)], 0, false, false, true, false),
+                driving_buttons(b, &[ks(vk)], 0, false, false, false, false),
+            );
+        }
     }
 
     #[test]
