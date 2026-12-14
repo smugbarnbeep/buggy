@@ -924,8 +924,9 @@ struct Structure {
     gpu: u64,
     /// The host's size of it.
     size: u64,
-    /// Its range of a [`Slab`]: a prebuilt structure's (made by a rehydrate). `None`: one the
-    /// title allocates.
+    /// Its range of a [`Slab`]: a prebuilt structure's (made by a rehydrate), or a bottom level's
+    /// larger than the range the title gave it ([`needs_blas_slab`]). `None`: one in the title's
+    /// block.
     lease: Option<Arc<Lease>>,
     /// One the title allocates in a reserved [`Block`]: the span of its bytes ([`placed`]), held
     /// by the record, the top levels built over it ([`Holds`]) and every list and heap slot that
@@ -959,6 +960,12 @@ struct Structure {
 }
 
 impl Structure {
+    /// What an update asked of it is checked against ([`update_compatible`]): its level,
+    /// whether it takes updates, its build flags and its geometry signature.
+    fn update_source(&self) -> (bool, bool, u32, u64) {
+        (self.top, self.updatable, self.build_flags, self.geom_sig)
+    }
+
     /// The qword of `slot` as the card wrote it; 0 until then (volatile: written behind the
     /// CPU's back).
     fn qword(slot: &(Arc<PostBuild>, u32)) -> u64 {
@@ -2415,6 +2422,10 @@ struct Job {
     array: Option<Arc<Range>>,
     /// The host's sizes of the structure, built in full ([`size_job`]).
     info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
+    /// The signature of its geometry or instance layout ([`geom_signature`]), taken once where it
+    /// is sized ([`size_job`]): the call decides with it whether an update stays one, and the
+    /// recording decides with the same value.
+    geom_sig: u64,
     /// A build's: the [`Block`] its destination lies in ([`placed`]). `None` for a rehydrate's
     /// (a prebuilt structure, in a [`Slab`]).
     block: Option<ID3D12Resource>,
@@ -2472,13 +2483,27 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             // memory requirement for the output acceleration structure is the same as in the
             // input"), not a full build's: the title updates a compacted structure in the range
             // it allocated at the compacted size. An update with no structure to update is made
-            // a full build ([`record_jobs`]) and needs a full build's.
-            let standing = (job.flags & 0x20 != 0)
-                .then(|| map_read().as_ref().and_then(|m| m.get(&dest)).filter(|s| s.top == job.top && s.updatable).map(|s| s.size))
-                .flatten();
+            // a full build ([`record_jobs`]) and needs a full build's; so does one the structure
+            // there does not take (its flags or geometry changed, [`update_compatible`]), decided
+            // here as the recording decides it ([`update_in_place`]): a bottom level larger than
+            // the range then goes to a slab ([`placed`]) instead of being refused when recorded
+            // (it still needs a full build's scratch there, [`record_jobs`]).
+            let standing = if job.flags & 0x20 != 0 {
+                let m = map_read();
+                let existing = m
+                    .as_ref()
+                    .and_then(|m| m.get(&dest))
+                    .map(|s| (s.update_source(), s.size));
+                update_in_place(existing, job.top, job.flags, job.geom_sig)
+            } else {
+                None
+            };
             let (need, what) = match standing {
                 Some(size) => (size, "an update"),
-                None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
+                None if job.flags & 0x20 != 0 => (
+                    job.info.ResultDataMaxSizeInBytes,
+                    "an update the structure there does not take, a full build",
+                ),
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
@@ -2893,6 +2918,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         instances: None,
         array: None,
         info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default(),
+        geom_sig: 0,
         block: None,
         span: None,
         range: 0,
@@ -2976,6 +3002,11 @@ fn size_job(ready: &Ready, job: &mut Job) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+    // From the stand-ins, not from `job.geometries`: there a transform's address is 0 until
+    // [`place_transforms`] puts it in the list's memory, and the signature hashes whether a
+    // geometry has one. The recording fills in addresses only, so the value is the one a
+    // signature taken there would have.
+    job.geom_sig = geom_signature(job.top, job.count, &geometries);
     let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
@@ -3790,12 +3821,17 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 )
             });
             let mut flags = job.flags;
-            let geom_sig = geom_signature(job.top, job.count, &job.geometries);
+            // (taken where the job was sized, [`size_job`], and decided with at the call)
+            let geom_sig = job.geom_sig;
             let update = flags & 0x20 != 0;
             if update
-                && !mapped
-                    .as_ref()
-                    .is_some_and(|s| update_compatible((s.0, s.1, s.6, s.7), job.top, flags, geom_sig))
+                && update_in_place(
+                    mapped.as_ref().map(|s| ((s.0, s.1, s.6, s.7), s.2)),
+                    job.top,
+                    flags,
+                    geom_sig,
+                )
+                .is_none()
             {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
@@ -3882,6 +3918,22 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 // than the title gave it)
                 Some((_, range)) if need > range => {
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
+                    // (said for an update made a full build: one placed as a full build at the
+                    // call, [`built`], is refused here and nowhere else)
+                    static SAID: std::sync::atomic::AtomicU32 =
+                        std::sync::atomic::AtomicU32::new(0);
+                    if job.flags & 0x20 != 0
+                        && !updating
+                        && SAID.fetch_add(1, Ordering::Relaxed) < 16
+                    {
+                        tracing::warn!(
+                            at = format_args!("{:#x}", job.dest),
+                            need,
+                            scratch = range,
+                            "host ray tracing: an update made a full build needs more scratch than the \
+                             title gave it; refused (the first 16 are said)"
+                        );
+                    }
                     gone(m, job.dest);
                     continue;
                 }
@@ -6122,6 +6174,23 @@ fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, ge
     existing.0 == top && existing.1 && (existing.2 & mask) == (flags & mask) && existing.3 == geom_sig
 }
 
+/// An update asked with `flags` of the structure standing at its destination (`existing`: its
+/// [`Structure::update_source`] and size): the bytes it writes in place, the standing
+/// structure's, where that one takes it ([`update_compatible`]). `None`: the update is made a
+/// full build (nothing stands there, or it does not take the update), and writes a full build's
+/// bytes. The call ([`built`], where the range is checked and a slab chosen) and the recording
+/// ([`record_jobs`]) decide with this, so that both size the same build.
+fn update_in_place(
+    existing: Option<((bool, bool, u32, u64), u64)>,
+    top: bool,
+    flags: u32,
+    geom_sig: u64,
+) -> Option<u64> {
+    existing
+        .filter(|&(source, _)| update_compatible(source, top, flags, geom_sig))
+        .map(|(_, size)| size)
+}
+
 /// The bytes a build writes at its destination: an update, the standing structure's size
 /// (`standing`; a full build's when none is mapped there); a full build, `full`.
 #[inline]
@@ -6144,7 +6213,88 @@ fn build_room(span: Option<u64>, range: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod build_bounds_tests {
-    use super::{build_room, build_writes, geom_signature, update_compatible};
+    use super::{
+        ALLOW_COMPACTION, build_room, build_writes, geom_signature, needs_blas_slab,
+        update_compatible, update_in_place,
+    };
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    /// An update the structure there does not take is sized at the call as the full build it
+    /// becomes, with the same decision the recording makes: a bottom level larger than its
+    /// compacted range then goes to a slab, a top level is refused at the call, and neither is
+    /// sized as the standing structure and then refused (or, in a block made whole, let write
+    /// past the range) when recorded. (VODKA v0.7.1's "promoted refit needs full storage".)
+    #[test]
+    fn an_update_made_a_full_build_is_sized_as_one_at_the_call() {
+        const COMPACTED: u64 = 39_168;
+        const FULL: u64 = 62_848;
+        let flags = 0x05 | ALLOW_COMPACTION;
+        for top in [false, true] {
+            let sig = geom_signature(top, 3, &[]);
+            let source = (top, true, flags, sig);
+            // A matching update writes the standing (compacted) size in place, which fits.
+            let need = update_in_place(Some((source, COMPACTED)), top, flags | 0x20, sig);
+            assert_eq!(need, Some(COMPACTED));
+            assert!(build_writes(true, need, FULL) <= build_room(Some(COMPACTED), Some(COMPACTED)));
+            for rebuilt in [
+                None,
+                Some(((top, true, flags, sig ^ 1), COMPACTED)),
+                Some(((top, false, flags, sig), COMPACTED)),
+                Some(((!top, true, flags, sig), COMPACTED)),
+                // (built to trace fast, the update asks to build fast)
+                Some(((top, true, (flags & !0x04) | 0x08, sig), COMPACTED)),
+            ] {
+                // No update in place: the call sizes a full build ...
+                assert_eq!(update_in_place(rebuilt, top, flags | 0x20, sig), None);
+                // ... a bottom level larger than the range goes to a slab, a top level is not
+                // placed (`placed` refuses it), ...
+                assert_eq!(needs_blas_slab(top, COMPACTED, FULL), !top);
+                // ... and the full build never fits the compacted range in the block.
+                assert!(
+                    build_writes(false, Some(COMPACTED), FULL) > build_room(None, Some(COMPACTED))
+                );
+            }
+            // As before in larp-amd: an update that differs from its source in ALLOW_COMPACTION
+            // alone stays an update (VODKA rebuilds it on AMD; not taken here).
+            let unflagged = (top, true, flags & !ALLOW_COMPACTION, sig);
+            assert_eq!(
+                update_in_place(Some((unflagged, COMPACTED)), top, flags | 0x20, sig),
+                Some(COMPACTED)
+            );
+        }
+    }
+
+    /// The signature is taken where the job is sized, from the geometries with stand-in
+    /// addresses: equal to the one the recording would take once the transforms are placed, and
+    /// not to one of `job.geometries` at the call, where a transform's address is still 0.
+    #[test]
+    fn the_signature_of_the_call_is_the_one_of_the_recording() {
+        let tri = |transform| D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE,
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: transform,
+                    IndexFormat: DXGI_FORMAT_R16_UINT,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: 300,
+                    VertexCount: 100,
+                    IndexBuffer: 0,
+                    VertexBuffer: Default::default(),
+                },
+            },
+        };
+        let stand_in = geom_signature(false, 1, &[tri(0x1000)]);
+        let placed = geom_signature(false, 1, &[tri(0x8000)]);
+        let at_the_call = geom_signature(false, 1, &[tri(0)]);
+        assert_eq!(stand_in, placed);
+        assert_ne!(stand_in, at_the_call);
+        let source = (false, true, 0x05, placed);
+        let decided = |sig| update_in_place(Some((source, 4096)), false, 0x25, sig);
+        assert_eq!(decided(stand_in), Some(4096));
+        assert_eq!(decided(at_the_call), None);
+    }
 
     /// The size check `record_jobs` makes before a build is recorded: `update_compatible` decides
     /// whether the update stays an update, `build_writes` the bytes it writes, `build_room` the
