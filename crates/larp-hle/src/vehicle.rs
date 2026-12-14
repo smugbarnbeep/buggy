@@ -200,8 +200,12 @@ pub fn note_mouse_motion(dx: i32, dy: i32) -> bool {
     if MOUSE_TO_CAMERA.swap(camera, Ordering::Relaxed) != camera {
         tracing::info!(
             camera,
-            "vehicle controls: mouse motion {} (a pad is in use, the mouse rests)",
-            if camera { "turns the camera again" } else { "ignored" }
+            "vehicle controls: mouse motion {}",
+            if camera {
+                "turns the camera again (the mouse was used)"
+            } else {
+                "ignored (a pad is in use, the mouse rests)"
+            }
         );
     }
     camera
