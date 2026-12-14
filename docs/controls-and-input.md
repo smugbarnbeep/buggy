@@ -34,6 +34,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Pause / Map** | `Esc` / `P` / `M` | Menu / Start |
 | **Larp Settings Menu** | **`F10`** | — |
 | **Larp Performance Overlay** | **`F9`** | — |
+| **Vehicle Camera Auto-Center** | **`F8`** shows the mode, **`F8`** again within 3 s changes it (on → auto → off; kept in `controls.ini`) | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)

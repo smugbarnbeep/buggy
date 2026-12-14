@@ -1129,7 +1129,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             } else {
                 "restart"
             },
-            "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off (F8 cycles live when hooked).",
+            "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off (F8 shows it, F8 again changes it, when hooked).",
         ),
         ControlRow::KeyboardDriving => (
             larp_core::i18n::text("controls.keyboard_driving.label"),

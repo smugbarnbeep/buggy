@@ -337,6 +337,7 @@ impl Packets {
     fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState, style: larp_game::prompts::InputStyle) {
         if prompt_input::pad_activity(&self.prompt_previous[slot], pad) && host::focused() {
             larp_game::prompts::note_input(style);
+            crate::vehicle::note_pad_use();
         }
         self.prompt_previous[slot] = *pad;
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
@@ -985,6 +986,7 @@ impl Hub {
         let blocked = bench::watch(&keys) || menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
+        crate::vehicle::tick_notice();
         self.deliver(events);
     }
 

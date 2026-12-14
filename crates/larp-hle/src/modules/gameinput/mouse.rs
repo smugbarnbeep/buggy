@@ -2361,7 +2361,8 @@ pub fn handle_window_message(
         }
         wm::WM_KEYDOWN => {
             // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
-            // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
+            // F6 toggles cursor capture, F8 shows the vehicle camera auto-center when hooked
+            // and F8 again changes it (not Ctrl+F8: `LARP_RECORD_PRIORITY=key`'s),
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x79 /* VK_F10 */ {
@@ -2384,9 +2385,14 @@ pub fn handle_window_message(
                     return true;
                 } else if wparam == 0x77 /* VK_F8 */
                     && crate::vehicle::auto_center_hook_active()
+                    // SAFETY: plain Win32 call, the key state of this message's thread.
+                    && unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11 /* VK_CONTROL */) } >= 0
                 {
-                    let next = crate::vehicle::cycle_auto_center();
-                    let _ = set_vehicle_auto_center_mode(next);
+                    if let Some(next) = crate::vehicle::f8_pressed()
+                        && let Err(e) = set_vehicle_auto_center_mode(next)
+                    {
+                        tracing::warn!(error = %e, "vehicle controls: camera auto-center not saved to controls.ini");
+                    }
                     return true;
                 } else if CAPTURED.load(Ordering::Relaxed) {
                     if wparam == 0xDB /* '[' */ {
@@ -2425,9 +2431,8 @@ pub fn handle_window_message(
                         // Relative motion
                         RAW_DX.fetch_add(m.lLastX, Ordering::Relaxed);
                         RAW_DY.fetch_add(m.lLastY, Ordering::Relaxed);
-                        if m.lLastX != 0 || m.lLastY != 0 {
-                            crate::vehicle::note_mouse_motion();
-                        }
+                        // Not a resting mouse's motion while a pad is in use (issue 1232).
+                        let to_camera = crate::vehicle::note_mouse_motion(m.lLastX, m.lLastY);
                         if larp_game::prompts::follows_input()
                             && PROMPT_MOTION
                                 .lock()
@@ -2437,7 +2442,7 @@ pub fn handle_window_message(
                             larp_game::prompts::note_input(larp_game::prompts::InputStyle::KeyCaps);
                         }
                         // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
-                        if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+                        if to_camera && !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
                             crate::mousehook::add_motion(m.lLastX, m.lLastY);
                         }
                     }
