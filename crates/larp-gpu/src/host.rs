@@ -1087,100 +1087,59 @@ pub(crate) fn retire<T: 'static>(object: T) {
         }
     }
     RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-    if crate::renderopt::release_held()
+    if crate::perf_flags::opt_release_held()
         && std::any::TypeId::of::<T>() == std::any::TypeId::of::<ID3D12Resource>()
     {
         drop_retired([Retired(Box::new(object))]);
     } else {
-        invalidate_target_views();
         drop(object);
+        invalidate_target_views();
     }
 }
 
-/// Bounded background reaper for release-only GPU objects (upload buffers,
-/// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free —
-/// never completion side effects such as `rt::Remake`.
+/// Bounded background reaper queue for release-only GPU objects (upload buffers,
+/// shadow Arcs, staged view resources) whose `Drop` performs only COM `Release()`
+/// / memory free — never completion side effects such as `rt::Remake`.
 type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
-/// Approximate upload bytes currently queued in `larp-reaper`; batches that
-/// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
-static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
-    let started = STARTED.load(Ordering::Acquire);
-    if started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        reap_now(bytes, object);
-        return;
+    let started = started();
+    if started > finished() {
+        let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
+        // The last flight can finish between the first check and the lock.
+        // Its bury pass either sees this entry or already published FINISHED.
+        if started > finished() {
+            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+            retired.push((started, bytes, Box::new(object)));
+            return;
+        }
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED_RELEASE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push((started, bytes, Box::new(object)));
+    RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+    reap_now(bytes, object);
 }
 
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
-    if crate::perf_flags::opt_release_held()
-        && bytes <= REAPER_BYTE_BUDGET
-        && let Some(tx) = reaper_tx()
-    {
-        let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
-        if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
-            let entry: ReleaseEntry = (0, bytes, Box::new(object));
-            if let Err(
-                std::sync::mpsc::TrySendError::Full((b, batch))
-                | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
-            ) = tx.try_send((bytes, vec![entry]))
-            {
-                if b != 0 {
-                    REAPER_BYTES.fetch_sub(b, Ordering::Relaxed);
-                }
-                drop(batch);
-            }
-            return;
-        }
-        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    if crate::perf_flags::opt_release_held() {
+        crate::renderopt::reap_release(std::iter::once((
+            bytes,
+            Box::new(object) as Box<dyn std::any::Any + Send>,
+        )));
+    } else {
+        drop(object);
+        invalidate_target_views();
     }
-    drop(object);
-}
-
-fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>> {
-    static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
-        OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(64);
-        std::thread::Builder::new()
-            .name("larp-reaper".into())
-            .spawn(move || {
-                #[cfg(windows)]
-                unsafe {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
-                while let Ok((bytes, batch)) = rx.recv() {
-                    drop(batch);
-                    if bytes != 0 {
-                        REAPER_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-                    }
-                }
-            })
-            .ok()
-            .map(|_| tx)
-    })
-    .as_ref()
 }
 
 /// Drops what waited for submissions up to `finished`.
-/// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
-/// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
-/// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
-/// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
+/// Non-resource entries in `RETIRED` (which may hold completion actions like
+/// `rt::Remake`) are always dropped synchronously before returning;
+/// `ID3D12Resource` entries in `RETIRED` and all entries in `RETIRED_RELEASE`
+/// (release-only COM uploads/shadows) are handed to the bounded `larp-reaper`
+/// worker when `LARP_OPT_RELEASE_HELD` is enabled and within budget, falling
+/// back to inline drop otherwise.
 fn bury(finished: u64) {
     sweepfree::bury(finished);
     let done: Vec<(u64, Retired)> = {
@@ -1196,7 +1155,6 @@ fn bury(finished: u64) {
         }
     };
     drop_retired(done.into_iter().map(|(_, object)| object));
-    // (ours: what was retired for its release alone; let go here)
     let release_done: Vec<ReleaseEntry> = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -1208,20 +1166,56 @@ fn bury(finished: u64) {
         *retired = keep;
         done
     };
-    drop(release_done);
+    drop_retired_release(release_done);
+}
+
+/// Drops fence-complete release-only entries, offloading to `larp-reaper`
+/// when `LARP_OPT_RELEASE_HELD` is enabled and within budget.
+fn drop_retired_release(entries: Vec<ReleaseEntry>) {
+    drop_retired_release_with_policy(entries, crate::perf_flags::opt_release_held());
+}
+
+fn drop_retired_release_with_policy(entries: Vec<ReleaseEntry>, offload: bool) {
+    if entries.is_empty() {
+        return;
+    }
+    if offload {
+        crate::renderopt::reap_release(entries.into_iter().map(|(_, bytes, object)| (bytes, object)));
+    } else {
+        drop(entries);
+        invalidate_target_views();
+    }
 }
 
 /// Called after the submission tags for these objects have completed.
+/// Plain `ID3D12Resource` handles are handed to `larp-reaper` when
+/// `LARP_OPT_RELEASE_HELD` is enabled; all other types (which may carry
+/// completion side effects such as `rt::Remake`) drop synchronously here.
 fn drop_retired(objects: impl IntoIterator<Item = Retired>) {
+    drop_retired_with_policy(objects, crate::perf_flags::opt_release_held());
+}
+
+fn drop_retired_with_policy(objects: impl IntoIterator<Item = Retired>, offload: bool) {
     let mut objects = objects.into_iter().peekable();
     if objects.peek().is_none() {
         return;
     }
-    invalidate_target_views();
-    if crate::renderopt::release_held() {
-        crate::renderopt::reap(objects.filter_map(|object| object.0.downcast::<ID3D12Resource>().ok().map(|r| *r)));
+    if offload {
+        let mut had_non_resource = false;
+        crate::renderopt::reap(objects.filter_map(|object| match object.0.downcast::<ID3D12Resource>() {
+            Ok(r) => Some(*r),
+            Err(other) => {
+                drop(other);
+                had_non_resource = true;
+                None
+            }
+        }));
+        if had_non_resource {
+            invalidate_target_views();
+        }
     } else {
         objects.for_each(drop);
+        invalidate_target_views();
     }
 }
 
@@ -18141,5 +18135,183 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod retirement_reaper_tests {
+    use std::sync::{Mutex, mpsc};
+    use std::sync::atomic::Ordering;
+    use std::thread::ThreadId;
+    use std::time::Duration;
+
+    use super::{
+        FINISHED, RETIRED, RETIRED_RELEASE, Retired, STARTED, TARGET_VIEW_EPOCH, bury,
+        drop_retired_release_with_policy, drop_retired_with_policy, retire, retire_release,
+        retired_waiting,
+    };
+
+    static RETIRE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct SubmissionStateGuard {
+        prev_started: u64,
+        prev_finished: u64,
+    }
+
+    impl SubmissionStateGuard {
+        fn enter(started: u64, finished: u64) -> Self {
+            let prev_started = STARTED.swap(started, Ordering::SeqCst);
+            let prev_finished = FINISHED.swap(finished, Ordering::SeqCst);
+            Self {
+                prev_started,
+                prev_finished,
+            }
+        }
+    }
+
+    impl Drop for SubmissionStateGuard {
+        fn drop(&mut self) {
+            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            STARTED.store(self.prev_started, Ordering::SeqCst);
+            FINISHED.store(self.prev_finished, Ordering::SeqCst);
+        }
+    }
+
+    struct DropThread(Option<mpsc::Sender<(ThreadId, Option<String>)>>);
+
+    impl Drop for DropThread {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let current = std::thread::current();
+                let _ = tx.send((current.id(), current.name().map(str::to_owned)));
+            }
+        }
+    }
+
+    #[test]
+    fn bury_drops_non_resource_retired_inline_and_offloads_retired_release_to_reaper() {
+        let _lock = RETIRE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _state = SubmissionStateGuard::enter(201, 200);
+        let caller = std::thread::current().id();
+
+        let (sync_tx, sync_rx) = mpsc::channel();
+        let (reap_tx, reap_rx) = mpsc::channel();
+        let (later_tx, later_rx) = mpsc::channel();
+
+        retire(DropThread(Some(sync_tx)));
+        retire_release(4096, DropThread(Some(reap_tx)));
+        STARTED.store(202, Ordering::SeqCst);
+        retire_release(4096, DropThread(Some(later_tx)));
+
+        assert_eq!(retired_waiting(), 3);
+        assert!(sync_rx.try_recv().is_err());
+        assert!(reap_rx.try_recv().is_err());
+        assert!(later_rx.try_recv().is_err());
+
+        FINISHED.store(201, Ordering::Release);
+        bury(201);
+
+        let (sync_tid, _) = sync_rx
+            .try_recv()
+            .expect("non-resource RETIRED entry must drop synchronously in bury()");
+        assert_eq!(sync_tid, caller);
+
+        if crate::perf_flags::opt_release_held() {
+            let (reap_tid, reap_name) = reap_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("RETIRED_RELEASE entry was not dropped by larp-reaper");
+            assert_ne!(
+                reap_tid, caller,
+                "RETIRED_RELEASE should offload to larp-reaper instead of dropping inline on the caller"
+            );
+            assert_eq!(reap_name.as_deref(), Some("larp-reaper"));
+        } else {
+            let (reap_tid, _) = reap_rx
+                .try_recv()
+                .expect("RETIRED_RELEASE must drop inline when LARP_OPT_RELEASE_HELD is off");
+            assert_eq!(reap_tid, caller);
+        }
+
+        assert!(later_rx.try_recv().is_err(), "later submission entry must remain queued");
+        assert_eq!(retired_waiting(), 1);
+    }
+
+    #[test]
+    fn retire_release_offloads_immediately_when_idle_and_waits_while_in_flight() {
+        let _lock = RETIRE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _state = SubmissionStateGuard::enter(300, 300);
+        let caller = std::thread::current().id();
+
+        let (idle_tx, idle_rx) = mpsc::channel();
+        retire_release(1024, DropThread(Some(idle_tx)));
+        assert_eq!(retired_waiting(), 0);
+        let (idle_tid, idle_name) = idle_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("idle retire_release entry was not dropped");
+        if crate::perf_flags::opt_release_held() {
+            assert_ne!(idle_tid, caller);
+            assert_eq!(idle_name.as_deref(), Some("larp-reaper"));
+        } else {
+            assert_eq!(idle_tid, caller);
+        }
+
+        STARTED.store(301, Ordering::SeqCst);
+        let (flight_tx, flight_rx) = mpsc::channel();
+        retire_release(1024, DropThread(Some(flight_tx)));
+        assert_eq!(retired_waiting(), 1);
+        assert!(flight_rx.try_recv().is_err());
+
+        FINISHED.store(301, Ordering::Release);
+        bury(301);
+        assert_eq!(retired_waiting(), 0);
+        let (flight_tid, flight_name) = flight_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("buried retire_release entry was not dropped");
+        if crate::perf_flags::opt_release_held() {
+            assert_ne!(flight_tid, caller);
+            assert_eq!(flight_name.as_deref(), Some("larp-reaper"));
+        } else {
+            assert_eq!(flight_tid, caller);
+        }
+    }
+
+    #[test]
+    fn drop_retired_and_release_respect_offload_policy() {
+        let _lock = RETIRE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let caller = std::thread::current().id();
+
+        let epoch_before = TARGET_VIEW_EPOCH.load(Ordering::Acquire);
+        drop_retired_with_policy(std::iter::empty(), true);
+        drop_retired_with_policy(std::iter::empty(), false);
+        drop_retired_release_with_policy(Vec::new(), true);
+        drop_retired_release_with_policy(Vec::new(), false);
+        assert_eq!(TARGET_VIEW_EPOCH.load(Ordering::Acquire), epoch_before);
+
+        let (inline_rel_tx, inline_rel_rx) = mpsc::channel();
+        let epoch_before = TARGET_VIEW_EPOCH.load(Ordering::Acquire);
+        drop_retired_release_with_policy(vec![(0, 64, Box::new(DropThread(Some(inline_rel_tx))))], false);
+        assert_eq!(inline_rel_rx.try_recv().expect("inline release drop").0, caller);
+        assert!(TARGET_VIEW_EPOCH.load(Ordering::Acquire) > epoch_before);
+
+        let (offload_rel_tx, offload_rel_rx) = mpsc::channel();
+        drop_retired_release_with_policy(vec![(0, 64, Box::new(DropThread(Some(offload_rel_tx))))], true);
+        let (offload_tid, offload_name) = offload_rel_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("offloaded release drop");
+        assert_ne!(offload_tid, caller);
+        assert_eq!(offload_name.as_deref(), Some("larp-reaper"));
+
+        let (sync_retired_tx, sync_retired_rx) = mpsc::channel();
+        let epoch_before = TARGET_VIEW_EPOCH.load(Ordering::Acquire);
+        drop_retired_with_policy([Retired(Box::new(DropThread(Some(sync_retired_tx))))], true);
+        assert_eq!(
+            sync_retired_rx
+                .try_recv()
+                .expect("non-resource Retired must drop synchronously even when offload is enabled")
+                .0,
+            caller
+        );
+        assert!(TARGET_VIEW_EPOCH.load(Ordering::Acquire) > epoch_before);
     }
 }

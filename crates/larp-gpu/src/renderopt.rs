@@ -1,18 +1,9 @@
+use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_BUFFER, ID3D12Resource};
-
-fn enabled(var: &str) -> bool {
-    // The other render options remain opt-in. They are independent of slot locking.
-    std::env::var(var).is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"))
-}
-
-pub(crate) fn release_held() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| enabled("LARP_OPT_RELEASE_HELD"))
-}
 
 // Streaming bursts can touch several thousand descriptors in one drain.
 // Allocate the padded locks directly on the heap (256 KiB at most).
@@ -161,15 +152,12 @@ pub(crate) struct Mirror {
 
 impl Mirror {
     pub(crate) fn new(words: usize, slots: usize) -> Option<Box<Self>> {
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        ENABLED
-            .get_or_init(|| enabled("LARP_OPT_VIEW_MIRROR"))
-            .then(|| {
-                Box::new(Self {
-                    strides: (0..words).map(|_| AtomicU32::new(0)).collect(),
-                    buffers: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-                })
+        crate::perf_flags::opt_view_mirror().then(|| {
+            Box::new(Self {
+                strides: (0..words).map(|_| AtomicU32::new(0)).collect(),
+                buffers: (0..slots.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             })
+        })
     }
 
     /// Only the slot's holder writes its word, both here and in the WC mapping.
@@ -201,11 +189,19 @@ const MOST_OBJECTS: usize = 16_384;
 const MOST_BYTES: u64 = 64 << 20;
 const SLICE: usize = 256;
 
+// Owned solely for its `Drop` implementation on the reaper thread.
+#[allow(dead_code)]
+enum ReapItem {
+    Resource(ID3D12Resource),
+    Release(Box<dyn Any + Send>),
+}
+
 struct Reaped {
-    resource: ID3D12Resource,
+    item: ReapItem,
     bytes: u64,
 }
-// SAFETY: D3D12 resources are free-threaded. The worker drops these references.
+// SAFETY: D3D12 resources are free-threaded and `Box<dyn Any + Send>` is `Send`.
+// The worker drops these references after their GPU submissions have completed.
 unsafe impl Send for Reaped {}
 
 struct Backlog {
@@ -214,11 +210,44 @@ struct Backlog {
     bytes: u64,
 }
 
-static BACKLOG: Mutex<Backlog> = Mutex::new(Backlog {
-    pending: VecDeque::new(),
-    objects: 0,
-    bytes: 0,
-});
+impl Backlog {
+    const fn new() -> Self {
+        Self {
+            pending: VecDeque::new(),
+            objects: 0,
+            bytes: 0,
+        }
+    }
+
+    /// Admits items that fit within `MOST_OBJECTS` and `MOST_BYTES`, returning
+    /// any overflow so the caller can drop it outside the backlog lock.
+    fn enqueue(&mut self, items: impl IntoIterator<Item = Reaped>) -> Vec<Reaped> {
+        let mut overflow = Vec::new();
+        for item in items {
+            if self.objects == MOST_OBJECTS || item.bytes > MOST_BYTES.saturating_sub(self.bytes) {
+                overflow.push(item);
+                continue;
+            }
+            self.objects += 1;
+            self.bytes += item.bytes;
+            self.pending.push_back(item);
+        }
+        overflow
+    }
+
+    fn take_slice(&mut self, out: &mut Vec<Reaped>) -> usize {
+        let count = self.pending.len().min(SLICE);
+        out.extend(self.pending.drain(..count));
+        count
+    }
+
+    fn finish_slice(&mut self, count: usize, bytes: u64) {
+        self.objects -= count;
+        self.bytes -= bytes;
+    }
+}
+
+static BACKLOG: Mutex<Backlog> = Mutex::new(Backlog::new());
 static WAKE: Condvar = Condvar::new();
 
 fn last_bytes(resource: &ID3D12Resource) -> u64 {
@@ -249,33 +278,25 @@ fn reaper() {
             while backlog.pending.is_empty() {
                 backlog = WAKE.wait(backlog).unwrap_or_else(|e| e.into_inner());
             }
-            let count = backlog.pending.len().min(SLICE);
-            slice.extend(backlog.pending.drain(..count));
+            backlog.take_slice(&mut slice);
         }
         let count = slice.len();
         let bytes: u64 = slice.iter().map(|r: &Reaped| r.bytes).sum();
         for item in slice.drain(..) {
-            drop(item.resource);
+            drop(item.item);
         }
         crate::host::invalidate_target_views();
         {
             let mut backlog = lock(&BACKLOG);
-            backlog.objects -= count;
-            backlog.bytes -= bytes;
+            backlog.finish_slice(count, bytes);
         }
         std::thread::yield_now();
     }
 }
 
-/// Drop fence-complete resources on the worker whenever its backlog has
-/// room. A full backlog or unavailable worker falls back to dropping here.
-pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
-    let mut resources = resources.into_iter().peekable();
-    if resources.peek().is_none() {
-        return;
-    }
+fn start_reaper() -> bool {
     static STARTED: OnceLock<bool> = OnceLock::new();
-    if !*STARTED.get_or_init(|| {
+    *STARTED.get_or_init(|| {
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(reaper)
@@ -283,30 +304,144 @@ pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
                 |e| tracing::warn!(error = %e, "could not start the D3D12 resource reaper"),
             )
             .is_ok()
-    }) {
+    })
+}
+
+fn enqueue_reaped(items: impl IntoIterator<Item = Reaped>) {
+    let mut items = items.into_iter().peekable();
+    if items.peek().is_none() {
         return;
     }
-    let items: Vec<_> = resources
-        .map(|resource| Reaped {
-            bytes: last_bytes(&resource),
-            resource,
-        })
-        .collect();
-    let mut overflow = Vec::new();
-    let mut backlog = lock(&BACKLOG);
-    for item in items {
-        if backlog.objects == MOST_OBJECTS || item.bytes > MOST_BYTES - backlog.bytes {
-            overflow.push(item);
-            continue;
-        }
-        backlog.objects += 1;
-        backlog.bytes += item.bytes;
-        backlog.pending.push_back(item);
+    if !start_reaper() {
+        items.for_each(drop);
+        crate::host::invalidate_target_views();
+        return;
     }
-    let wake = !backlog.pending.is_empty();
-    drop(backlog);
+    let items: Vec<_> = items.collect();
+    let (wake, overflow) = {
+        let mut backlog = lock(&BACKLOG);
+        let overflow = backlog.enqueue(items);
+        (!backlog.pending.is_empty(), overflow)
+    };
     if wake {
         WAKE.notify_one();
     }
-    drop(overflow);
+    if !overflow.is_empty() {
+        drop(overflow);
+        crate::host::invalidate_target_views();
+    }
+}
+
+/// Drop fence-complete D3D12 resources on the bounded `larp-reaper` worker
+/// whenever its backlog has room. A full backlog or unavailable worker falls
+/// back to dropping inline here.
+pub(crate) fn reap(resources: impl IntoIterator<Item = ID3D12Resource>) {
+    enqueue_reaped(resources.into_iter().map(|resource| Reaped {
+        bytes: last_bytes(&resource),
+        item: ReapItem::Resource(resource),
+    }));
+}
+
+/// Drop fence-complete release-only objects (upload buffers, shadows, staged
+/// view resources, heaps) on the bounded `larp-reaper` worker whenever its
+/// backlog has room, falling back to dropping inline here.
+pub(crate) fn reap_release(items: impl IntoIterator<Item = (usize, Box<dyn Any + Send>)>) {
+    enqueue_reaped(items.into_iter().map(|(bytes, object)| Reaped {
+        bytes: bytes as u64,
+        item: ReapItem::Release(object),
+    }));
+}
+
+#[cfg(test)]
+mod reaper_tests {
+    use std::any::Any;
+    use std::sync::mpsc;
+    use std::thread::ThreadId;
+    use std::time::Duration;
+
+    use super::{Backlog, MOST_BYTES, MOST_OBJECTS, Mirror, ReapItem, Reaped, SLICE, reap_release};
+
+    struct DropThread(Option<mpsc::Sender<(ThreadId, Option<String>)>>);
+
+    impl Drop for DropThread {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let current = std::thread::current();
+                let _ = tx.send((current.id(), current.name().map(str::to_owned)));
+            }
+        }
+    }
+
+    fn release_item(bytes: u64) -> Reaped {
+        Reaped {
+            item: ReapItem::Release(Box::new(())),
+            bytes,
+        }
+    }
+
+    #[test]
+    fn mirror_uses_perf_flags_default_on() {
+        assert_eq!(Mirror::new(4, 64).is_some(), crate::perf_flags::opt_view_mirror());
+    }
+
+    #[test]
+    fn backlog_enforces_byte_and_object_caps_and_returns_overflow() {
+        let mut backlog = Backlog::new();
+        let half = MOST_BYTES / 2;
+        let overflow = backlog.enqueue([
+            release_item(half),
+            release_item(half + 1),
+            release_item(half),
+            release_item(1),
+        ]);
+        assert_eq!(backlog.objects, 2);
+        assert_eq!(backlog.bytes, MOST_BYTES);
+        assert_eq!(overflow.len(), 2);
+
+        let mut slice = Vec::new();
+        let taken = backlog.take_slice(&mut slice);
+        assert_eq!(taken, 2);
+        let bytes: u64 = slice.iter().map(|r| r.bytes).sum();
+        backlog.finish_slice(taken, bytes);
+        assert_eq!(backlog.objects, 0);
+        assert_eq!(backlog.bytes, 0);
+
+        let overflow = backlog.enqueue((0..=MOST_OBJECTS).map(|_| release_item(0)));
+        assert_eq!(backlog.objects, MOST_OBJECTS);
+        assert_eq!(overflow.len(), 1);
+
+        slice.clear();
+        assert_eq!(backlog.take_slice(&mut slice), SLICE);
+        backlog.finish_slice(SLICE, 0);
+        assert_eq!(backlog.objects, MOST_OBJECTS - SLICE);
+    }
+
+    #[test]
+    fn reap_release_drops_on_background_reaper_thread() {
+        let caller = std::thread::current().id();
+        let (tx, rx) = mpsc::channel();
+        reap_release(std::iter::once((
+            1024,
+            Box::new(DropThread(Some(tx))) as Box<dyn Any + Send>,
+        )));
+        let (dropped_on, name) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("larp-reaper did not drop enqueued release item");
+        assert_ne!(dropped_on, caller, "expected background drop on larp-reaper");
+        assert_eq!(name.as_deref(), Some("larp-reaper"));
+    }
+
+    #[test]
+    fn reap_release_oversized_item_drops_inline_on_caller_thread() {
+        let caller = std::thread::current().id();
+        let (tx, rx) = mpsc::channel();
+        reap_release(std::iter::once((
+            (MOST_BYTES as usize).saturating_add(1),
+            Box::new(DropThread(Some(tx))) as Box<dyn Any + Send>,
+        )));
+        let (dropped_on, _) = rx
+            .try_recv()
+            .expect("oversized item should drop synchronously on caller thread");
+        assert_eq!(dropped_on, caller);
+    }
 }
