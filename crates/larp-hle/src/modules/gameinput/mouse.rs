@@ -2137,7 +2137,8 @@ struct MapRoute {
     to_map: bool,
 }
 
-/// [`MapRoute`] of `message` while the map is open. With
+/// [`MapRoute`] of `message` while the map is open (the mouse is let go only
+/// for mouse messages, and for raw input). With
 /// `LARP_MAP_MOUSE=wheel` (`wheel_only`) the mouse is never let go and the
 /// map gets the wheel alone: moves, raw input and the buttons stay on the
 /// captured path, as in play.
@@ -2162,7 +2163,14 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
             | wm::WM_XBUTTONDOWN
             | wm::WM_MOUSEWHEEL
     );
-    MapRoute { let_go: true, to_map }
+    // Only physical mouse activity lets go of the capture: any other window
+    // message leaves a pad-driven map alone, so opening the map with a pad
+    // never pops the OS cursor. Touching the mouse still takes over at once
+    // (raw input lets go; the next move or click drives the map).
+    MapRoute {
+        let_go: to_map || message == wm::WM_INPUT,
+        to_map,
+    }
 }
 
 #[cfg(windows)]
@@ -3391,22 +3399,37 @@ mod tests {
         // `LARP_MAP_MOUSE=wheel`: the wheel goes to the map and only there
         // (the play handling, which makes D-pad presses of it, never sees it).
         assert_eq!(map_route(true, wm::WM_MOUSEWHEEL), MapRoute { let_go: false, to_map: true });
-        // Moves, raw input, the buttons and the focus stay on the captured
-        // path, as in play. The mouse is never let go, so nothing is taken
-        // back when the map closes.
+        // Moves, raw input, the buttons, the focus and other window messages
+        // stay on the captured path, as in play. The mouse is never let go, so
+        // nothing is taken back when the map closes.
+        let non_mouse = [
+            wm::WM_KEYDOWN,
+            wm::WM_PAINT,
+            wm::WM_TIMER,
+            wm::WM_SIZE,
+            wm::WM_KILLFOCUS,
+            wm::WM_SETCURSOR,
+            wm::WM_NCHITTEST,
+            wm::WM_XBUTTONUP,
+        ];
         for m in [wm::WM_MOUSEMOVE, wm::WM_INPUT, wm::WM_KILLFOCUS, wm::WM_SETFOCUS, wm::WM_ACTIVATE]
             .into_iter()
             .chain(buttons)
+            .chain(non_mouse)
         {
             assert_eq!(map_route(true, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
         }
-        // The full map mouse, as before: let go, and the map takes the moves,
-        // the buttons (not an X button's up) and the wheel.
+        // The full map mouse: the map takes the moves, the buttons (not an X
+        // button's up) and the wheel, and only physical mouse activity lets go
+        // of the capture, so other window messages leave a pad-opened map alone.
         for m in [wm::WM_MOUSEMOVE, wm::WM_MOUSEWHEEL].into_iter().chain(buttons) {
             let to_map = m != wm::WM_XBUTTONUP;
-            assert_eq!(map_route(false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
+            assert_eq!(map_route(false, m), MapRoute { let_go: to_map, to_map }, "message {m:#x}");
         }
         assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
+        for m in non_mouse {
+            assert_eq!(map_route(false, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
+        }
     }
 
     #[test]

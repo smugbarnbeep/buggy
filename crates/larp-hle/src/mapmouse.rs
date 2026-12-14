@@ -800,11 +800,15 @@ impl Ui {
     }
 
     /// Follows the map opening and closing; true while it is open.
+    /// A newly opened map starts without a mouse cursor: only fresh mouse
+    /// movement on it shows one, so a pad-opened map never inherits a stale
+    /// position from the last mouse session.
     fn sync(&mut self, on_map: bool) -> bool {
         if on_map != self.on_map {
             *self = Self::new();
             self.on_map = on_map;
             if on_map {
+                CURSOR_ACTIVE.store(false, Ordering::Relaxed);
                 // SAFETY: plain key state queries.
                 let down = |vk: u16| unsafe {
                     windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(vk)) < 0
@@ -1277,6 +1281,32 @@ mod tests {
             dragged: false,
         });
         assert_eq!(ui.moved(hi, hi, [1.0, 1.0]), Some((hi - lo, hi - lo, [0.0, 0.0])));
+    }
+
+    #[test]
+    fn opening_the_map_starts_without_a_stale_mouse_cursor() {
+        struct RestoreCursorActive(bool);
+        impl Drop for RestoreCursorActive {
+            fn drop(&mut self) {
+                CURSOR_ACTIVE.store(self.0, Ordering::Relaxed);
+            }
+        }
+        let _restore = RestoreCursorActive(CURSOR_ACTIVE.swap(true, Ordering::Relaxed));
+
+        let mut ui = Ui::new();
+        assert!(ui.sync(true));
+        assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
+
+        // Fresh mouse activity while the map stays open survives later polls.
+        CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(ui.sync(true));
+        assert!(CURSOR_ACTIVE.load(Ordering::Relaxed));
+
+        // Closing and opening it again clears a stale cursor again.
+        assert!(!ui.sync(false));
+        CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(ui.sync(true));
+        assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
     }
 
     #[test]
