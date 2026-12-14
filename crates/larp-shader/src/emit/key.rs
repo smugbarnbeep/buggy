@@ -57,6 +57,9 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("native_half_ops", 1),
     ("native_min_max", 1),
     ("rdna4", 1),
+    // AMD: f16 add, subtract, multiply and FMA with a constant zero operand kept IEEE
+    // (`lower::Lower::zero_fold_guard`, issue 1205).
+    ("amd_signed_zero", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -78,6 +81,7 @@ fn takes(name: &str) -> bool {
         "native_half_ops" => super::half_convert::native_ops(),
         "native_min_max" => super::half_convert::native_min_max(),
         "rdna4" => lower::host_is_rdna4(),
+        "amd_signed_zero" => lower::host_is_amd(),
         _ => true,
     }
 }

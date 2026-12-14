@@ -13126,6 +13126,12 @@ impl<'a> Lower<'a> {
     /// op_sel (or an SDWA word select) picks the high half; inline float
     /// constants are f16 values here.
     fn half_src(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        Ok(self.half_src_known(inst, k)?.0)
+    }
+
+    /// [`Self::half_src`], and the source's 16 bits when they are a constant in the DXIL (an
+    /// inline or literal operand, or a register that holds one), modifiers not applied.
+    fn half_src_known(&mut self, inst: &Inst, k: usize) -> Result<(V, Option<u16>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -13143,6 +13149,7 @@ impl<'a> Lower<'a> {
             Some(x) if k == 0 => x,
             _ => self.f16_operand(inst, &op)?,
         };
+        let known = self.known_bits(x).map(|b| (b >> if high { 16 } else { 0 }) as u16);
         let c = self.cur;
         let x = if high {
             let k16 = self.s.m.i32(16);
@@ -13151,15 +13158,41 @@ impl<'a> Lower<'a> {
             x
         };
         let m = self.s.m.i32(0xFFFF);
-        Ok(self.s.m.bin(c, Bin::And, x, m))
+        Ok((self.s.m.bin(c, Bin::And, x, m), known))
+    }
+
+    /// The bits of `x` when it is a constant in the DXIL.
+    fn known_bits(&self, x: V) -> Option<u32> {
+        (self.s.m.int_value(x).map(|b| b as u32)).or_else(|| self.s.m.float_value(x).map(f32::to_bits))
+    }
+
+    /// Constant f16 bits of source `k` with its abs and neg modifiers, as
+    /// [`Self::half_hsrc`] and [`Self::half_fsrc`] apply them.
+    fn half_modified(inst: &Inst, k: usize, known: Option<u16>) -> Option<u16> {
+        let Fields::Valu(v) = &inst.fields else {
+            return None;
+        };
+        let mut h = known?;
+        if v.abs >> k & 1 != 0 {
+            h &= 0x7FFF;
+        }
+        if v.neg >> k & 1 != 0 {
+            h ^= 0x8000;
+        }
+        Some(h)
     }
 
     /// An f16 source as an f32 (exact), with its abs/neg modifiers.
     fn half_fsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        Ok(self.half_fsrc_known(inst, k)?.0)
+    }
+
+    /// [`Self::half_fsrc`], and the source's f16 bits (modifiers applied) when they are a constant.
+    fn half_fsrc_known(&mut self, inst: &Inst, k: usize) -> Result<(V, Option<u16>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let h = self.half_src(inst, k)?;
+        let (h, known) = self.half_src_known(inst, k)?;
         let f32t = self.s.t.f32;
         let mut f = self
             .s
@@ -13171,7 +13204,7 @@ impl<'a> Lower<'a> {
             let z = self.s.m.f32(0x8000_0000);
             f = self.s.m.bin(self.cur, Bin::Sub, z, f);
         }
-        Ok(f)
+        Ok((f, Self::half_modified(inst, k, known)))
     }
 
     /// Reinterprets the low 16 bits of an `i32` as a native DXIL `half`.
@@ -13194,11 +13227,16 @@ impl<'a> Lower<'a> {
 
     /// An f16 source as a native DXIL `half`, with its abs/neg modifiers applied on bits.
     fn half_hsrc(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        Ok(self.half_hsrc_known(inst, k)?.0)
+    }
+
+    /// [`Self::half_hsrc`], and the source's f16 bits (modifiers applied) when they are a constant.
+    fn half_hsrc_known(&mut self, inst: &Inst, k: usize) -> Result<(V, Option<u16>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
         let c = self.cur;
-        let mut h = self.half_src(inst, k)?;
+        let (mut h, known) = self.half_src_known(inst, k)?;
         if v.abs >> k & 1 != 0 {
             let mask = self.s.m.i32(0x7FFF);
             h = self.s.m.bin(c, Bin::And, h, mask);
@@ -13207,7 +13245,7 @@ impl<'a> Lower<'a> {
             let sign = self.s.m.i32(0x8000);
             h = self.s.m.bin(c, Bin::Xor, h, sign);
         }
-        Ok(self.as_half(h))
+        Ok((self.as_half(h), Self::half_modified(inst, k, known)))
     }
 
     fn unary_f16(&mut self, op: u32, a: V) -> V {
@@ -13218,6 +13256,98 @@ impl<'a> Lower<'a> {
     fn binary_f16(&mut self, op: u32, a: V, b: V) -> V {
         let half = self.s.m.half();
         self.s.op(self.cur, "binary.f16", Attr::ReadNone, half, op, &[a, b])
+    }
+
+    /// AMD's shader compiler folds an add, subtract, multiply or FMA with a constant zero
+    /// operand as if the sign of zero and NaN did not matter, though the DXIL asks for no
+    /// fast math (issue 1205, RDNA 4: `fma(a, b, +0)` gives `a*b`'s -0, `x * ±0` a zero of
+    /// the constant's sign, `+0 + x` and `+0 - x` a -0, `fma(a, ±0, c)` just `c`, even for an
+    /// infinite `a`); with the zero arriving at run time the same operations are exact, and
+    /// WARP is exact either way. Gives the IEEE result of `r`, the 16-bit instruction `name`
+    /// of `xs` (`half` values, or f32 ones; minuend first for a difference), `known` saying
+    /// which of them are a constant (f16 bits, modifiers applied): a few integer operations,
+    /// only where a zero is a constant and only on AMD hosts.
+    fn zero_fold_guard(&mut self, name: &str, r: V, xs: &[V], known: &[Option<u16>], half: bool) -> V {
+        if !host_is_amd() {
+            return r;
+        }
+        let (sign, abs, inf, nan) = if half {
+            (0x8000u32, 0x7FFFu32, 0x7C00u32, 0x7E00u32)
+        } else {
+            (0x8000_0000, 0x7FFF_FFFF, 0x7F80_0000, 0x7FC0_0000)
+        };
+        let zero = |i: usize| known.get(i).copied().flatten().filter(|h| h & 0x7FFF == 0);
+        let pos = |i: usize| zero(i) == Some(0);
+        let neg = |i: usize| zero(i) == Some(0x8000);
+        let bits = |l: &mut Self, v: V| if half { l.from_half(v) } else { l.as_int(v) };
+        let back = |l: &mut Self, b: V| if half { l.as_half(b) } else { l.as_float(b) };
+        let c = self.cur;
+        // Compares `xb`'s magnitude with `k`.
+        let mag = |l: &mut Self, xb: V, p: u8, k: u32| {
+            let m = l.s.m.i32(abs);
+            let a = l.s.m.bin(c, Bin::And, xb, m);
+            let k = l.s.m.i32(k);
+            l.s.m.cmp(c, p, a, k)
+        };
+        // A sum with a +0 addend is never -0 (rounding to nearest).
+        let no_negative_zero = |l: &mut Self, r: V| {
+            let rb = bits(l, r);
+            let (s, z) = (l.s.m.i32(sign), l.s.m.i32(0));
+            let is = l.s.m.cmp(c, pred::EQ, rb, s);
+            let b = l.s.m.select(c, is, z, rb);
+            back(l, b)
+        };
+        // For a constant zero factor `k` and the other factor `x`: whether `x` is infinite or
+        // NaN, and the product's sign as a zero.
+        let zero_product = |l: &mut Self, k: u16, x: V| {
+            let xb = bits(l, x);
+            let special = mag(l, xb, pred::IUGE, inf);
+            let ks = l.s.m.i32(if k & 0x8000 != 0 { sign } else { 0 });
+            let s = l.s.m.i32(sign);
+            let t = l.s.m.bin(c, Bin::Xor, xb, ks);
+            (special, l.s.m.bin(c, Bin::And, t, s))
+        };
+        let factor = zero(0).map(|k| (k, 1)).or_else(|| zero(1).map(|k| (k, 0)));
+        let fma = matches!(name, "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16");
+        match (name, factor) {
+            ("v_add_f16", _) if pos(0) || pos(1) => no_negative_zero(self, r),
+            ("v_sub_f16" | "v_subrev_f16", _) if pos(0) || neg(1) => no_negative_zero(self, r),
+            ("v_mul_f16", Some((k, i))) => {
+                let (special, p) = zero_product(self, k, xs[i]);
+                let n = self.s.m.i32(nan);
+                let b = self.s.m.select(c, special, n, p);
+                back(self, b)
+            }
+            (_, Some((k, i))) if fma => {
+                // ±0 * x + c: NaN for an infinite or NaN x; else c, unless c is a zero too,
+                // when it is the sum of two zeros (-0 only for two -0); a NaN c is `r` already.
+                let (special, p) = zero_product(self, k, xs[i]);
+                let cb = bits(self, xs[2]);
+                let c_zero = mag(self, cb, pred::EQ, 0);
+                let sum = self.s.m.bin(c, Bin::And, p, cb);
+                let rb = bits(self, r);
+                let t = self.s.m.select(c, c_zero, sum, rb);
+                let n = self.s.m.i32(nan);
+                let b = self.s.m.select(c, special, n, t);
+                back(self, b)
+            }
+            _ if fma && pos(2) => {
+                // a * b + +0 is -0 only for a nonzero product that rounds to -0.
+                let rb = bits(self, r);
+                let s = self.s.m.i32(sign);
+                let is = self.s.m.cmp(c, pred::EQ, rb, s);
+                let ab = bits(self, xs[0]);
+                let bb = bits(self, xs[1]);
+                let a_zero = mag(self, ab, pred::EQ, 0);
+                let b_zero = mag(self, bb, pred::EQ, 0);
+                let either = self.s.m.bin(c, Bin::Or, a_zero, b_zero);
+                let fix = self.s.m.bin(c, Bin::And, is, either);
+                let z = self.s.m.i32(0);
+                let b = self.s.m.select(c, fix, z, rb);
+                back(self, b)
+            }
+            _ => r,
+        }
     }
 
     fn fmad_f16(&mut self, a: V, b: V, acc: V) -> V {
@@ -13381,7 +13511,7 @@ impl<'a> Lower<'a> {
             let use_native = native_f16
                 && (host_is_amd() || !matches!(name, "v_max_f16" | "v_min_f16"));
             if use_native {
-                let (a, b) = (self.half_hsrc(inst, 0)?, self.half_hsrc(inst, 1)?);
+                let ((a, ka), (b, kb)) = (self.half_hsrc_known(inst, 0)?, self.half_hsrc_known(inst, 1)?);
                 let mut r = match name {
                     "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
                     "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
@@ -13390,13 +13520,18 @@ impl<'a> Lower<'a> {
                     "v_max_f16" => self.binary_f16(35, a, b),
                     _ => self.binary_f16(36, a, b),
                 };
+                r = if name == "v_subrev_f16" {
+                    self.zero_fold_guard(name, r, &[b, a], &[kb, ka], true)
+                } else {
+                    self.zero_fold_guard(name, r, &[a, b], &[ka, kb], true)
+                };
                 if v.clamp {
                     r = self.unary_f16(7, r);
                 }
                 let bits = self.from_half(r);
                 return self.write_half(inst, bits, guard);
             }
-            let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
+            let ((a, ka), (b, kb)) = (self.half_fsrc_known(inst, 0)?, self.half_fsrc_known(inst, 1)?);
             let r = match name {
                 "v_add_f16" => self.s.m.bin(c, Bin::Add, a, b),
                 "v_sub_f16" => self.s.m.bin(c, Bin::Sub, a, b),
@@ -13405,31 +13540,39 @@ impl<'a> Lower<'a> {
                 "v_max_f16" => self.max_min(true, a, b),
                 _ => self.max_min(false, a, b),
             };
+            let r = if name == "v_subrev_f16" {
+                self.zero_fold_guard(name, r, &[b, a], &[kb, ka], false)
+            } else {
+                self.zero_fold_guard(name, r, &[a, b], &[ka, kb], false)
+            };
             return float_result(self, r);
         }
         if float3.contains(&name) {
             let use_native = native_f16
                 && (host_is_amd() || !matches!(name, "v_max3_f16" | "v_min3_f16" | "v_med3_f16"));
             if use_native {
-                let (a, b) = (self.half_hsrc(inst, 0)?, self.half_hsrc(inst, 1)?);
-                let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
+                let ((a, ka), (b, kb)) = (self.half_hsrc_known(inst, 0)?, self.half_hsrc_known(inst, 1)?);
+                let (acc, kc) = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
                     let Some(Operand::Vector { reg, .. }) = v.dst else {
                         return Err("an accumulator");
                     };
                     let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
-                    let x = if v.opsel >> 3 & 1 != 0 {
+                    let high = v.opsel >> 3 & 1 != 0;
+                    let known = self.known_bits(x).map(|b| (b >> if high { 16 } else { 0 }) as u16);
+                    let x = if high {
                         let k16 = self.s.m.i32(16);
                         self.s.m.bin(c, Bin::LShr, x, k16)
                     } else {
                         x
                     };
-                    self.as_half(x)
+                    (self.as_half(x), known)
                 } else {
-                    self.half_hsrc(inst, 2)?
+                    self.half_hsrc_known(inst, 2)?
                 };
                 let mut r = match name {
                     "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => {
-                        self.fmad_f16(a, b, acc)
+                        let r = self.fmad_f16(a, b, acc);
+                        self.zero_fold_guard(name, r, &[a, b, acc], &[ka, kb, kc], true)
                     }
                     "v_max3_f16" => {
                         let t = self.binary_f16(35, a, b);
@@ -13452,14 +13595,16 @@ impl<'a> Lower<'a> {
                 let bits = self.from_half(r);
                 return self.write_half(inst, bits, guard);
             }
-            let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
-            let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
+            let ((a, ka), (b, kb)) = (self.half_fsrc_known(inst, 0)?, self.half_fsrc_known(inst, 1)?);
+            let (acc, kc) = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
                 // The accumulator is the destination's half that is written.
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("an accumulator");
                 };
                 let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
-                let x = if v.opsel >> 3 & 1 != 0 {
+                let high = v.opsel >> 3 & 1 != 0;
+                let known = self.known_bits(x).map(|b| (b >> if high { 16 } else { 0 }) as u16);
+                let x = if high {
                     let k16 = self.s.m.i32(16);
                     self.s.m.bin(c, Bin::LShr, x, k16)
                 } else {
@@ -13467,15 +13612,18 @@ impl<'a> Lower<'a> {
                 };
                 let m = self.s.m.i32(0xFFFF);
                 let x = self.s.m.bin(c, Bin::And, x, m);
-                self.s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
+                let f = self.s.op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                (f, known)
             } else {
-                self.half_fsrc(inst, 2)?
+                self.half_fsrc_known(inst, 2)?
             };
             let r = match name {
                 // shortcut: fused f16 multiply-adds as FMad in f32 (the
                 // product is exact; the sum rounds twice).
-                "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => self.fmad(a, b, acc),
+                "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16" => {
+                    let r = self.fmad(a, b, acc);
+                    self.zero_fold_guard(name, r, &[a, b, acc], &[ka, kb, kc], false)
+                }
                 "v_max3_f16" => {
                     let t = self.max_min(true, a, b);
                     self.max_min(true, t, acc)
@@ -13694,7 +13842,8 @@ impl<'a> Lower<'a> {
     /// 16 bits: op_sel picks the half the low result reads, op_sel_hi the
     /// half the high result reads. Packed integer instructions see the f32
     /// bits of an inline float constant.
-    fn packed_src(&mut self, inst: &Inst, k: usize, high: bool, float: bool) -> Result<V, Why> {
+    /// Also the half's 16 bits when they are a constant in the DXIL (no modifiers applied).
+    fn packed_src(&mut self, inst: &Inst, k: usize, high: bool, float: bool) -> Result<(V, Option<u16>), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -13705,6 +13854,7 @@ impl<'a> Lower<'a> {
         } else {
             self.operand(inst, &op)?
         };
+        let known = self.known_bits(x).map(|b| (b >> if sel { 16 } else { 0 }) as u16);
         let c = self.cur;
         let x = if sel {
             let k16 = self.s.m.i32(16);
@@ -13713,7 +13863,7 @@ impl<'a> Lower<'a> {
             x
         };
         let m = self.s.m.i32(0xFFFF);
-        Ok(self.s.m.bin(c, Bin::And, x, m))
+        Ok((self.s.m.bin(c, Bin::And, x, m), known))
     }
 
     /// Packed 16-bit operations (`v_pk_*`): each half computed as the
@@ -13742,8 +13892,11 @@ impl<'a> Lower<'a> {
         let mut halves = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();
+            let mut known = Vec::new();
             for k in 0..n {
-                let mut h = self.packed_src(inst, k, high, float)?;
+                let (mut h, kh) = self.packed_src(inst, k, high, float)?;
+                let neg = (if high { v.neg_hi } else { v.neg }) >> k & 1 != 0;
+                known.push(kh.map(|b| if neg { b ^ 0x8000 } else { b }));
                 if native_f16 {
                     let neg = if high { v.neg_hi } else { v.neg };
                     if neg >> k & 1 != 0 {
@@ -13773,6 +13926,8 @@ impl<'a> Lower<'a> {
                     "max_f16" => self.binary_f16(35, xs[0], xs[1]),
                     _ => self.fmad_f16(xs[0], xs[1], xs[2]),
                 };
+                // The 16-bit instruction's name: the guard's cases.
+                h = self.zero_fold_guard(&format!("v_{op}"), h, &xs, &known, true);
                 if v.clamp {
                     h = self.unary_f16(7, h);
                 }
@@ -13786,6 +13941,7 @@ impl<'a> Lower<'a> {
                     // shortcut: FMad in f32, as v_fma_f16.
                     _ => self.fmad(xs[0], xs[1], xs[2]),
                 };
+                f = self.zero_fold_guard(&format!("v_{op}"), f, &xs, &known, false);
                 if v.clamp {
                     f = self.unary(7, f);
                 }
@@ -17890,7 +18046,7 @@ mod color_output_tests {
 }
 
 #[cfg(test)]
-mod int_image_load_tests {
+pub(in crate::emit) mod int_image_load_tests {
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -18059,7 +18215,7 @@ mod int_image_load_tests {
 
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
     /// produced by `emit::bitcode::Module` (unabbreviated LLVM 3.7 records).
-    fn dxil_names(dxil: &[u8]) -> Vec<String> {
+    pub(in crate::emit) fn dxil_names(dxil: &[u8]) -> Vec<String> {
         // Bitcode begins at the `BC\xc0\xde` magic inside the DXIL part.
         let start = dxil
             .windows(4)

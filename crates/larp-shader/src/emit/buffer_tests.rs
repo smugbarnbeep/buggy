@@ -1639,4 +1639,363 @@ pub(super) mod gpu {
         }
         assert!(ran > 0, "expected at least one D3D12 backend (hardware or WARP)");
     }
+
+    // ---- Constant-zero folds of 16-bit ALU (issue 1205, `Lower::zero_fold_guard`) ----
+
+    /// VOP2 `op vdst, src0, vsrc1` (src0 255: a literal follows).
+    const fn vop2(op: u8, vdst: u8, src0: u16, vsrc1: u8) -> u32 {
+        (op as u32 & 0x3F) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    /// VOP3 `op vdst, src0, src1, src2` with source `neg` bits.
+    const fn vop3_neg(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16, neg: u8) -> [u32; 2] {
+        [
+            0x35 << 26 | (op as u32 & 0x3FF) << 16 | vdst as u32,
+            (neg as u32 & 7) << 29 | (src0 as u32 & 0x1FF) | (src1 as u32 & 0x1FF) << 9 | (src2 as u32 & 0x1FF) << 18,
+        ]
+    }
+
+    /// VOP3P `op vdst, src0, src1, src2` (packed; op_sel and op_sel_hi 0: both halves read the
+    /// low halves, and the low half of `vdst` is the result read).
+    const fn vop3p(op: u8, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            0x198 << 23 | (op as u32 & 0x7F) << 16 | vdst as u32,
+            (src0 as u32 & 0x1FF) | (src1 as u32 & 0x1FF) << 9 | (src2 as u32 & 0x1FF) << 18,
+        ]
+    }
+
+    /// f16 bits as an f64 (exact).
+    fn h2f(h: u16) -> f64 {
+        let (e, m) = (i32::from(h >> 10 & 0x1F), f64::from(h & 0x3FF));
+        let v = match e {
+            0 => m * 2f64.powi(-24),
+            31 if m == 0.0 => f64::INFINITY,
+            31 => f64::NAN,
+            _ => (1024.0 + m) * 2f64.powi(e - 25),
+        };
+        if h & 0x8000 != 0 { -v } else { v }
+    }
+
+    /// An f64 to f16 bits, round to nearest even; the sign of zero kept.
+    fn f2h(x: f64) -> u16 {
+        if x.is_nan() {
+            return 0x7E00;
+        }
+        let sign = if x.is_sign_negative() { 0x8000 } else { 0 };
+        let a = x.abs();
+        if a == 0.0 {
+            return sign;
+        }
+        if a.is_infinite() {
+            return sign | 0x7C00;
+        }
+        let e = (a.to_bits() >> 52 & 0x7FF) as i32 - 1023;
+        let q = e.max(-14) - 10; // the quantum's exponent
+        let v = (a * 2f64.powi(-q)).round_ties_even() * 2f64.powi(q);
+        if v == 0.0 {
+            return sign;
+        }
+        if v >= 65536.0 {
+            return sign | 0x7C00;
+        }
+        let e = (v.to_bits() >> 52 & 0x7FF) as i32 - 1023;
+        if e < -14 {
+            return sign | (v * 2f64.powi(24)) as u16;
+        }
+        sign | ((e + 15) as u16) << 10 | ((v * 2f64.powi(10 - e)) as u16 - 1024)
+    }
+
+    #[test]
+    fn signed_zero_reference_is_ieee() {
+        for h in (0u16..=0xFFFF).filter(|h| h & 0x7FFF <= 0x7C00) {
+            assert_eq!(f2h(h2f(h)), h, "{h:#06x}");
+        }
+        assert_eq!(f2h(h2f(0x0001) * h2f(0x8001)), 0x8000);
+        assert_eq!(f2h(65520.0), 0x7C00);
+        assert_eq!(f2h(65519.0), 0x7BFF);
+    }
+
+    /// Restores the native half switches when dropped.
+    struct NativeHalf {
+        native: bool,
+        ops: bool,
+        min_max: bool,
+        amd: Option<bool>,
+    }
+
+    impl NativeHalf {
+        /// The switches as the game sets them on an RX 9060 XT
+        /// (`native_half=false native_half_ops=true native_min_max=true`, AMD host), or
+        /// native half ALU off (`ops` false: the f32 fallback).
+        fn set(ops: bool) -> Self {
+            use super::super::half_convert as hc;
+            let was = NativeHalf {
+                native: hc::native(),
+                ops: hc::native_ops(),
+                min_max: hc::native_min_max(),
+                amd: lower::TEST_HOST_AMD.replace(Some(true)),
+            };
+            hc::set_native(false);
+            hc::set_native_ops(ops);
+            hc::set_native_min_max(true);
+            was
+        }
+    }
+
+    impl Drop for NativeHalf {
+        fn drop(&mut self) {
+            use super::super::half_convert as hc;
+            hc::set_native(self.native);
+            hc::set_native_ops(self.ops);
+            hc::set_native_min_max(self.min_max);
+            lower::TEST_HOST_AMD.set(self.amd);
+        }
+    }
+
+    /// One program: a GFX10 body leaving its f16 result in `v0.lo`, the (v1, v2, v3) inputs
+    /// of its cases, and the IEEE result in f64 of those inputs.
+    struct SzProgram {
+        name: &'static str,
+        words: Vec<u32>,
+        fma: bool,
+        cases: Vec<[u16; 3]>,
+        ieee: fn(f64, f64, f64) -> f64,
+    }
+
+    fn sz_programs() -> Vec<SzProgram> {
+        use std::hint::black_box as k;
+        let neg_zero_product = vec![
+            [0x8000, 0x3C00, 0], // -0 * 1
+            [0x3C00, 0x8000, 0], // 1 * -0
+            [0xBC00, 0x0000, 0], // -1 * +0
+            [0x0000, 0xBC00, 0], // +0 * -1
+            [0x8000, 0x8000, 0], // -0 * -0 (+0 product)
+            [0x0001, 0x8001, 0], // 2^-24 * -2^-24 rounds to -0 (exact result nonzero)
+            [0x3C00, 0xBC00, 0], // 1 * -1 (control: -1)
+            [0x7C00, 0x0000, 0], // inf * 0 (NaN)
+        ];
+        let x_cases = |xs: &[u16]| xs.iter().map(|&x| [x, 0, 0]).collect::<Vec<_>>();
+        let xy_cases = |xy: &[(u16, u16)]| xy.iter().map(|&(x, y)| [x, y, 0]).collect::<Vec<_>>();
+        let pm = [(0x8000, 0x0000), (0xBC00, 0x0000), (0x3C00, 0x0000), (0x8000, 0x8000), (0xBC00, 0x8000), (0x3C00, 0x8000)];
+        vec![
+            SzProgram {
+                name: "v_fma_f16 v0, v1, v2, 0 (inline +0 addend)",
+                words: vop3_neg(0x34B, 0, vgpr(1), vgpr(2), 128, 0).to_vec(),
+                fma: true,
+                cases: neg_zero_product.clone(),
+                ieee: |a, b, _| a.mul_add(b, k(0.0)),
+            },
+            SzProgram {
+                name: "v_fma_f16 v0, v1, v2, v3 (runtime v3 = +0, control)",
+                words: vop3_neg(0x34B, 0, vgpr(1), vgpr(2), vgpr(3), 0).to_vec(),
+                fma: true,
+                cases: neg_zero_product.clone(),
+                ieee: |a, b, c| a.mul_add(b, c),
+            },
+            SzProgram {
+                name: "v_mov_b32 v3, 0; v_fmac_f16 v3, v1, v2 (constant +0 accumulator)",
+                words: vec![vop1(0x001, 3, 128), vop2(0x36, 3, vgpr(1), 2), vop1(0x001, 0, vgpr(3))],
+                fma: true,
+                cases: neg_zero_product.clone(),
+                ieee: |a, b, _| a.mul_add(b, k(0.0)),
+            },
+            SzProgram {
+                name: "v_fmac_f16 v3, v1, v2 (runtime v3 = +0, control)",
+                words: vec![vop2(0x36, 3, vgpr(1), 2), vop1(0x001, 0, vgpr(3))],
+                fma: true,
+                cases: neg_zero_product,
+                ieee: |a, b, c| a.mul_add(b, c),
+            },
+            SzProgram {
+                name: "v_fma_f16 v0, v1, 0, v3 (inline +0 factor)",
+                words: vop3_neg(0x34B, 0, vgpr(1), 128, vgpr(3), 0).to_vec(),
+                fma: true,
+                cases: vec![
+                    [0x0000, 0, 0x8000], // +0*+0 + -0 = +0
+                    [0x3C00, 0, 0x8000], // 1*+0 + -0 = +0
+                    [0x8000, 0, 0x8000], // -0*+0 + -0 = -0
+                    [0xBC00, 0, 0x0000], // -1*+0 + +0 = +0
+                    [0x7C00, 0, 0x3C00], // inf*0 + 1 = NaN
+                    [0x3C00, 0, 0x3C00], // control: 1
+                ],
+                ieee: |a, _, c| a.mul_add(k(0.0), c),
+            },
+            SzProgram {
+                name: "v_mul_f16 v0, 0, v1 (inline +0)",
+                words: vec![vop2(0x35, 0, 128, 1)],
+                fma: false,
+                cases: x_cases(&[0x8000, 0xBC00, 0x3C00, 0x0000]),
+                ieee: |x, _, _| k(0.0) * x,
+            },
+            SzProgram {
+                name: "v_mul_f16 v0, 0x8000 (literal -0), v1",
+                words: vec![vop2(0x35, 0, 255, 1), 0x0000_8000],
+                fma: false,
+                cases: x_cases(&[0x8000, 0xBC00, 0x3C00, 0x0000]),
+                ieee: |x, _, _| k(-0.0) * x,
+            },
+            SzProgram {
+                name: "v_mul_f16 v0, -0 (VOP3 neg of inline 0), v1",
+                words: vop3_neg(0x135, 0, 128, vgpr(1), 0, 1).to_vec(),
+                fma: false,
+                cases: x_cases(&[0x8000, 0xBC00, 0x3C00, 0x0000]),
+                ieee: |x, _, _| k(-0.0) * x,
+            },
+            SzProgram {
+                name: "v_mul_f16 v0, v2, v1 (runtime +-0, control)",
+                words: vec![vop2(0x35, 0, vgpr(2), 1)],
+                fma: false,
+                cases: xy_cases(&pm),
+                ieee: |x, y, _| y * x,
+            },
+            SzProgram {
+                name: "v_add_f16 v0, 0, v1 (inline +0)",
+                words: vec![vop2(0x32, 0, 128, 1)],
+                fma: false,
+                cases: x_cases(&[0x8000, 0x0000, 0x3C00]),
+                ieee: |x, _, _| k(0.0) + x,
+            },
+            SzProgram {
+                name: "v_add_f16 v0, v2, v1 (runtime +0, control)",
+                words: vec![vop2(0x32, 0, vgpr(2), 1)],
+                fma: false,
+                cases: xy_cases(&[(0x8000, 0x0000), (0x0000, 0x0000), (0x3C00, 0x0000)]),
+                ieee: |x, y, _| y + x,
+            },
+            SzProgram {
+                name: "v_sub_f16 v0, 0, v1 (inline +0 minuend)",
+                words: vec![vop2(0x33, 0, 128, 1)],
+                fma: false,
+                cases: x_cases(&[0x0000, 0x8000, 0x3C00]),
+                ieee: |x, _, _| k(0.0) - x,
+            },
+            SzProgram {
+                name: "v_pk_fma_f16 v0, v1, v2, 0 (packed, inline +0 addend)",
+                words: vop3p(0x0E, 0, vgpr(1), vgpr(2), 128).to_vec(),
+                fma: true,
+                cases: vec![[0x8000, 0x3C00, 0], [0xBC00, 0x0000, 0], [0x0001, 0x8001, 0], [0x3C00, 0xBC00, 0]],
+                ieee: |a, b, _| a.mul_add(b, k(0.0)),
+            },
+            SzProgram {
+                name: "v_pk_fma_f16 v0, v1, 0, v3 (packed, inline +0 factor)",
+                words: vop3p(0x0E, 0, vgpr(1), 128, vgpr(3)).to_vec(),
+                fma: true,
+                cases: vec![[0x0000, 0, 0x8000], [0x3C00, 0, 0x8000], [0x8000, 0, 0x8000], [0x7C00, 0, 0x3C00]],
+                ieee: |a, _, c| a.mul_add(k(0.0), c),
+            },
+            SzProgram {
+                name: "v_pk_mul_f16 v0, 0, v1 (packed, inline +0)",
+                words: vop3p(0x10, 0, 128, vgpr(1), 0).to_vec(),
+                fma: false,
+                cases: x_cases(&[0x8000, 0xBC00, 0x3C00, 0x7C00]),
+                ieee: |x, _, _| k(0.0) * x,
+            },
+            SzProgram {
+                name: "v_pk_add_f16 v0, 0, v1 (packed, inline +0)",
+                words: vop3p(0x0F, 0, 128, vgpr(1), 0).to_vec(),
+                fma: false,
+                cases: x_cases(&[0x8000, 0x0000, 0x3C00]),
+                ieee: |x, _, _| k(0.0) + x,
+            },
+            SzProgram {
+                name: "v_sub_f16 v0, v2, v1 (runtime +0, control)",
+                words: vec![vop2(0x33, 0, vgpr(2), 1)],
+                fma: false,
+                cases: xy_cases(&[(0x0000, 0x0000), (0x8000, 0x0000), (0x3C00, 0x0000)]),
+                ieee: |x, y, _| y - x,
+            },
+        ]
+    }
+
+    /// Drivers fold 16-bit ALU with a constant ±0 operand under relaxed signed-zero and NaN
+    /// rules (RDNA 4 and an Intel UHD 730 alike; WARP is exact), which `zero_fold_guard`
+    /// undoes on AMD hosts: each program as the game translates it on an AMD host with native
+    /// 16-bit ops (`emit`, the public path), run on the hardware adapter and on WARP, its f16
+    /// result compared by bits with IEEE; the same program translated with native half ALU
+    /// off (the f32 fallback) likewise. Prints a row per case; fails if any backend differs
+    /// from IEEE (without the guard: 24 rows on the UHD 730).
+    ///
+    /// `cargo test -p larp-shader --lib emit::buffer_tests::gpu::native_half_signed_zero_vs_ieee -- --exact --nocapture --include-ignored --test-threads=1`
+    #[test]
+    #[ignore = "sets the process-wide half switches other tests translate with: run it alone"]
+    fn native_half_signed_zero_vs_ieee() {
+        assert!(
+            std::env::var_os("LARP_NATIVE_HALF_OPS").is_none(),
+            "LARP_NATIVE_HALF_OPS overrides the switch under test"
+        );
+        use super::super::lower::int_image_load_tests::dxil_names;
+        // The adapter `device(false)` takes.
+        {
+            let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+            match device(false) {
+                Ok(host) => {
+                    // SAFETY: plain DXGI calls with valid out pointers.
+                    let desc = unsafe {
+                        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+                        let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
+                        adapter.GetDesc1().unwrap()
+                    };
+                    let n = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+                    eprintln!(
+                        "hardware adapter: {} (vendor {:#06x}, device {:#06x})",
+                        String::from_utf16_lossy(&desc.Description[..n]),
+                        desc.VendorId,
+                        desc.DeviceId
+                    );
+                }
+                Err(e) => eprintln!("no hardware device: {e}"),
+            }
+        }
+        let mut rows = Vec::new();
+        for prog in sz_programs() {
+            let (on, off) = {
+                let _sw = NativeHalf::set(true);
+                let on = build_cs_with(&prog.words, false, [1, 1, 1], false, true);
+                drop(_sw);
+                let _sw = NativeHalf::set(false);
+                (on, build_cs_with(&prog.words, false, [1, 1, 1], false, true))
+            };
+            let names_on = dxil_names(&on.dxil);
+            let names_off = dxil_names(&off.dxil);
+            let has = |names: &[String], n: &str| names.iter().any(|s| s == n);
+            // Native half ALU really on: no f16 -> f32 widening of the sources, unlike the
+            // fallback; an FMA is the half `FMad`.
+            assert!(!has(&names_on, "dx.op.legacyF16ToF32"), "{}: native on widens: {names_on:?}", prog.name);
+            assert!(has(&names_off, "dx.op.legacyF16ToF32"), "{}: fallback does not widen: {names_off:?}", prog.name);
+            assert_ne!(on.dxil, off.dxil, "{}", prog.name);
+            if prog.fma {
+                assert!(has(&names_on, "dx.op.tertiary.f16"), "{}: no half FMad: {names_on:?}", prog.name);
+                assert!(!has(&names_on, "dx.op.tertiary.f32"), "{}: an f32 FMad: {names_on:?}", prog.name);
+            }
+            eprintln!(
+                "{}: native DXIL calls {:?}",
+                prog.name,
+                names_on.iter().filter(|s| s.starts_with("dx.op.")).collect::<Vec<_>>()
+            );
+            let cases: Vec<[u32; 4]> =
+                prog.cases.iter().map(|c| [u32::from(c[0]), u32::from(c[1]), u32::from(c[2]), 0]).collect();
+            // The native form, then the f32 fallback (native half ALU off) of the same program.
+            for (form, shader) in [("native", &on), ("f32", &off)] {
+                run_cases(shader, &cases, |backend, case, got| {
+                    let got = got as u16;
+                    let (a, b, c) = (case[0] as u16, case[1] as u16, case[2] as u16);
+                    let want = f2h((prog.ieee)(h2f(a), h2f(b), h2f(c)));
+                    let ok = if want & 0x7FFF > 0x7C00 { got & 0x7FFF > 0x7C00 } else { got == want };
+                    let backend = format!("{backend}/{form}");
+                    eprintln!(
+                        "{backend:15} {} v1={a:#06x} v2={b:#06x} v3={c:#06x}: got {got:#06x} want {want:#06x}{}",
+                        prog.name,
+                        if ok { "" } else { "  MISMATCH" }
+                    );
+                    rows.push((backend, prog.name, [a, b, c], got, want, ok));
+                });
+            }
+        }
+        let bad: Vec<_> = rows.iter().filter(|r| !r.5).collect();
+        eprintln!("\n{} of {} rows differ from IEEE:", bad.len(), rows.len());
+        for (backend, name, [a, b, c], got, want, _) in &bad {
+            eprintln!("  {backend:15} {name}: v1={a:#06x} v2={b:#06x} v3={c:#06x} got {got:#06x} want {want:#06x}");
+        }
+        assert!(bad.is_empty(), "{} rows differ from IEEE (see above)", bad.len());
+    }
 }
