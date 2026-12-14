@@ -406,6 +406,7 @@ impl<R: std::borrow::Borrow<ID3D12Resource>> CopyUp<R> {
 }
 
 mod copy_stream;
+mod scopes;
 
 /// One upload's surviving destination bytes, `[from, to)`.
 #[derive(Clone, Copy)]
@@ -2412,6 +2413,9 @@ const DIRTY_SCRATCH: u16 = 1 << 10;
 const DIRTY_CARD_FILLS: u16 = 1 << 11;
 const DIRTY_CARD_DECLARED: u16 = 1 << 12;
 const DIRTY_CARD_CLOSED: u16 = 1 << 13;
+/// A title barrier of the list has a SyncBefore or SyncAfter NONE side
+/// ([`scopes`]).
+const DIRTY_SCOPE_NONE: u16 = 1 << 14;
 
 /// A mask can add a second field to one already marked by this recording.
 /// Only skip the atomic update when *all* the requested fields are dirty.
@@ -2688,6 +2692,9 @@ struct Named {
     /// together.
     last: u32,
     seen: u32,
+    /// Whether any title barrier on this host copy has SyncBefore / SyncAfter
+    /// NONE. Ordinary uses still name the copy with neither side set.
+    none: [bool; 2],
     /// A command of the list writes it, or a barrier of the title's in the
     /// list takes it to a layout the title writes it in.
     write: bool,
@@ -2695,7 +2702,7 @@ struct Named {
 
 impl Named {
     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
-        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
+        Named { _copy: copy.clone(), last: 0, seen: 0, none: [false; 2], write: false }
     }
 }
 
@@ -7252,6 +7259,9 @@ struct PreludeSends {
     /// `crate::mips::sent` immediately after `ExecuteCommandLists`.
     mips_sent: Vec<u64>,
     heap_scatter: Option<&'static HeapScatter>,
+    /// A list of `lists` takes a title texture through a barrier with a
+    /// NONE side: the submission's own lists start a new call ([`scopes`]).
+    scoped: bool,
 }
 
 impl PreludeSends {
@@ -8689,6 +8699,8 @@ impl Host {
             to_copy.extend(there);
             back.extend(from);
         }
+        let none = to_copy.iter().any(|b| b.sync[0] == crate::barriers::SYNC_NONE)
+            || back.iter().any(|b| b.sync[1] == crate::barriers::SYNC_NONE);
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the texture events' uploads into texture objects"));
         };
@@ -8742,6 +8754,7 @@ impl Host {
                     list.Close()?;
                     if let Some(batch) = coalesce {
                         batch.push(list.cast()?);
+                        batch.scoped |= none;
                     } else {
                         crate::paging::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
                     }
@@ -8965,6 +8978,8 @@ impl Host {
             unsafe { crate::paging::execute(&self.queues[crate::queues::GRAPHICS], &prelude.lists) };
         });
         prelude.lists.clear();
+        // (Sent in a call of their own: the submission's lists need no cut.)
+        prelude.scoped = false;
         self.card_sent(crate::queues::GRAPHICS);
         prelude.finish(self);
     }
@@ -10185,13 +10200,14 @@ impl Host {
         submitted: &mut [u64; 2],
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
+        scopes: &scopes::Scopes,
+        base: usize,
     ) -> windows::core::Result<u64> {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { crate::paging::execute(&self.queues[queue], lists) };
+            self.execute_scoped(queue, lists, scopes, base);
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -10204,6 +10220,15 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         crate::queues::sent(queue, false);
         self.signal(submitted, queue)
+    }
+
+    /// Sends closed lists, the submission's from `base` on, in their
+    /// execution scopes ([`scopes`]), without a signal between cuts.
+    fn execute_scoped(&self, queue: usize, lists: &[Option<ID3D12CommandList>], scopes: &scopes::Scopes, base: usize) {
+        scopes.execute(lists, base, |call| {
+            // SAFETY: closed lists and our queue.
+            unsafe { crate::paging::execute(&self.queues[queue], call) };
+        });
     }
 
     /// [`Host::send_lists`] in groups: `lists` up to each of `ends` (places
@@ -10220,6 +10245,7 @@ impl Host {
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
+        scopes: &scopes::Scopes,
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let actions = plan_group_actions(ends);
         let mut marks = Vec::with_capacity(ends.len());
@@ -10228,8 +10254,7 @@ impl Host {
             match action {
                 GroupAction::ExecuteAndSignal(a, b) => {
                     crate::cardzones::sending(self, queue);
-                    // SAFETY: closed lists and our queue.
-                    unsafe { crate::paging::execute(&self.queues[queue], &lists[a..b]) };
+                    self.execute_scoped(queue, &lists[a..b], scopes, a);
                     marks.push(self.signal(submitted, queue)?);
                     crate::queues::marked(queue);
                     start = b;
@@ -10244,7 +10269,7 @@ impl Host {
                 }
             }
         }
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
+        let last = self.send_lists(submitted, queue, &lists[start..], scopes, start)?;
         Ok((marks, last))
     }
 
@@ -10858,6 +10883,7 @@ impl Host {
             static SUBMIT_ENDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
             static SUBMIT_SPANS: std::cell::RefCell<FastMap<usize, (usize, usize)>> = std::cell::RefCell::new(FastMap::default());
             static SUBMIT_RANGES: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+            static SUBMIT_SCOPES: std::cell::RefCell<scopes::Scopes> = std::cell::RefCell::new(scopes::Scopes::default());
         }
         let mut lists = SUBMIT_LISTS.take();
         lists.clear();
@@ -10980,6 +11006,9 @@ impl Host {
         // Where groups of `lists` end ([`Host::send_groups`]).
         let mut ends = SUBMIT_ENDS.take();
         ends.clear();
+        // Where `ExecuteCommandLists` calls end inside the groups.
+        let mut scopes = SUBMIT_SCOPES.take();
+        scopes.start(runs);
         let fill_waits = PLANNED.with(|p| {
             let planned = p.borrow();
             if !planned.values().any(|plan| matches!(plan, Planned::Wait(..))) {
@@ -11018,14 +11047,19 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             if let Some(firsts) = &mut firsts {
                 firsts.push(lists.len());
+                scopes.end();
             }
             let repeat = list.repeat();
             let repeat_sync = repeat.again && repeat.syncs;
             queue_prelude(&mut prelude, repeat_sync, list.prelude_fills(&mut noted));
             let released = list.released();
-            let folded = list.fold_barriers(fold_barriers && !released, unique);
+            // Barriers that need a new execution scope are not recorded on an
+            // earlier list: the list goes as it is, and the scope ends ahead.
+            let cuts = || list.gpu_work.load(Ordering::Relaxed) == GPU_BARRIERS && scopes.would_cut(list);
+            let folded = list.fold_barriers(fold_barriers && !released && !cuts(), unique);
             let send_title_list = !released && folded.is_none() && (own || list.has_gpu_work());
             if let Some(batches) = folded {
+                scopes.join(list);
                 list.layouts_submitted();
                 queue_barriers(&mut prelude, batches);
             }
@@ -11056,6 +11090,9 @@ impl Host {
                 if list.untouched() {
                     crate::allocators::sent_untouched();
                 }
+                // Include reads that needed no barrier. A skipped list never
+                // runs, so its names cannot end an execution scope.
+                scopes.title(lists.len(), list);
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
@@ -11074,6 +11111,7 @@ impl Host {
             // the write counts from there, not from the end of the flight.
             if write_mark {
                 ends.push(lists.len());
+                scopes.end();
             }
         }
         let mut tail = if share_trailing_prelude(title_tail.is_some(), !prelude.is_empty(), late && fold_barriers) {
@@ -11088,8 +11126,18 @@ impl Host {
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
+        // Behind a texture the lists of its scope left with a NONE side,
+        // they go in a list of their own, which starts a new call.
+        let mut copyback_cut = false;
         if !own {
-            crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
+            crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail, |sources, tail| {
+                if scopes.copyback(sources) {
+                    if let Some(open) = tail.take() {
+                        open.close(this_submission, &mut lists);
+                    }
+                    copyback_cut = true;
+                }
+            });
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
@@ -11213,6 +11261,9 @@ impl Host {
         let back = declared_writes(runs);
         let card = self.card_before(&back, flown, tail.as_ref(), prelude_sends.as_mut());
         if let Some(tail) = tail {
+            if copyback_cut {
+                scopes.cut(lists.len());
+            }
             tail.close(this_submission, &mut lists);
         }
         // Where the card's compare list goes: it is sent in an ExecuteCommandLists call of its
@@ -11293,7 +11344,9 @@ impl Host {
                 // Prepend coalesced `GRAPHICS` helper lists into this batch and
                 // shift group end indices accordingly.
                 if let Some(ref mut prelude) = prelude_sends {
+                    let (ahead, cut) = (prelude.lists.len(), prelude.scoped);
                     prelude.prepend_into(&mut lists, &mut ends);
+                    scopes.prepended(ahead, cut);
                 }
                 // A group that would end with the submission's last list
                 // is the submission itself.
@@ -11307,10 +11360,11 @@ impl Host {
                 // Skipping this wait on `own` lets a 0.05 ms Present finish and
                 // reset/free copy-queue allocators & buffers mid-DMA (0x887A0006).
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                self.send_groups(&mut submitted, queue, &lists, &ends, &scopes)
             });
             cut_executed.fire();
             self.card_sent(queue);
+            SUBMIT_SCOPES.set(scopes);
             lists.clear();
             SUBMIT_LISTS.set(lists);
             prelude.clear();
@@ -11416,15 +11470,17 @@ impl Host {
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(crate::queues::GRAPHICS);
+        let mut base = 0;
         for (i, group) in groups.iter().enumerate() {
             let _zone = larp_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
+                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group, &scopes, base).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
+                base += group.len();
                 match waited {
                     Ok(()) => {
                         working(false);
@@ -12382,19 +12438,31 @@ impl HostList {
     }
 
     /// A barrier of the title's just read for this list leaves the
-    /// subresources `sub` of host texture `copy` in host layout `layout`
-    /// (`crate::barriers` `title_groups`); `written`: the title writes
-    /// the texture in the layout the entry goes to. Kept for the list's
-    /// submission ([`HostList::layouts_submitted`]); the list names the
-    /// texture for the order between the host queues ([`Touch`]), as
-    /// written where the entry says so.
-    pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
-        self.mark_dirty(DIRTY_NAMED | DIRTY_ENTRIES);
+    /// subresources `barrier.sub` of host texture `copy` in host layout
+    /// `barrier.layout[1]` (`crate::barriers` `title_groups`); `written`: the
+    /// title writes the texture in the layout the entry goes to; `terminal`:
+    /// the title's after-side is SyncAfter NONE (before the layer let its own
+    /// work of this list reach the texture). Kept for the list's submission
+    /// ([`HostList::layouts_submitted`]); the list names the texture for the
+    /// order between the host queues ([`Touch`]), as written where the entry
+    /// says so, and for the submission's execution scopes ([`scopes`]).
+    pub(crate) fn stated(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        barrier: &crate::barriers::Texture,
+        written: bool,
+        terminal: bool,
+    ) {
+        let none = [barrier.sync[0] == crate::barriers::SYNC_NONE, terminal];
+        self.mark_dirty(DIRTY_NAMED | DIRTY_ENTRIES | if none.contains(&true) { DIRTY_SCOPE_NONE } else { 0 });
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            n.write |= written;
+            n.none[0] |= none[0];
+            n.none[1] |= none[1];
         }
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), barrier.sub, barrier.layout[1]));
     }
 
     /// The list is submitted, in the title's order: its textures are in

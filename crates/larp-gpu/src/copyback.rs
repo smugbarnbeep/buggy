@@ -216,13 +216,17 @@ pub(crate) fn mapped(
 /// (`crate::host` `HostList::layouts_submitted`), so each host texture's
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
-/// between the host queues.
+/// between the host queues. `place` is told, before anything is recorded,
+/// the host textures read, each with the NONE sides of the barriers around
+/// its read (neither if no bracket is needed): it may close `tail`, and the
+/// copies then go into a list of their own.
 pub(crate) fn behind<'a>(
     host: &Host,
     runs: &[&'a HostList],
     number: u64,
     moved: &mut Vec<usize>,
     tail: &mut Option<SubmissionTail<'a>>,
+    place: impl FnOnce(&[(usize, bool, bool)], &mut Option<SubmissionTail<'a>>),
 ) {
     let Some(&last) = runs.last() else { return };
     // The textures read through a buffer that the runs' lists wrote.
@@ -232,15 +236,6 @@ pub(crate) fn behind<'a>(
     if kept.is_empty() && buffer_copies.is_empty() {
         return;
     }
-    if tail.is_none() {
-        *tail = last.open_behind();
-    }
-    let Some(tail) = tail else {
-        buffers::not_recorded(&kept);
-        readbacks::not_recorded(&buffer_copies);
-        return;
-    };
-    let frame = crate::frame::current();
     // Every host texture copied, once.
     let mut sources: Vec<&Arc<HostTexture>> = Vec::new();
     for (_, copy) in &kept {
@@ -253,14 +248,31 @@ pub(crate) fn behind<'a>(
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
+    let mut moves = Vec::new();
+    let mut scope = Vec::with_capacity(sources.len());
     for copy in &sources {
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
         if !there.is_empty() {
-            moved.push(Arc::as_ptr(copy) as usize);
+            moves.push(Arc::as_ptr(copy) as usize);
         }
+        // A source already in a readable layout is accessed without a bracket.
+        let before_none = there.iter().any(|b| b.sync[0] == crate::barriers::SYNC_NONE);
+        let after_none = back.iter().any(|b| b.sync[1] == crate::barriers::SYNC_NONE);
+        scope.push((Arc::as_ptr(copy) as usize, before_none, after_none));
         to.extend(there);
         from.extend(back);
     }
+    place(&scope, tail);
+    if tail.is_none() {
+        *tail = last.open_behind();
+    }
+    let Some(tail) = tail else {
+        buffers::not_recorded(&kept);
+        readbacks::not_recorded(&buffer_copies);
+        return;
+    };
+    moved.extend(moves);
+    let frame = crate::frame::current();
     tail.mark("layer: copies back behind the lists");
     let list = tail.list();
     // The textures are live (the runs and the work hold them).
