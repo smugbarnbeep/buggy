@@ -4295,6 +4295,14 @@ impl Module {
                             }
                         }
                         if let (true, Some(v)) = (same, one) {
+                            // FOLD must keep the uniform/non-uniform split that REUSE keeps.
+                            if kinds_apart(&index_kinds, p, v) {
+                                continue;
+                            }
+                            if let V::Inst(i) = v {
+                                // The phi may be the only source of this kind.
+                                index_kinds[i as usize] |= index_kinds[p as usize];
+                            }
                             repl[p as usize] = Some(v);
                             again = true;
                             changed = true;
@@ -12417,6 +12425,55 @@ mod pr3145_tests {
         };
         assert_eq!(heap_nu_flag(u_join), Some(false), "uniform SRV + uniform Phi should clear nonUniformIndex");
         assert_eq!(heap_nu_flag(d_join), Some(true), "divergent diamond Phi must keep nonUniformIndex=true");
+    }
+
+    /// FOLD must not collapse two equal phis into one value when their heap handles use
+    /// different index kinds, and the first collapse must pass its kind on to the value it
+    /// folds into, so the second phi can see the conflict.
+    fn folded_handle_indices(flags: [bool; 2]) -> (V, V, V) {
+        let Kit { mut m, b, writes, .. } = kit();
+        let i32t = m.int(32);
+        let h_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let (k1, k2) = (m.i32(1), m.i32(2));
+        let (bfalse, btrue) = (m.bool(false), m.bool(true));
+        let x = m.emit_dx_op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[k1]);
+        let y = m.emit_dx_op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[k2]);
+        let cond = m.cmp(b, pred::IULT, x, y);
+        let (then, other, join) = (m.new_block(), m.new_block(), m.new_block());
+        m.terminate(b, Term::CondBr(cond, then, other));
+        m.terminate(then, Term::Br(join));
+        m.terminate(other, Term::Br(join));
+        let first = m.phi(join, i32t);
+        m.set_phi(first, vec![(x, then), (x, other)]);
+        let second = m.phi(join, i32t);
+        m.set_phi(second, vec![(x, then), (x, other)]);
+        let flag = |non_uniform| if non_uniform { btrue } else { bfalse };
+        let h1 = m.emit_dx_op(join, "createHandleFromHeap", Attr::ReadNone, h_ty, 218, &[first, bfalse, flag(flags[0])]);
+        let h2 = m.emit_dx_op(join, "createHandleFromHeap", Attr::ReadNone, h_ty, 218, &[second, bfalse, flag(flags[1])]);
+        m.call(join, writes, vec![h1, k1]);
+        m.call(join, writes, vec![h2, k2]);
+        m.terminate(join, Term::Ret);
+        m.optimise(FOLD);
+        let index = |handle: V| {
+            let V::Inst(i) = handle else { panic!() };
+            let Op::Call(_, args) = &m.insts[i as usize].op else { panic!() };
+            args[1]
+        };
+        (index(h1), index(h2), x)
+    }
+
+    #[test]
+    fn fold_keeps_equal_heap_index_phis_apart_by_kind() {
+        for flags in [[false, true], [true, false]] {
+            let (a, b, x) = folded_handle_indices(flags);
+            assert_ne!(a, b, "flags {flags:?}");
+            assert_ne!(a == x, b == x, "exactly one mixed-kind phi should fold: {flags:?}");
+        }
+        for flags in [[false, false], [true, true]] {
+            let (a, b, x) = folded_handle_indices(flags);
+            assert_eq!(a, b, "flags {flags:?}");
+            assert_eq!(a, x, "same-kind phis should fold to their common input: {flags:?}");
+        }
     }
 
     #[test]
