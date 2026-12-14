@@ -335,10 +335,7 @@ impl Packets {
     /// A read of `slot`: its packet number (a count of the host state's
     /// changes), what is down (in [`Packets::down`]'s layout), its state.
     fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState, style: larp_game::prompts::InputStyle) {
-        if prompt_input::pad_activity(&self.prompt_previous[slot], pad) && host::focused() {
-            larp_game::prompts::note_input(style);
-        }
-        self.prompt_previous[slot] = *pad;
+        self.prompt(slot, pad, style);
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
@@ -363,6 +360,16 @@ impl Packets {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: first activity on a host pad");
         }
+    }
+
+    /// The button prompts follow the pad in `slot` when it was used since
+    /// its last read (and the title's window has focus). Native PlayStation
+    /// pads come here alone: they have no packet number (issue 1229).
+    fn prompt(&mut self, slot: usize, pad: &PadState, style: larp_game::prompts::InputStyle) {
+        if prompt_input::pad_activity(&self.prompt_previous[slot], pad) && host::focused() {
+            larp_game::prompts::note_input(style);
+        }
+        self.prompt_previous[slot] = *pad;
     }
 
     /// `slot` was found empty: the next pad there starts a count of its own.
@@ -1870,6 +1877,7 @@ mod host {
                 PS_SLOT_IDS[i].load(Ordering::Relaxed)
             }) {
                 ps_slot(slot, ps_id);
+                self.packets.prompt(slot, &ps_pad, larp_game::prompts::InputStyle::PlayStation);
                 ACTIVITY.observe(slot, &ps_pad, now());
                 return Some(ps_pad);
             }
