@@ -714,8 +714,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
 }
 
 /// The title submits `lists`, in this order, on the thread that presents:
-/// on the card's queue now, or held by their queue and run by the next
-/// present at the latest (`crate::queue::release_held`).
+/// on the card's queue now, or held by their queue until its waits are met
+/// or that queue presents (`crate::queue::release_held`).
 pub(crate) fn submitted(lists: &[This]) {
     if !PENDING_ANY.load(Relaxed) {
         return;
