@@ -806,6 +806,26 @@ pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
 }
 
+/// `LARP_SWAPCHAIN_AT_PICTURE=1`: the swap chain has the size of the
+/// title's picture, not of its largest plane, and the interface (3840x2160
+/// below a 4K output) is drawn down to it, as under AMD's swap chain with
+/// FSR frame generation ([`crate::dlssfg::at_picture_size`]). On a monitor
+/// of the picture's size the chain is then not larger than the monitor, so
+/// tearing and direct flip are not turned off for that (larp-amd issue 1203).
+/// Off by default: not yet tried on DSC displays, the case of the oversized
+/// check below.
+fn swap_chain_at_picture() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_SWAPCHAIN_AT_PICTURE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if on {
+            tracing::info!("swap chain: at the picture's size, the interface drawn down to it (LARP_SWAPCHAIN_AT_PICTURE)");
+        }
+        on
+    })
+}
+
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
 /// logged as they are made and as they go ([`note_buffer`], [`note_texture`]).
 fn notes_on() -> bool {
@@ -15428,7 +15448,8 @@ impl Host {
         // size, and the planes are drawn down to it: the generated frames have that size, and
         // in larger buffers (the interface is 3840x2160 below a 4K output) some of them were
         // shown black (larp-amd issue 237, found by jmsncode; from SAS CNF LARP LAUNCHER 1.4.1).
-        let (width, height) = if crate::dlssfg::at_picture_size() {
+        // The same with `LARP_SWAPCHAIN_AT_PICTURE` (issue 1203).
+        let (width, height) = if crate::dlssfg::at_picture_size() || swap_chain_at_picture() {
             own
         } else {
             over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)))
