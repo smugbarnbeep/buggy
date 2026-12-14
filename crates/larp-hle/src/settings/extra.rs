@@ -515,6 +515,17 @@ pub(super) fn restart() -> bool {
     }
 }
 
+// ------------------------------------------------------------------- quit
+
+/// Ends the game as closing its window does: the title is suspended, the
+/// saves it wrote are kept and the pipelines kept for the next run, then
+/// the process ends. For a pad at a TV, with no keyboard to close the
+/// window (issue 1255).
+pub(super) fn quit() {
+    println!("settings       menu: quitting");
+    crate::modules::lifecycle::end_title("quit from the menu", Box::new(|| {}));
+}
+
 // ------------------------------------------------------------ shader heap
 
 /// NVIDIA's shader heap for larp.exe as read at the start: none if it
