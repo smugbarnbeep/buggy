@@ -90,8 +90,14 @@ const VISIBLE: usize = 14;
 const LABEL_AT: u16 = 2;
 const VALUE_AT: u16 = 34;
 const WHEN_AT: u16 = 60;
-/// Rows of the selected option's description.
+/// Rows of the selected option's description, the fewest: the menu gives it
+/// as many as the longest description in the language shown needs, up to
+/// [`MOST_ABOUT_ROWS`], so that none is cut off and the menu keeps one height
+/// as its pages change.
 const ABOUT_ROWS: usize = 2;
+/// The most rows of a description: with five the menu is 715 rows high at
+/// scale 1, and still fits a 1280x720 output.
+const MOST_ABOUT_ROWS: usize = 5;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
@@ -1053,6 +1059,33 @@ pub(super) fn setting_about(def: &larp_game::settings::Setting) -> &str {
     larp_core::i18n::lookup(&key).unwrap_or(def.about)
 }
 
+/// What a row of the first page that is no option says it does.
+fn special_about(o: usize) -> String {
+    match o {
+        STYLE_ROW => larp_core::i18n::text("look.menu_style.about").to_owned(),
+        EXPORT_ROW => larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]),
+        _ => larp_core::i18n::text("look.share.import.about").to_owned(),
+    }
+}
+
+/// How many rows the descriptions get: as many as the longest of the
+/// options', the first page's other rows', the controls' and `more` needs,
+/// at least [`ABOUT_ROWS`] and at most [`MOST_ABOUT_ROWS`].
+fn about_rows<'a>(s: &State, more: impl IntoIterator<Item = &'a str>) -> usize {
+    let lines = |text: &str| wrap(text, (COLUMNS - 2) as usize).len();
+    let options = s.opts.iter().map(|o| lines(setting_about(o.def)));
+    let special = [STYLE_ROW, EXPORT_ROW, IMPORT_ROW].map(|o| lines(&special_about(o)));
+    let controls = control_rows().into_iter().map(|c| lines(control_row_info(c).3));
+    let more = more.into_iter().map(lines);
+    options
+        .chain(special)
+        .chain(controls)
+        .chain(more)
+        .max()
+        .unwrap_or(0)
+        .clamp(ABOUT_ROWS, MOST_ABOUT_ROWS)
+}
+
 fn title_row(page: usize) -> Row {
     let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
     let page_names = [
@@ -1191,9 +1224,11 @@ fn show_benchmark_page(s: &State) {
         ));
     }
     rows.push(rule());
-    let mut about = wrap(&bench::row_texts(list[at]).2, (COLUMNS - 2) as usize);
-    about.resize(ABOUT_ROWS, String::new());
-    for line in about.into_iter().take(ABOUT_ROWS) {
+    let abouts: Vec<String> = list.iter().map(|&r| bench::row_texts(r).2).collect();
+    let about_rows = about_rows(s, abouts.iter().map(String::as_str));
+    let mut about = wrap(&abouts[at], (COLUMNS - 2) as usize);
+    about.resize(about_rows, String::new());
+    for line in about.into_iter().take(about_rows) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
     // What last happened (a result, a recording, a place) over the lines of the effect and the status.
@@ -1273,9 +1308,10 @@ fn show_controls(s: &State) {
         .get(at)
         .map(|&item| control_row_info(item).3)
         .unwrap_or("");
+    let about_rows = about_rows(s, []);
     let mut about = wrap(selected_about, (COLUMNS - 2) as usize);
-    about.resize(ABOUT_ROWS, String::new());
-    for line in about.into_iter().take(ABOUT_ROWS) {
+    about.resize(about_rows, String::new());
+    for line in about.into_iter().take(about_rows) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
 
@@ -1446,13 +1482,12 @@ fn show_classic(s: &State) {
     let selected = list.get(at).filter(|&&o| !special(o)).map(|&o| &s.opts[o]);
     let mut about = match (selected, special_row) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
-        (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
-        (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
-        (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
+        (None, Some(o)) => wrap(&special_about(o), (COLUMNS - 2) as usize),
         (None, None) => Vec::new(),
     };
-    about.resize(ABOUT_ROWS, String::new());
-    for line in about.into_iter().take(ABOUT_ROWS) {
+    let about_rows = about_rows(s, []);
+    about.resize(about_rows, String::new());
+    for line in about.into_iter().take(about_rows) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
     let (effect, effect_tone, state_line) = match selected {
