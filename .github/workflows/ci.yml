@@ -65,12 +65,12 @@ jobs:
         run: cargo test --locked --workspace --no-run
 
       - name: Run the tests that need no GPU
-        run: cargo test --locked --workspace --exclude larp-gpu
+        run: cargo test --locked --no-fail-fast --workspace --exclude larp-gpu
 
       # The runner has no GPU: D3D12 tests run on WARP. This one asks WARP
       # for more than it gives (E_OUTOFMEMORY on its second placement).
       - name: Run the larp-gpu tests (WARP)
-        run: cargo test --locked -p larp-gpu -- --skip texheap::tests::a_failed_growth_of_the_shims_counts_is_an_answer_and_gives_the_piece_back
+        run: cargo test --locked --no-fail-fast -p larp-gpu -- --skip texheap::tests::a_failed_growth_of_the_shims_counts_is_an_answer_and_gives_the_piece_back
 
       - name: Build the release binary
         run: cargo build --locked --release -p larp
