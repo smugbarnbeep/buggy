@@ -168,7 +168,7 @@ struct Noted {
     keys: HashSet<String>,
     fresh: Vec<(String, Vec<u8>)>,
     shaders: HashSet<String>,
-    fresh_shaders: Vec<(String, Vec<u8>)>,
+    fresh_shaders: Vec<(String, Arc<Shader>)>,
     quads: HashSet<String>,
     fresh_quads: Vec<String>,
     drawn: HashSet<String>,
@@ -193,7 +193,7 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
         noted.fresh.push((key.to_owned(), record.body()));
         for s in shaders {
             if noted.shaders.insert(s.hash.clone()) {
-                noted.fresh_shaders.push((s.hash.clone(), s.container.clone()));
+                noted.fresh_shaders.push((s.hash.clone(), Arc::clone(s)));
             }
         }
     }
@@ -268,21 +268,24 @@ static DISK: Mutex<Option<Disk>> = Mutex::new(None);
 
 /// Writes `bodies`, each behind its length, at `whole` of the file at
 /// `path` (behind `tag` in a new file); the file's length then.
-fn append(path: &Path, whole: u64, tag: &[u8; 8], bodies: &[(String, Vec<u8>)]) -> std::io::Result<u64> {
-    let mut out = Vec::new();
-    if whole == 0 {
-        out.extend_from_slice(tag);
-    }
-    for (_, body) in bodies {
-        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-        out.extend_from_slice(body);
-    }
+fn append<'a>(path: &Path, whole: u64, tag: &[u8; 8], bodies: impl Iterator<Item = &'a [u8]>) -> std::io::Result<u64> {
     let mut file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path)?;
     file.set_len(whole)?;
     file.seek(SeekFrom::End(0))?;
-    file.write_all(&out)?;
-    file.sync_data()?;
-    Ok(whole + out.len() as u64)
+    let mut out = std::io::BufWriter::with_capacity(256 << 10, file);
+    let mut end = whole;
+    if whole == 0 {
+        out.write_all(tag)?;
+        end += tag.len() as u64;
+    }
+    for body in bodies {
+        out.write_all(&(body.len() as u32).to_le_bytes())?;
+        out.write_all(body)?;
+        end += 4 + body.len() as u64;
+    }
+    out.flush()?;
+    out.get_ref().sync_data()?;
+    Ok(end)
 }
 
 /// Appends what was put aside and the files lack: the containers first,
@@ -314,13 +317,16 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         return None;
     }
     let disk = disk.get_or_insert_with(|| {
-        let (records, whole) = parse(&std::fs::read(dir.join(FILE)).unwrap_or_default());
+        let mut keys = HashSet::new();
+        let whole = visit_records(&std::fs::read(dir.join(FILE)).unwrap_or_default(), |record| {
+            keys.insert(record.key());
+        });
         let mut shaders = HashSet::new();
         let shaders_whole = visit_shaders(&std::fs::read(dir.join(SHADERS_FILE)).unwrap_or_default(), |hash, _| {
             shaders.insert(hash.to_hex()[..16].to_owned());
         });
         Disk {
-            keys: records.iter().map(Listed::key).collect(),
+            keys,
             whole,
             shaders,
             shaders_whole,
@@ -347,7 +353,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             }
         };
     if !new_shaders.is_empty() {
-        match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, &new_shaders) {
+        match append(&dir.join(SHADERS_FILE), disk.shaders_whole, SHADERS_TAG, new_shaders.iter().map(|(_, s)| s.container.as_slice())) {
             Ok(whole) => {
                 disk.shaders_whole = whole;
                 disk.shaders.extend(new_shaders.into_iter().map(|(hash, _)| hash));
@@ -359,7 +365,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     if !new.is_empty() {
-        match append(&dir.join(FILE), disk.whole, TAG, &new) {
+        match append(&dir.join(FILE), disk.whole, TAG, new.iter().map(|(_, body)| body.as_slice())) {
             Ok(whole) => disk.whole = whole,
             Err(e) => {
                 put_back(Vec::new(), new, new_quads, new_drawn, new_dispatched);
@@ -563,8 +569,9 @@ pub(crate) struct Listed {
 impl Listed {
     /// The graphics state the title's call made of these subobjects.
     pub(crate) fn graphics(&self) -> Option<Box<GraphicsState>> {
+        let state = self.state.as_ref()?;
         let mut graphics = Box::new(GraphicsState::default());
-        for (kind, data) in self.state.as_ref()? {
+        for (kind, data) in state {
             if *kind == INPUT_LAYOUT {
                 let Some((names, elements)) = input_layout(data) else { continue };
                 let layout =
@@ -674,10 +681,9 @@ fn listed(body: &[u8]) -> Option<Listed> {
 
 /// The records of a file's bytes, and the length up to the last whole one
 /// (0 for a file of another tag, or none).
-fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
-    let mut records = Vec::new();
+fn visit_records(bytes: &[u8], mut visit: impl FnMut(Listed)) -> u64 {
     if !bytes.starts_with(TAG) {
-        return (records, 0);
+        return 0;
     }
     let mut at = Reader(&bytes[TAG.len()..]);
     let mut whole = TAG.len();
@@ -685,16 +691,22 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
         listed(body).map(|l| (len, l))
     }) {
         whole += 4 + record.0 as usize;
-        records.push(record.1);
+        visit(record.1);
     }
-    (records, whole as u64)
+    whole as u64
 }
 
-/// Every creation the file holds; empty with no cache
-/// folder or no file.
-pub(crate) fn list() -> Vec<Listed> {
-    let Some(dir) = super::blobs::dir() else { return Vec::new() };
-    parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+#[cfg(test)]
+fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
+    let mut records = Vec::new();
+    let whole = visit_records(bytes, |record| records.push(record));
+    (records, whole)
+}
+
+/// Release each decoded recipe before decoding the next one.
+pub(crate) fn visit_list(visit: impl FnMut(Listed)) {
+    let Some(dir) = super::blobs::dir() else { return };
+    visit_records(&std::fs::read(dir.join(FILE)).unwrap_or_default(), visit);
 }
 
 #[cfg(test)]

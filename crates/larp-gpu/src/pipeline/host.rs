@@ -35,7 +35,7 @@ pub(crate) struct GraphicsState {
     pub(crate) targets: D3D12_RT_FORMAT_ARRAY,
     depth_format: DXGI_FORMAT,
     samples: DXGI_SAMPLE_DESC,
-    described: OnceLock<String>,
+    described: OnceLock<Arc<str>>,
 }
 
 impl GraphicsState {
@@ -268,7 +268,21 @@ impl GraphicsState {
     /// its blob on disk and of the key a title pipeline has across runs.
     /// Cached across calls for the current state.
     pub(crate) fn describe(&self) -> &str {
-        self.described.get_or_init(|| self.format_description())
+        self.described.get_or_init(|| self.format_description().into())
+    }
+
+    // Share identical state text across shader permutations without changing keys.
+    pub(crate) fn share_description(&mut self, pool: &mut std::collections::HashSet<Arc<str>>) {
+        let text = self.format_description();
+        let shared = match pool.get(text.as_str()) {
+            Some(value) => Arc::clone(value),
+            None => {
+                let value: Arc<str> = text.into();
+                pool.insert(Arc::clone(&value));
+                value
+            }
+        };
+        let _ = self.described.set(shared);
     }
 
     fn format_description(&self) -> String {
@@ -748,6 +762,11 @@ pub(crate) struct HostPipeline {
     pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    // Immutable for this PSO, including fallback and quad permutations.
+    pub(crate) uses_lists: bool,
+    pub(crate) uses_rt: bool,
+    pub(crate) stores: bool,
+    pub(crate) first_writes: bool,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Arc<[Input]>,
@@ -929,7 +948,7 @@ impl HostPipeline {
         let mut samplers = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places: Vec<u8> = Vec::new();
-        let mut bound = Vec::new();
+        let mut bound = Vec::with_capacity(stages.len());
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad, fallback)?;
             let t = &translated.host;
@@ -1159,6 +1178,13 @@ impl HostPipeline {
                 },
             )
         };
+        let uses_lists = bound.iter().any(|stage| stage.plan.lists);
+        let uses_rt = bound.iter().any(|stage| stage.plan.structures || stage.heap_structures);
+        let stores = bound.iter().any(|stage| stage.translated().stores);
+        let first_writes = bound.first().is_some_and(|stage| {
+            let t = stage.translated();
+            t.stores || t.stores_images
+        });
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1230,6 +1256,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
+                uses_lists, uses_rt, stores, first_writes,
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1312,6 +1339,7 @@ impl HostPipeline {
                 root,
                 pso_unk,
                 root_unk,
+                uses_lists, uses_rt, stores, first_writes,
                 stages: bound,
                 name: format!("{shaders:?}").into(),
                 slots: 0,
@@ -1470,6 +1498,7 @@ impl HostPipeline {
             root,
             pso_unk,
             root_unk,
+            uses_lists, uses_rt, stores, first_writes,
             stages: bound,
             name: format!("{shaders:?}").into(),
             slots: if zero_gs_rect { 0 } else { g.slots() },

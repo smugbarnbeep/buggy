@@ -154,6 +154,7 @@ fn vkd3d_host() -> Option<&'static str> {
 pub(crate) fn save_created() {
     static CREATED_SAVE_LOCK: Mutex<()> = Mutex::new(());
     let _guard = CREATED_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    super::make::save_slow_keys();
     match super::created::save() {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
@@ -871,7 +872,12 @@ pub(crate) fn pipeline(
                 let _call = call("load", name);
                 invoke_create(name, kind_name, "load", || create(Some(&blob)))
             };
-            LAST.set(Some(if made.is_ok() { Created::WithBlob(created.elapsed()) } else { Created::EntryLost }));
+            let elapsed = created.elapsed();
+            if elapsed >= std::time::Duration::from_millis(50) && !super::startup_active() {
+                tracing::info!(key = %pipeline_key_now(), blob = name, driver_ms = elapsed.as_millis() as u64,
+                    read_us = created.duration_since(began).as_micros() as u64, accepted = made.is_ok(), "pipeline: slow cached creation");
+            }
+            LAST.set(Some(if made.is_ok() { Created::WithBlob(elapsed) } else { Created::EntryLost }));
             match made {
                 Ok(pso) => {
                     COUNTS.with_blob[kind].add(created.elapsed());
@@ -925,7 +931,12 @@ pub(crate) fn pipeline(
         let _call = call("make", name);
         invoke_create(name, kind_name, "make", || create(None))?
     };
-    COUNTS.without[kind].add(created.elapsed());
+    let elapsed = created.elapsed();
+    COUNTS.without[kind].add(elapsed);
+    if elapsed >= std::time::Duration::from_millis(50) && !super::startup_active() {
+        tracing::info!(key = %pipeline_key_now(), blob = name, driver_ms = elapsed.as_millis() as u64,
+            reason = %found, "pipeline: slow uncached creation");
+    }
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
@@ -1314,6 +1325,21 @@ pub(crate) fn save_soon() {
     // ([`run_writer`]); the job wakes one if all are idle.
     CREATED_WANTED.store(true, Release);
     send(Job::Created);
+}
+
+/// Aggregate worker time, not wall time. A driver can accept a cache
+/// entry and still spend seconds creating the pipeline.
+pub(super) fn startup_times() {
+    let ms = |calls: &[Timed; 3]| calls.iter().map(|t| t.0[1].load(Relaxed)).sum::<u64>() / 1000;
+    tracing::info!(
+        reads = COUNTS.read.n(),
+        read_ms = COUNTS.read.0[1].load(Relaxed) / 1000,
+        driver_cached_ms = ms(&COUNTS.with_blob),
+        driver_uncached_ms = ms(&COUNTS.without),
+        damaged = COUNTS.damaged.load(Relaxed),
+        absent = COUNTS.absent.load(Relaxed),
+        "pipeline cache: startup worker totals"
+    );
 }
 
 /// At the end (`end_title`): waits up to 2 s for the

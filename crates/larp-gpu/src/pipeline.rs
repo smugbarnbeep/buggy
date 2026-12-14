@@ -84,7 +84,7 @@ impl std::fmt::Debug for Shader {
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// kept and the bytes of their host code after any warmup trim.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 // Containers are never let go; translated DXIL may be shed after warmup (shed_dxil).
 
@@ -124,6 +124,24 @@ fn reload_dxil(container: &[u8], quad: bool) -> Option<Arc<[u8]>> {
         }
     }
 }
+// Run once off the submission and progress threads. No probing on a cold
+// cache or on a machine with enough free physical memory.
+fn trim_after_warmup() {
+    if !shed_dxil_enabled() || crate::shader_cache::counts().0 == 0 {
+        return;
+    }
+    let Some([total, free, ..]) = crate::sysreport::memory_status() else { return };
+    // The menu on 16 GiB systems can still show several GiB free before
+    // streaming the world. Shed oversized, reloadable translations there.
+    let bytes = kept()[3];
+    if total > 17 << 30 || bytes <= 512 << 20 || (free > 4 << 30 && bytes <= 768 << 20) {
+        return;
+    }
+    if let Err(error) = std::thread::Builder::new().name("larp-dxil-trim".into()).spawn(shed_dxil) {
+        tracing::warn!(%error, "could not start shader trim");
+    }
+}
+
 /// Drops translated DXIL bytecodes from non-replaced shaders once warmup has
 /// finished, keeping `Shader::container` and binding metadata resident. Late
 /// pipelines reload DXIL on demand via `Shader::dxil_bytes` without re-pinning.
@@ -139,21 +157,35 @@ pub(crate) fn shed_dxil() {
     };
     let mut count = 0u64;
     let mut freed = 0u64;
+    // Limit SSD traffic to large, idle translations. A live pipeline keeps
+    // its own Arc to the plan. Leave fallback and quad variants alone.
+    let mut candidates = Vec::new();
     for s in &snapshot {
-        for quad in [false, true] {
-            if let Some(bytes) = s.shed_dxil_if_safe(quad) {
-                count += 1;
-                freed += bytes;
-            }
+        let Some(Some(t)) = s.translated.get() else { continue };
+        if t.replaced || t.plan.get().is_some_and(|p| Arc::strong_count(p) > 1) {
+            continue;
         }
-        if let Some(bytes) = s.shed_unreplaced_if_safe() {
+        let Ok(lock) = t.dxil.try_lock() else { continue };
+        if let Some(bytes) = lock.as_ref()
+            && bytes.len() >= 64 << 10 && Arc::strong_count(bytes) == 1
+        {
+            candidates.push((bytes.len(), s));
+        }
+    }
+    candidates.sort_unstable_by_key(|(len, _)| std::cmp::Reverse(*len));
+    for (i, (_, s)) in candidates.into_iter().take(3072).enumerate() {
+        if kept()[3] <= 512 << 20 || freed >= 320 << 20 {
+            break;
+        }
+        if i % 8 == 0 {
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        if let Some(bytes) = s.shed_dxil_if_safe(false) {
             count += 1;
             freed += bytes;
         }
     }
-    if count > 0 {
-        tracing::info!(count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
-    }
+    tracing::info!(count, freed_mb = freed >> 20, "shader translations: trimmed inactive DXIL after warmup");
 }
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
@@ -800,7 +832,8 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed)
+        || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let frame = crate::frame::current();
