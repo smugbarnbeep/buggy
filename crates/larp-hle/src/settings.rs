@@ -1366,7 +1366,7 @@ mod tests {
     fn upscaler_scale_env_takes_the_choice_names() {
         assert_eq!(
             scale_from_env("quality"),
-            Some(("quality".to_owned(), 2.0 / 3.0))
+            Some(("quality".to_owned(), 0.75))
         );
         assert_eq!(
             scale_from_env(" Ultra Performance "),

@@ -552,7 +552,7 @@ mod sampler {
     /// name.
     const MODES: [(f64, &str); 5] = [
         (1.0, "menu.choice.native"),
-        (2.0 / 3.0, "menu.choice.quality"),
+        (0.75, "menu.choice.quality"),
         (0.58, "menu.choice.balanced"),
         (0.5, "menu.choice.performance"),
         (1.0 / 3.0, "menu.choice.ultra_performance"),
