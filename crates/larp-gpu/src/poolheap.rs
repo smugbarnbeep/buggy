@@ -552,6 +552,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         desc: D3D12_RESOURCE_DESC,
         size: u64,
         alignment: u64,
+        /// A texture the host gave no size in tiles for: placed whole.
+        untiled: bool,
         heap: usize,
         /// Console byte span and per-page sub-ranges (`larpcity/larp#1816`).
         bytes: u64,
@@ -572,8 +574,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     // of a reserved texture mapped (3D textures need the third tier).
     let tier = options.TiledResourcesTier.0;
     // (Measured on Windows NVIDIA only: AMD and Wine keep the placed layout
-    // until they are tried, CONTRIBUTING.md Rule 2.)
-    let tiled = alias_tiled() && one_heap && tier >= D3D12_TILED_RESOURCES_TIER_2.0 && !host.is_amd() && !crate::host::on_wine();
+    // until they are tried, CONTRIBUTING.md Rule 2. On AMD `LARP_ALIAS_TILED=1`
+    // tries it: issue 1307 measured 1,062 MB less in the pool on an RX 6600 XT.)
+    let tiled = alias_tiled()
+        && one_heap
+        && tier >= D3D12_TILED_RESOURCES_TIER_2.0
+        && (!host.is_amd() || alias_tiled_on_amd())
+        && !crate::host::on_wine();
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
     // Each member's pages, in address order, each once.
@@ -589,8 +596,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         if its.is_empty() {
             continue;
         }
-        let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-            (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
+        let (size, alignment, untiled) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64, false)
         } else {
             // SAFETY: a plain query on a live device.
             let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
@@ -604,6 +611,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             (
                 info.SizeInBytes.max(castable.map_or(0, |c| c.0)).max(in_tiles.unwrap_or(0)),
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
+                tiled && in_tiles.is_none(),
             )
         };
         for &page in &its {
@@ -621,6 +629,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             desc: m.desc,
             size,
             alignment,
+            untiled,
             heap: if one_heap { 0 } else { kind(&m.desc) },
             bytes: (m.end - address) as u64,
             spans,
@@ -710,12 +719,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let (offsets, placed) = if tiled {
         // Tiles (module comment, "Tiled"): what cannot be reserved (depth
         // and stencil, which the host refuses in tiles; a 3D texture under
-        // the third tier) is placed whole in the same heap
-        // (larpcity/larp#5693).
+        // the third tier; a texture the host gave no size in tiles for,
+        // after oloStar1337's dev-rx6600xt-4.7.3) is placed whole in the
+        // same heap (larpcity/larp#5693).
         let whole: Vec<bool> = ones
             .iter()
             .map(|o| {
-                (o.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0
+                o.untiled
+                    || (o.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL).0 != 0
                     || (o.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && tier < D3D12_TILED_RESOURCES_TIER_3.0)
             })
             .collect();
@@ -1073,6 +1084,19 @@ fn alias_tiled() -> bool {
             .is_none_or(|v| v.to_str().map(str::trim) != Some("0"));
         if !on {
             tracing::info!("alias pool: tiled layout disabled (LARP_ALIAS_TILED=0); using placed heaps");
+        }
+        on
+    })
+}
+
+/// Whether an AMD card's alias pool is laid out in tiles too
+/// (`LARP_ALIAS_TILED=1` or `on`; unset, the placed layout stays there).
+fn alias_tiled_on_amd() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_ALIAS_TILED").is_ok_and(|v| matches!(v.trim(), "1" | "on"));
+        if on {
+            tracing::info!("alias pool: tiled layout on an AMD card (LARP_ALIAS_TILED=1)");
         }
         on
     })
