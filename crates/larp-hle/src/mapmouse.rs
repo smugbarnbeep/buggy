@@ -95,6 +95,8 @@ const MIN_MAP_DRAG_SENS: f32 = 0.05;
 const MAX_MAP_DRAG_SENS: f32 = 50.0;
 /// A press moves this far (squared, client pixels) before it is a drag.
 const MAP_DRAG_THRESHOLD_SQ: i32 = 16;
+/// How far (squared, client pixels) the mouse moves before it takes the map's cursor from the pad.
+const MOUSE_WAKE_SQ: i32 = 4;
 /// A pulsed button is held at least this long and for this many polls of the pad.
 const PULSE_MIN_US: u64 = 60_000;
 const PULSE_MIN_POLLS: u32 = 2;
@@ -732,6 +734,8 @@ struct Ui {
     swallow_mmb: bool,
     swallow_rmb: bool,
     pulses: Vec<Pulse>,
+    /// Where the mouse was last seen on the map (client pixels).
+    mouse_at: Option<(i32, i32)>,
 }
 
 impl Ui {
@@ -744,7 +748,26 @@ impl Ui {
             swallow_mmb: false,
             swallow_rmb: false,
             pulses: Vec::new(),
+            mouse_at: None,
         }
+    }
+
+    /// A mouse move to `(x, y)` while the pad has the map's cursor: whether the mouse takes
+    /// it. Windows also sends `WM_MOUSEMOVE` when the mouse did not move (a window or the
+    /// cursor's shape changing under it), and one of those took the cursor from the pad, to
+    /// where the mouse lay (issue 1236). So the mouse takes it once it is `MOUSE_WAKE_SQ` from
+    /// where it was last seen; the first move seen on the map only says where that is.
+    fn wakes(&mut self, x: i32, y: i32) -> bool {
+        let Some((ax, ay)) = self.mouse_at else {
+            self.mouse_at = Some((x, y));
+            return false;
+        };
+        let (dx, dy) = (x - ax, y - ay);
+        let wakes = dx * dx + dy * dy >= MOUSE_WAKE_SQ;
+        if wakes {
+            self.mouse_at = Some((x, y));
+        }
+        wakes
     }
 
     fn push(&mut self, press: Press, now: u64) {
@@ -883,6 +906,12 @@ pub(crate) fn on_touchpad_zoom(delta: i32) {
     }
 }
 
+/// A stick of the pad moved: the pad takes the map's cursor back from the mouse, which
+/// held it until the map closed (issue 1236). The mouse takes it again when it moves.
+pub(crate) fn on_pad_stick() {
+    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+}
+
 /// The window's mouse messages (its thread). The title still gets them.
 pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
     if !*ON || BASE.load(Ordering::Relaxed) == 0 {
@@ -896,6 +925,10 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
     let now = now_us();
     match message {
         wm::WM_MOUSEMOVE => {
+            if !CURSOR_ACTIVE.load(Ordering::Relaxed) && !ui.wakes(x, y) {
+                return;
+            }
+            ui.mouse_at = Some((x, y));
             let Some(norm) = client_norm(hwnd, x, y) else {
                 return;
             };
@@ -909,6 +942,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             }
         }
         wm::WM_LBUTTONDOWN | wm::WM_MBUTTONDOWN => {
+            ui.mouse_at = Some((x, y));
             let norm = client_norm(hwnd, x, y).unwrap_or_else(cursor_norm);
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
@@ -1181,6 +1215,27 @@ mod tests {
         assert_eq!(map_stage_to_output([1920.0, 1080.0], (7680, 2160), (5120, 1440)), [2560.0, 720.0]);
         assert_eq!(map_stage_to_output([0.0, 0.0], (7680, 2160), (5120, 1440)), [1280.0, 0.0]);
         assert_eq!(map_stage_to_output([3840.0, 2160.0], (7680, 2160), (5120, 1440)), [3840.0, 1440.0]);
+    }
+
+    #[test]
+    fn a_mouse_message_without_a_move_leaves_the_cursor_to_the_pad() {
+        let mut ui = Ui::new();
+        ui.sync(true);
+        // The first message on the map: where the mouse lies, no move.
+        assert!(!ui.wakes(640, 360));
+        // Messages where it lies, or a pixel off (a sensor's jitter): still the pad's.
+        assert!(!ui.wakes(640, 360));
+        assert!(!ui.wakes(641, 360));
+        assert!(!ui.wakes(641, 361));
+        // Two pixels from where it was seen: the mouse moved.
+        assert!(ui.wakes(642, 360));
+        assert_eq!(ui.mouse_at, Some((642, 360)));
+        // Slow moves add up from there.
+        assert!(!ui.wakes(643, 360));
+        assert!(ui.wakes(644, 360));
+        // The map opening or closing forgets where it was.
+        ui.sync(false);
+        assert_eq!(ui.mouse_at, None);
     }
 
     #[test]

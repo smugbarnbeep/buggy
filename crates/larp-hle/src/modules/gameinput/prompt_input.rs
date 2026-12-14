@@ -7,14 +7,19 @@ fn axis_activity(before: f32, now: f32, deadzone: f32) -> bool {
         && (before.abs() <= deadzone || (now - before).abs() >= 0.04)
 }
 
+/// Whether a stick of the pad moved between two reads.
+pub(super) fn stick_activity(before: &PadState, now: &PadState) -> bool {
+    [
+        (before.left_x, now.left_x), (before.left_y, now.left_y),
+        (before.right_x, now.right_x), (before.right_y, now.right_y),
+    ].into_iter().any(|(before, now)| axis_activity(before, now, 0.25))
+}
+
 pub(super) fn pad_activity(before: &PadState, now: &PadState) -> bool {
     now.buttons & !before.buttons != 0
         || axis_activity(before.left_trigger, now.left_trigger, 0.15)
         || axis_activity(before.right_trigger, now.right_trigger, 0.15)
-        || [
-            (before.left_x, now.left_x), (before.left_y, now.left_y),
-            (before.right_x, now.right_x), (before.right_y, now.right_y),
-        ].into_iter().any(|(before, now)| axis_activity(before, now, 0.25))
+        || stick_activity(before, now)
 }
 
 pub(super) fn keys(keys: &[KeyState]) {

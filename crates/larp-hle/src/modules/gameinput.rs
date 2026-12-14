@@ -338,6 +338,10 @@ impl Packets {
         if prompt_input::pad_activity(&self.prompt_previous[slot], pad) && host::focused() {
             larp_game::prompts::note_input(style);
         }
+        // The map's cursor follows the stick again after the mouse had it (issue 1236).
+        if prompt_input::stick_activity(&self.prompt_previous[slot], pad) {
+            crate::mapmouse::on_pad_stick();
+        }
         self.prompt_previous[slot] = *pad;
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
