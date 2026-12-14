@@ -41,6 +41,8 @@ pub(crate) fn generation(device_id: u32) -> Option<AmdGen> {
         // Navi 21 (0x73bf: RX 6800, 6800 XT, 6900 XT; 0x73a5: RX 6950 XT), Navi 22 (0x73df:
         // RX 6700 XT, 6750 XT), Navi 23 (0x73ff, 0x73ef: RX 6600, 6600 XT, 6650 XT), Navi 24
         // (0x743f: RX 6400, 6500 XT).
+        // The RX 7600M XT (0x73f0, Navi 33) sits inside the Navi 23 range but is RDNA 3.
+        0x73f0 => Some(AmdGen::Rdna3),
         0x73a0..=0x73ff | 0x7420..=0x743f => Some(AmdGen::Rdna2),
         // Navi 31 (0x744c: RX 7900 XTX, XT, GRE), Navi 32 (0x747e: RX 7700 XT, 7800 XT),
         // Navi 33 (0x7480: RX 7600, 7600 XT).
@@ -99,6 +101,17 @@ mod tests {
         assert_eq!(generation(0x164e), None); // Ryzen 7000 desktop graphics
         assert_eq!(generation(0x7380), None);
         assert_eq!(generation(0x0000), None);
+    }
+
+    #[test]
+    fn rx_7600m_xt_is_rdna3_inside_the_navi23_range() {
+        assert_eq!(generation(0x73f0), Some(AmdGen::Rdna3)); // RX 7600M XT (Navi 33)
+        // Its neighbours in the range stay RDNA 2.
+        assert_eq!(generation(0x73ef), Some(AmdGen::Rdna2)); // RX 6650 XT
+        assert_eq!(generation(0x73f1), Some(AmdGen::Rdna2));
+        assert_eq!(generation(0x73ff), Some(AmdGen::Rdna2)); // RX 6600 XT
+        // So it gets no RX 6000 workarounds.
+        assert!(!rdna2_workarounds(generation(0x73f0), false));
     }
 
     #[test]
