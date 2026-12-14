@@ -3222,8 +3222,7 @@ impl State {
         let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This) else {
             return false;
         };
-        let out = matches!(self.quad_class(p), Quad::Pixels(0, _))
-            && !p.stages.first().is_some_and(|s| s.translated().stores || s.translated().stores_images);
+        let out = matches!(self.quad_class(p), Quad::Pixels(0, _)) && !p.first_writes;
         #[cfg(feature = "diagnostics")]
         if out {
             quad_count(QuadN::Skipped, 1);
@@ -4039,7 +4038,10 @@ impl State {
         if !compute {
             self.flush_replay(list);
         }
-        if compute || crate::cardzones::draws_by_pipeline() {
+        if crate::cardzones::summary() {
+            let zone = if p.uses_rt { "RT query passes" } else if compute { "compute passes" } else { "graphics passes" };
+            crate::cardzones::own(list, zone);
+        } else if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
@@ -4114,7 +4116,7 @@ impl State {
         }
         // Hoist per-draw invariant view-heap and live-serial setup once across
         // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
-        let list_ctx = if p.stages.iter().any(|s| s.plan.lists) {
+        let list_ctx = if p.uses_lists {
             match self.heaps[0] {
                 0 => None,
                 h => {
@@ -6231,6 +6233,7 @@ impl State {
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
+        let _tables_sample = crate::frametimes::sample(0);
         let handle = self.with_table_scratch(|state, scratch| {
             state.stage_lists(list, t, plan, compute, list_ctx, made, scratch)
         });
@@ -8204,7 +8207,7 @@ impl State {
             self.observe_rr_dispatch(p);
         }
         // Any dispatch/mesh or storing draw could modify indirect buffers read later.
-        if matches!(kind, DISPATCH | MESH) || p.stages.iter().any(|s| s.translated().stores) {
+        if matches!(kind, DISPATCH | MESH) || p.stores {
             list.bump_indirect_epoch();
             self.rect_indirect_cache = None;
         }

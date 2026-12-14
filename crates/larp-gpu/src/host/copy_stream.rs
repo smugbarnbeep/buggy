@@ -13,21 +13,25 @@ pub(super) struct Upload {
 
 pub(super) enum Plan {
     Direct(usize),
+    // Sorted destinations with no touching ranges. No merge is possible.
+    Separate(usize),
     Spans(Vec<CopySpan>),
 }
 
 /// The common case is grouped by destination, with increasing offsets.
-fn linear(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
+fn linear(n: usize, upload: &impl Fn(usize) -> Upload) -> Option<Plan> {
+    let mut adjacent = false;
     let mut previous = None;
     for index in 0..n {
         let c = upload(index);
-        let Some(end) = c.at.checked_add(c.len) else { return false };
+        let Some(end) = c.at.checked_add(c.len) else { return None };
         if c.len == 0 || previous.is_some_and(|(to, end)| c.to < to || (c.to == to && c.at < end)) {
-            return false;
+            return None;
         }
+        adjacent |= previous == Some((c.to, c.at));
         previous = Some((c.to, end));
     }
-    true
+    Some(if adjacent { Plan::Direct(n) } else { Plan::Separate(n) })
 }
 
 /// Also accept interleaved uploads when each destination is ordered on its
@@ -58,7 +62,9 @@ fn interleaved(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
 }
 
 pub(super) fn prepare(n: usize, upload: impl Fn(usize) -> Upload) -> Plan {
-    if linear(n, &upload) || (n >= 16 && interleaved(n, &upload)) {
+    if let Some(plan) = linear(n, &upload) {
+        plan
+    } else if n >= 2 && interleaved(n, &upload) {
         Plan::Direct(n)
     } else {
         Plan::Spans(copy_spans((0..n).map(|i| {
@@ -71,7 +77,7 @@ pub(super) fn prepare(n: usize, upload: impl Fn(usize) -> Upload) -> Plan {
 impl Plan {
     pub(super) fn is_empty(&self) -> bool {
         match self {
-            Self::Direct(n) => *n == 0,
+            Self::Separate(n) | Self::Direct(n) => *n == 0,
             Self::Spans(spans) => spans.is_empty(),
         }
     }
@@ -83,6 +89,13 @@ impl Plan {
         copy: impl FnMut(usize, u64, u64, u64),
     ) {
         match self {
+            Self::Separate(n) => {
+                let mut copy = copy;
+                for i in 0..*n {
+                    let c = upload(i);
+                    copy(i, c.at, c.offset, c.len);
+                }
+            }
             Self::Direct(n) => emit(
                 (0..*n).map(|i| (i, upload(i))),
                 copy,
@@ -141,6 +154,28 @@ mod tests {
         let mut sent = Vec::new();
         plan.emit(info, |index, at, offset, len| sent.push((index, at, offset, len)));
         assert_eq!(sent, [(0, 0, 0, 8), (2, 8, 8, 4)]);
+    }
+
+    #[test]
+    fn separated_linear_writes_need_no_merge_pass() {
+        let info = |i: usize| Upload { to: 1, from: 0, at: 12 * i as u64, offset: 8 * i as u64, len: 8, class: 0 };
+        let plan = prepare(64, info);
+        assert!(matches!(plan, Plan::Separate(64)));
+        let mut count = 0;
+        plan.emit(info, |i, at, offset, len| {
+            assert_eq!((i, at, offset, len), (count, count as u64 * 12, count as u64 * 8, 8));
+            count += 1;
+        });
+        assert_eq!(count, 64);
+    }
+
+    #[test]
+    fn small_batches_accept_independent_buffers_but_not_conflicts() {
+        let info = |i: usize| Upload { to: i % 2, from: 3, at: (i / 2 * 4) as u64, offset: 0, len: 4, class: 0 };
+        for n in 3..16 {
+            assert!(matches!(prepare(n, info), Plan::Direct(_)));
+            assert!(matches!(prepare(n, |i| info(i % 2)), Plan::Spans(_)));
+        }
     }
 
     #[test]

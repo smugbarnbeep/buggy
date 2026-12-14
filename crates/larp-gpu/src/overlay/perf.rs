@@ -269,8 +269,6 @@ mod sampler {
     const RATE_OVER_MS: f32 = 1000.0;
     /// The frames the lows and the longest frame are of: the last minute's.
     const LOWS_OVER_MS: f32 = 60_000.0;
-    /// The lows have a figure from this many frames on.
-    const LOWS_LEAST: usize = 100;
     /// The samples of the presents' count the presented rate is over (the
     /// last second's, at [`REFRESH`]).
     const PRESENT_SAMPLES: usize = 5;
@@ -739,7 +737,8 @@ mod sampler {
             let groups = crate::host::host().and_then(|h| h.video_memory_groups());
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
             let frame_time = if n > 0 { format!("{:.1} ms", sum / n as f32) } else { "-".to_owned() };
-            rows.push(device(cpu_name(), format!("{:.1} GB  {frame_time}", gb(crate::host::private_resident()))));
+            let resident = gb(crate::host::private_resident());
+            rows.push(device(cpu_name(), format!("{resident:.1} GB  {frame_time}")));
             if let Some((load, used, installed)) = ram() {
                 let total = format!("{:.0} GB RAM", gb(installed));
                 rows.push(pair(&total, Tone::Text, format!("{load}%  {:.1} GB", gb(used)), Tone::Value));
@@ -769,8 +768,8 @@ mod sampler {
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
             let mut sorted: Vec<f32> = self.times.iter().copied().collect();
-            sorted.sort_by(f32::total_cmp);
-            let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+            let mid = sorted.len() / 2;
+            let median = if sorted.is_empty() { 0.0 } else { *sorted.select_nth_unstable_by(mid, f32::total_cmp).1 };
             let top = longest.max(1000.0 / 30.0);
             let bars = self
                 .times
@@ -787,16 +786,10 @@ mod sampler {
             // The last minute's frames: the slowest hundredth and the
             // slowest thousandth of them, each as the mean of those
             // frames' times (at least one frame), and the longest.
-            let mut slowest: Vec<f32> = self.minute.iter().copied().collect();
-            slowest.sort_by(|a, b| b.total_cmp(a));
-            let low = |share: f32| {
-                let k = ((slowest.len() as f32 * share).ceil() as usize).max(1);
-                slowest[..k].iter().sum::<f32>() / k as f32
-            };
-            if slowest.len() >= LOWS_LEAST {
-                rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(low(0.01)), Tone::Value));
-                rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(low(0.001)), Tone::Value));
-                rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(slowest[0]), Tone::Dim));
+            if let Some([one, tenth, worst]) = super::frame_lows(self.minute.iter().copied()) {
+                rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(one), Tone::Value));
+                rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(tenth), Tone::Value));
+                rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(worst), Tone::Dim));
             } else {
                 for key in ["perf.1pct_low", "perf.01pct_low", "perf.longest"] {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
@@ -812,7 +805,7 @@ mod sampler {
             // (`crate::cardmem`) and the budget, then that memory by the
             // layer's pools ([`memory`]); and the PC's memory shared with
             // the card once it is used.
-            rows.push(line("RAM", format!("{:.1} GB", gb(crate::host::private_resident())), Tone::Value));
+            rows.push(line("RAM", format!("{resident:.1} GB"), Tone::Value));
             if let Some(g) = groups {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());

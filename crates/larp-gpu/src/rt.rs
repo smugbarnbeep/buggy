@@ -1514,21 +1514,13 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     if let Some(title) = title
         && let Some(s) = map_read().as_ref().and_then(|m| m.get(&title)).filter(|s| s.top)
     {
-        list.keep(&s.resource);
-        keep_span(list, &s.span);
-        if let Some(holds) = &s.holds {
-            keep_holds(list, holds);
-        }
-        if let Some(r) = &s.ranges {
-            list.hold(Box::new(r.clone()));
-        }
-        let array = match &s.range {
-            Some(r) => {
-                list.hold(Box::new(r.clone()));
-                pool + r.at
-            }
-            None => pool,
-        };
+        list.keep_group(&s.resource, |keep| {
+            keep.arc(&s.span);
+            keep.arc(&s.holds);
+            keep.arc(&s.ranges);
+            keep.arc(&s.range);
+        });
+        let array = s.range.as_ref().map_or(pool, |r| pool + r.at);
         count(hash, P_BOUND_HOST);
         return Some((s.gpu, array));
     }
@@ -2215,20 +2207,18 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // A slot the title wrote with another view since is let go of here.
-    let entries: Vec<(u64, u64)> = heap_slots()
+    let mut entries: smallvec::SmallVec<[(u64, u64); 16]> = heap_slots()
         .as_ref()
         .map(|s| s.by_handle.iter().map(|(&h, &(t, _))| (h, t)).collect())
         .unwrap_or_default();
-    let stale: Vec<u64> = entries
-        .iter()
-        .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
-        .map(|&(h, _)| h)
-        .collect();
-    let unmade: Vec<u64> = {
+    entries.retain(|entry| crate::descriptor::structure_view_at(entry.0) != Some(entry.1));
+    let unmade: smallvec::SmallVec<[u64; 16]> = {
         let mut s = heap_slots();
         let s = s.get_or_insert_with(Slots::default);
-        for h in &stale {
-            if let Some((_, Some(old))) = s.by_handle.remove(h) {
+        for (h, title) in &entries {
+            // A concurrent write may already have replaced the stale slot.
+            if s.by_handle.get(h).is_some_and(|(current, _)| current == title)
+                && let Some((_, Some(old))) = s.by_handle.remove(h) {
                 crate::host::retire(old);
             }
         }
@@ -2237,17 +2227,16 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     for handle in unmade {
         crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
     }
-    let mut titles: Vec<u64> = Vec::new();
+    let mut titles = smallvec::SmallVec::<[u64; 16]>::new();
     let mut shown = 0usize;
     if let Some(s) = heap_slots().as_ref() {
         for (title, now) in s.by_handle.values() {
             if let Some(now) = now {
                 shown += 1;
-                list.keep(&now.resource);
-                keep_span(list, &now.span);
-                if let Some(holds) = &now.holds {
-                    keep_holds(list, holds);
-                }
+                list.keep_group(&now.resource, |keep| {
+                    keep.arc(&now.span);
+                    keep.arc(&now.holds);
+                });
             }
             if !titles.contains(title) {
                 titles.push(*title);
@@ -2257,11 +2246,10 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
     if let Some(m) = map_read().as_ref() {
         for title in &titles {
             if let Some(s) = m.get(title).filter(|s| s.top) {
-                list.keep(&s.resource);
-                keep_span(list, &s.span);
-                if let Some(holds) = &s.holds {
-                    keep_holds(list, holds);
-                }
+                list.keep_group(&s.resource, |keep| {
+                    keep.arc(&s.span);
+                    keep.arc(&s.holds);
+                });
             }
         }
     }
@@ -2957,20 +2945,65 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
-    let mut geometries = job.geometries.clone();
+    let mut geometries = std::borrow::Cow::Borrowed(job.geometries.as_slice());
     for g in job.transforms.iter().map(|t| t.0) {
-        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
+        geometries.to_mut()[g].Anonymous.Triangles.Transform3x4 = stand_in;
     }
     for g in job.decodes.iter().map(|d| d.0) {
-        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
+        geometries.to_mut()[g].Anonymous.Triangles.IndexBuffer = stand_in;
     }
     for g in job.positions.iter().map(|p| p.0) {
-        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
+        geometries.to_mut()[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    job.info = prebuild_sizes(ready, job.top, job.flags & !0x20, job.count, &geometries, instances);
+}
+
+// D3D12 prebuild queries may inspect every CPU field but only nullness
+// of GPU addresses. Never reuse the actual BLAS/TLAS or its backing storage.
+#[derive(PartialEq, Eq, Hash)]
+struct SizeKey {
+    device: usize,
+    flags: i32,
+    top: bool,
+    count: u32,
+    instances: bool,
+    triangles: smallvec::SmallVec<[(i32, i32, i32, u32, u32, u64, bool, bool, bool); 2]>,
+}
+
+fn prebuild_sizes(ready: &Ready, top: bool, flags: u32, count: u32,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC], instances: u64,
+) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+    let inputs = host_inputs(top, flags, count, geometries, instances);
+    let query = || {
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        // SAFETY: host_inputs borrows the descriptions for this call.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        info
+    };
+    if geometries.len() > 2 { return query(); }
+    let mut key = SizeKey { device: std::ptr::from_ref(ready) as usize, flags: inputs.Flags.0,
+        top, count: inputs.NumDescs, instances: instances != 0, triangles: Default::default() };
+    for g in geometries {
+        if g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES { return query(); }
+        // SAFETY: the tag above selects Triangles.
+        let t = unsafe { g.Anonymous.Triangles };
+        key.triangles.push((g.Flags.0, t.IndexFormat.0, t.VertexFormat.0, t.IndexCount,
+            t.VertexCount, t.VertexBuffer.StrideInBytes, t.Transform3x4 != 0,
+            t.IndexBuffer != 0, t.VertexBuffer.StartAddress != 0));
+    }
+    thread_local! {
+        static SIZES: std::cell::RefCell<HashMap<SizeKey, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>> = Default::default();
+    }
+    if let Some(hit) = SIZES.with_borrow(|m| m.get(&key).copied()) { return hit; }
+    let info = query();
+    if info.ResultDataMaxSizeInBytes != 0 {
+        SIZES.with_borrow_mut(|m| {
+            if m.len() >= 256 { m.clear(); }
+            m.insert(key, info);
+        });
+    }
+    info
 }
 
 thread_local! {
@@ -3232,17 +3265,14 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     }
     let stand_in = ready.empty_gpu;
     let sized = header(inputs).and_then(|h| {
-        let mut geometries = Vec::new();
+        let mut geometries = smallvec::SmallVec::<[D3D12_RAYTRACING_GEOMETRY_DESC; 2]>::new();
         if !h.top {
             for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
                 geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let info = prebuild_sizes(ready, h.top, h.flags, h.count, &geometries, instances);
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {

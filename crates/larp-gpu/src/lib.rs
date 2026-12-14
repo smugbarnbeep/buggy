@@ -156,6 +156,7 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
+    audio_mmcss,
     alt_enter, ask_borderless, ask_display_mode, borderless_status, display_mode_status, on_background_thread,
     on_every_report, on_failure, on_frame_thread, on_report, on_window_input, set_frame_threads, window_input,
 };

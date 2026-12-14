@@ -233,12 +233,22 @@ pub fn texture_drop() -> u32 {
 /// bands only when it looks at a texture again, which may be seldom.
 /// (LarpCity PR #5691.)
 pub fn band_drop(band: u32) -> u32 {
-    BAND_CALLS.fetch_add(1, Relaxed);
-    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
+    let requested = texture_drop();
+    if band <= requested || requested >= MOST_TEXTURE_DROP {
+        return requested;
+    }
+    effective_drop(requested, PRESSURE_LEVEL.load(Relaxed) as u32, band)
 }
 
-/// Bands chosen since the start, for the pressure's periodic line.
-static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
+// With one level already removed, bands 0 and 1 are at the floor.
+// Under sustained card pressure band 2 is the first one that can help.
+// Keep band 3 at the player's detail until repeated allocation refusals.
+fn effective_drop(requested: u32, level: u32, band: u32) -> u32 {
+    if requested == 1 && level >= CARD_OVER_MOST && band == 2 {
+        return MOST_TEXTURE_DROP;
+    }
+    requested.max(adaptive_drop(level, band))
+}
 
 /// The levels the streaming pressure `level` takes off a texture in `band`:
 /// the farthest bands first, the nearest last, so what is in front of the
@@ -389,7 +399,8 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
-    let card_over = figures().is_some_and(|f| f.used > f.target());
+    let card = figures();
+    let card_over = card.is_some_and(|f| f.used > f.target());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
@@ -409,8 +420,8 @@ pub(crate) fn pressure_tick(frame: u64) {
     drop(g);
     // The pool's budget follows a new scene's demand while the card has room
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
-    if let Some(f) = figures() {
-        crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
+    if let Some(f) = card {
+        crate::pager::elastic_tick(f.used, texture_heap_room, f.target());
     }
 }
 
@@ -738,6 +749,16 @@ mod tests {
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
+    }
+
+    #[test]
+    fn one_level_preset_reacts_before_the_nearest_band() {
+        let bands = |level| [0u32, 1, 2, 3].map(|b| b.saturating_sub(effective_drop(1, level, b)));
+        assert_eq!(bands(0), [0, 0, 1, 2]);
+        assert_eq!(bands(1), bands(0));
+        assert_eq!(bands(2), [0, 0, 0, 2]);
+        assert_eq!(bands(3), bands(2));
+        assert_eq!(bands(4), [0, 0, 0, 1]);
     }
 
     #[test]

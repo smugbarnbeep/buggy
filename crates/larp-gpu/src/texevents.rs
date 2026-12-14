@@ -467,6 +467,8 @@ pub(crate) struct Hosted {
     /// (`crate::texheap::heap_of`), once made; 0: none of them (a heap of
     /// its own, or not made yet). (LarpCity PR #5691.)
     heap: AtomicU64,
+    /// Last relocation, to avoid repeatedly copying the same texture.
+    pub(crate) relocated_at: Option<u64>,
     /// The first title level from which every level's bytes were there at
     /// its last read that went into a copy (`NEVER_READ`,
     /// `NONE_THERE`): its views start there (`LARP_FILLED_LEVELS`, [`find`]);
@@ -678,6 +680,7 @@ impl Hosted {
             early_state: Default::default(),
             rest: SHADER_READ,
             heap: AtomicU64::new(0),
+            relocated_at: None,
             present: std::sync::atomic::AtomicU32::new(NEVER_READ),
         }
     }
@@ -738,6 +741,7 @@ impl Hosted {
             early_state: Default::default(),
             rest: self.rest,
             heap: AtomicU64::new(heap),
+            relocated_at: Some(crate::frame::current()),
             present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
         })
     }

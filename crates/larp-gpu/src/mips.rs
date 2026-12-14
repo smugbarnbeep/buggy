@@ -1284,9 +1284,11 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
     }
     let mut seen = crate::host::FastSet::default();
     let mut pending = Vec::new();
-    let mut note = |h: &Arc<Hosted>| {
+    let mut note = |h| {
+        let h: &Arc<Hosted> = h;
         if h.made().is_none() && !h.unmade() && seen.insert(Arc::as_ptr(h) as usize) {
-            pending.push(h.clone());
+            // Borrow from ops until dispatch. Only helpers need owned references.
+            pending.push(h);
         }
     };
     for op in ops.iter().rev() {
@@ -1318,7 +1320,7 @@ pub(crate) fn prepare_burst(ops: &[Op]) {
     });
     let share = pending.len().div_ceil(helpers.len() + 1);
     for (helper, chunk) in helpers.iter().zip(pending.chunks(share)) {
-        let _ = helper.give(chunk.to_vec());
+        let _ = helper.give(chunk.iter().copied().cloned().collect());
     }
 }
 
@@ -1644,8 +1646,7 @@ fn detile(
     // Every other eligible piece is detiled by compute instead; a piece whose
     // GPU preparation declines (kill-switch, no pass, no scratch) stays here
     // and is detiled by the CPU as before.
-    let mut cpu_parts = Vec::new();
-    for (level, slice, sub, f, rows, row_bytes, n) in parts {
+    parts.retain(|&(level, slice, sub, f, rows, row_bytes, n)| {
         let source = (|| {
             if !gpu || cpu || hashes { return None; }
             let m = &layout.mips[(level - shift) as usize];
@@ -1664,10 +1665,12 @@ fn detile(
             d.done.push((level, slice));
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
             d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
+            false
         } else {
-            cpu_parts.push((level, slice, sub, f, rows, row_bytes, n));
+            true
         }
-    }
+    });
+    let mut cpu_parts = parts;
     if cpu_parts.is_empty() {
         return d;
     }
@@ -1682,22 +1685,30 @@ fn detile(
         return d;
     };
     let mut copies = Vec::with_capacity(cpu_parts.len());
-    let slices: BTreeSet<u32> = cpu_parts.iter().map(|p| p.1).collect();
-    for slice in slices {
-        // (The title's slice in the layout as it is; the one slice of a
-        // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
-            cpu_parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+    // Preserve upload offsets and the original slice-major, then mip-major order.
+    // Each (slice, level) occurs once. A single slice is already in mip order.
+    if slices > 1 {
+        cpu_parts.sort_unstable_by_key(|p| (p.1, p.0));
+    }
+    let mut detile_parts = Vec::new();
+    for these in cpu_parts.chunk_by(|a, b| a.1 == b.1) {
+        let slice = these[0].1;
+        let shifted;
+        let (r, in_layout) = if whole {
+            (layout, slice)
+        } else {
+            shifted = relocated(layout, slice, offset, len, &pieces, shift);
+            (&shifted, 0)
+        };
+        detile_parts.clear();
+        detile_parts.extend(these.iter().map(|&(mip, _, _, footprint, rows, _, _)| {
+            crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows }
+        }));
+        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
+        for &(level, slice, sub, f, rows, row_bytes, _) in these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by
@@ -2138,7 +2149,12 @@ pub(crate) fn submission() {
     if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
         return;
     }
-    with_mips(|m| m.store.trim());
+    // Optional upkeep must not stall submission behind a streaming job.
+    if let Ok(mut guard) = MIPS.try_lock()
+        && let Some(m) = guard.as_mut()
+    {
+        m.store.trim();
+    }
     if compact_enabled() {
         check_compaction();
     }
@@ -2232,8 +2248,16 @@ fn check_compaction() {
         std::env::var("LARP_COMPACT_TEXTURES")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
     });
-    let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
+    let card = crate::cardmem::figures();
+    let figures = card.map(|f| (f.used, f.target()));
     let Some(card_over) = compaction_pressure(figures, always) else { return };
+    let (interval, textures, bytes) = compaction_limits(
+        !always && card.is_some_and(|f| f.budget < (10 << 30)),
+        card.is_some_and(|f| f.used > f.budget),
+    );
+    if crate::frame::current() % interval != 0 {
+        return;
+    }
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
     if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
@@ -2248,7 +2272,7 @@ fn check_compaction() {
     if let Ok(mut guard) = MIPS.try_lock()
         && let Some(m) = guard.as_mut()
     {
-        compact(m, &sparse);
+        compact(m, &sparse, textures, bytes, interval > 1);
     }
 }
 
@@ -2260,7 +2284,17 @@ fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool
     }
 }
 
-fn compact(m: &mut Mips, sparse: &[u64]) {
+// Spread copy bursts across frames on small cards. Once over the OS
+// budget keep reclaiming every frame to avoid prolonging paging.
+fn compaction_limits(small: bool, paging: bool) -> (u64, usize, u64) {
+    match (small, paging) {
+        (true, false) => (3, 16, 8 << 20),
+        (true, true) => (1, 24, 16 << 20),
+        _ => (1, COMPACT_MOST_TEXTURES, COMPACT_MOST_BYTES),
+    }
+}
+
+fn compact(m: &mut Mips, sparse: &[u64], max_textures: usize, max_bytes: u64, paced: bool) {
     let Some(host) = crate::host::host() else { return };
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
     // Kept textures there go first: nothing shows them.
@@ -2276,6 +2310,8 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
     }
     let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
     let mut blocked: HashSet<*const Hosted> = HashSet::new();
+    let mut pinned = HashSet::new();
+    let mut recently_moved = 0u64;
     for (index, slot) in m.slots.iter().enumerate() {
         let Some(r) = slot.record.as_ref() else { continue };
         let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
@@ -2284,7 +2320,10 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
         let movable = r.changes.is_empty()
             && hosted.settled()
             && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent);
-        if !movable {
+        let recent = hosted.relocated_at.is_some_and(|at| frame.saturating_sub(at) < 60);
+        if !movable || recent {
+            if recent { recently_moved += 1; }
+            pinned.insert(at);
             blocked.insert(key);
             continue;
         }
@@ -2298,7 +2337,7 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
     let mut order: Vec<Group> = groups
         .into_iter()
         .filter(|(key, g)| {
-            !blocked.contains(key)
+            let can_move = !blocked.contains(key)
                 && match g.name {
                     // Every user of it shows it: no open change took it.
                     Some(name) => m
@@ -2307,14 +2346,22 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
                         .get(&name)
                         .is_some_and(|s| Arc::ptr_eq(&s.hosted, &g.hosted) && s.users as usize == g.handles.len()),
                     None => g.handles.len() == 1,
-                }
+                };
+            if !can_move { pinned.insert(g.rank); }
+            can_move
         })
         .map(|(_, g)| g)
         .collect();
-    order.sort_by_key(|g| g.rank);
+    // Sparse heaps are already ordered by occupied bytes. Empty the ones
+    // with no known blockers first. Do not shuffle a pinned heap in calm frames.
+    if paced {
+        order.retain(|g| !pinned.contains(&g.rank));
+    }
+    order.sort_unstable_by_key(|g| (pinned.contains(&g.rank), g.rank));
+    RECENT_SKIPS.fetch_add(recently_moved, Relaxed);
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
     for g in order {
-        if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
+        if moved >= max_textures || bytes >= max_bytes || refused >= COMPACT_MOST_REFUSED {
             break;
         }
         let Some(old) = g.hosted.made() else { continue };
@@ -2350,6 +2397,8 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
 pub(crate) fn compacted() -> [u64; 4] {
     std::array::from_fn(|i| COMPACTED[i].load(Relaxed))
 }
+
+pub(crate) static RECENT_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
 /// answered from the store is still read and detiled as before, and the
@@ -3626,7 +3675,14 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{compaction_pressure, kept_limit};
+    use super::{compaction_limits, compaction_pressure, kept_limit};
+
+    #[test]
+    fn small_cards_pace_moves_but_do_not_skip_frames_when_over_budget() {
+        assert_eq!(compaction_limits(true, false), (3, 16, 8 << 20));
+        assert_eq!(compaction_limits(true, true), (1, 24, 16 << 20));
+        assert_eq!(compaction_limits(false, false), (1, 48, 32 << 20));
+    }
 
     #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {

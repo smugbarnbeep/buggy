@@ -428,6 +428,12 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
     let mut spans: Vec<CopySpan> = Vec::with_capacity(starts.len());
     let mut active = std::collections::BinaryHeap::new();
     for buffer in starts.chunk_by(|a, b| a.0 == b.0) {
+        // Most out-of-order destinations still have no overlapping writes.
+        // For these the sorted ranges already are the final copy plan.
+        if buffer.windows(2).all(|pair| pair[0].3 <= pair[1].1) {
+            spans.extend(buffer.iter().map(|&(_, from, copy, to)| CopySpan { copy, from, to }));
+            continue;
+        }
         let mut next = buffer.iter().peekable();
         let mut at = buffer[0].1;
         loop {
@@ -1780,11 +1786,11 @@ pub fn on_report(report: fn()) {
 
 /// What the runtime prints with each report in every build, release too
 /// (`larp-hle` gameinput's line).
-static ON_EVERY_REPORT: OnceLock<fn()> = OnceLock::new();
+static ON_EVERY_REPORT: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
 
 /// Sets what the runtime prints with each report, in every build.
 pub fn on_every_report(report: fn()) {
-    let _ = ON_EVERY_REPORT.set(report);
+    ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).push(report);
 }
 
 /// What each of the layer's threads that does a frame's work beside the
@@ -4294,6 +4300,19 @@ impl DeferredRefreshBatch<'_> {
     }
 }
 
+/// Borrow the list's lifetime tracking while retaining related GPU objects.
+pub(crate) struct Retained<'a>(&'a mut Deferred);
+
+impl Retained<'_> {
+    pub(crate) fn arc<T: Send + Sync + 'static>(&mut self, value: &Option<std::sync::Arc<T>>) {
+        if let Some(value) = value
+            && self.0.kept_ids.insert(std::sync::Arc::as_ptr(value) as usize)
+        {
+            self.0.held.push(Box::new(std::sync::Arc::clone(value)));
+        }
+    }
+}
+
 impl Deferred {
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
@@ -6525,6 +6544,17 @@ impl Drop for MmcssGuard {
     }
 }
 
+/// Only the audio decoder joins the audio scheduling class. Keep the
+/// registration on its original thread and leave the system policy alone.
+pub fn audio_mmcss() -> Option<impl Drop> {
+    if on_wine() { return None; }
+    let fns = avrt_fns()?;
+    let mut index = 0u32;
+    // SAFETY: the task name is nul terminated and the index is writable.
+    let handle = unsafe { (fns.set)(w!("Audio").as_ptr(), &mut index) };
+    (!handle.is_null()).then(|| MmcssGuard { task_handle: Some(handle) })
+}
+
 /// Elevates the current worker thread (`larp-relay` / `larp-land`): defaults
 /// to `THREAD_PRIORITY_ABOVE_NORMAL` on all CPUs to avoid Windows MMCSS
 /// real-time priority inversions (especially on hybrid P+E CPUs; credit:
@@ -7779,7 +7809,14 @@ impl Host {
         if owned.is_empty() {
             return;
         }
-        let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        // Preserve the original vector for homogeneous batches. In a mixed
+        // batch keep both lanes stable, including repeated writes.
+        let first = owned[0].copy.readback().is_some();
+        let (owned, up) = if owned.iter().skip(1).all(|s| s.copy.readback().is_some() == first) {
+            if first { (owned, Vec::new()) } else { (Vec::new(), owned) }
+        } else {
+            owned.into_iter().partition(|send| send.copy.readback().is_some())
+        };
         // Flush any pending alias-pool tile mappings on the graphics queue
         // ahead of uploads into newly created tiled alias-pool buffers
         // (`shadow::owned_copy`), and order the copy queue behind `tiles_fence`
@@ -10189,6 +10226,7 @@ impl Host {
         // (None where every list of the submission was left out: then only
         // the signal is sent.)
         if !lists.is_empty() {
+            let _submit_sample = crate::frametimes::sample(1);
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { crate::paging::execute(&self.queues[queue], lists) };
@@ -13503,6 +13541,12 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
+        self.keep_group(object, |_| {});
+    }
+
+    /// Take one lock for the resource and its backing allocations.
+    /// The callback must not re-enter the list.
+    pub(crate) fn keep_group(&self, object: &impl Interface, retain: impl FnOnce(&mut Retained<'_>)) {
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
@@ -13511,6 +13555,8 @@ impl HostList {
         {
             deferred.kept.push(object);
         }
+        // The same resource may be rebound with a different span.
+        retain(&mut Retained(&mut deferred));
     }
 
     /// Flushes a recording state's deduplicated COM holds into `deferred` under a
@@ -14392,6 +14438,7 @@ fn wait_long(event: HANDLE, what: &str) {
 /// does not end, a fence nothing signals) or not; a removed device found
 /// after that ends the run ([`wait_long`]).
 fn wait_card(event: HANDLE, what: &'static str) {
+    let _wait_sample = crate::frametimes::sample(2);
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     if cardwait::mode() != cardwait::Mode::Off {
         cardwait::wait(event, what, || {
@@ -15018,6 +15065,7 @@ impl Meter {
             let of_it = idle.checked_sub(IDLE_BEFORE.swap(idle, Ordering::Relaxed)).unwrap_or(idle);
             crate::hitch::frame(u64::from(us), of_it);
             crate::frametimes::note(now, now - before);
+            crate::frametimes::measure(us, frame_draws as u64);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -15327,7 +15375,8 @@ impl Meter {
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::sysreport::health(fps, draws);
-            if let Some(report) = ON_EVERY_REPORT.get() {
+            let reports = ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            for report in reports {
                 report();
             }
             #[cfg(feature = "diagnostics")]

@@ -61,18 +61,39 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    let Some([d0, d1]) = read::<[u32; 2]>(ib) else {
         return 0;
     };
-    let blocks = u64::from(d0 & 0x1FFFF);
-    let mut records = vec![0u8; (blocks * 16) as usize];
-    if records.is_empty() || crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        packed_indices_len(d0, d1, &records)
-    } else {
-        // The records could not be read: the furthest placement falls back
-        // to the format's maximum.
-        packed_indices_len(d0, d1, &[])
+    read_packed(d0, d1, |dst| crate::host::read_into((ib + 12) as *const u8, dst))
+}
+
+fn read_packed(d0: u32, d1: u32, fill: impl FnOnce(&mut [u8]) -> bool) -> u64 {
+    use std::cell::RefCell;
+    // Keep common geometry hot without pinning a worst-case 2 MiB per worker.
+    const KEEP: usize = 64 * 1024;
+    thread_local! {
+        static RECORDS: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
+    let len = (d0 as usize & 0x1ffff) * 16;
+    if len == 0 {
+        return packed_indices_len(d0, d1, &[]);
+    }
+    let scan = |dst: &mut [u8]| {
+        // A failed read may have written only a prefix. Never scan stale bytes.
+        packed_indices_len(d0, d1, if fill(dst) { dst } else { &[] })
+    };
+    if len > KEEP {
+        return scan(&mut vec![0; len]);
+    }
+    RECORDS.with(|slot| {
+        let Ok(mut buf) = slot.try_borrow_mut() else {
+            return scan(&mut vec![0; len]);
+        };
+        if buf.len() < len {
+            buf.resize(len.next_power_of_two(), 0);
+        }
+        scan(&mut buf[..len])
+    })
 }
 
 /// The header and block-record arithmetic of [`packed_indices`], pure: the
@@ -354,6 +375,29 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::packed_indices_len;
+
+    #[test]
+    fn packed_scratch_matches_fresh_reads() {
+        use super::read_packed;
+        for n in [0, 1, 4096, 17, 4097, 131071, 3] {
+            let mut bytes = vec![0; n * 16];
+            if n > 0 {
+                bytes[(n - 1) * 16..].copy_from_slice(&record(0x4000, n as u32));
+            }
+            let header = n as u32 | 0x80000000;
+            assert_eq!(read_packed(header, 55, |dst| {
+                dst.copy_from_slice(&bytes);
+                true
+            }), packed_indices_len(header, 55, &bytes));
+            assert_eq!(read_packed(header, 55, |_| false), packed_indices_len(header, 55, &[]));
+        }
+        read_packed(2, 0, |outer| {
+            outer.fill(1);
+            read_packed(1, 0, |inner| { inner.fill(2); true });
+            assert_eq!(outer, &[1; 32]);
+            true
+        });
+    }
 
     /// A 16-byte block record: `x` and `y` as the loaders read them.
     fn record(x: u32, y: u32) -> [u8; 16] {

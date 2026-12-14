@@ -1754,7 +1754,7 @@ fn elastic_next(
 /// One frame's step of the elastic budget (comment above), with the card's
 /// use, the free space in the texture heaps and the target: the new budget
 /// if it moved.
-pub(crate) fn elastic_tick(card: u64, room: u64, target: u64) -> Option<u64> {
+pub(crate) fn elastic_tick(card: u64, heap_room: impl FnOnce() -> u64, target: u64) -> Option<u64> {
     let base = ELASTIC_BASE.load(Relaxed);
     if base == 0 || ARENA[1].load(Relaxed) == 0 {
         return None;
@@ -1768,7 +1768,22 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64) -> Option<u64> {
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
     let (used, budget) = title_use();
-    let next = elastic_next(budget, base, ELASTIC_MOST.load(Relaxed), used, refused, calm, card, room, target);
+    let most = ELASTIC_MOST.load(Relaxed);
+    // Only growth can use slack. Avoid taking the texture allocator's
+    // locks on every frame, especially when the budget is already full.
+    let room = if refused != 0 && budget < most {
+        // Extra streaming pages also consume physical RAM. Leave the
+        // existing pool and its live allocations intact under pressure.
+        if crate::sysreport::memory_status().is_some_and(|[_, free, _, commit]| {
+            free < (1024 << 20) || commit < (1536 << 20)
+        }) {
+            return None;
+        }
+        heap_room()
+    } else {
+        0
+    };
+    let next = elastic_next(budget, base, most, used, refused, calm, card, room, target);
     if next == budget {
         return None;
     }
