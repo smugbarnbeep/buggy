@@ -2764,7 +2764,10 @@ mod tests {
             stage,
             hash: name.to_owned(),
             container: Vec::new(),
+            cull: false,
+            builder_spilled: OnceLock::new(),
             translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
