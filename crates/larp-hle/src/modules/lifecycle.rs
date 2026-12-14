@@ -151,6 +151,55 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    fn GetWindowDpiAwarenessContext(hwnd: HWND) -> isize;
+    fn AreDpiAwarenessContextsEqual(first: isize, second: isize) -> i32;
+}
+
+const PER_MONITOR_V2: isize = -4;
+
+struct PopupCreationDpi(isize);
+
+impl PopupCreationDpi {
+    fn enter(parent: HWND, style: u32) -> Option<Self> {
+        if !parent.is_null() || style & wm::WS_CHILD != 0 {
+            return None;
+        }
+        let on = |name| std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if !on("LARP_PRESENT_POPUP") || !on("LARP_BORDERLESS_EXACT")
+            || std::env::var("LARP_POPUP_DPI_CREATE").is_ok_and(|v| v.trim() == "0")
+        {
+            return None;
+        }
+        // SAFETY: the context applies to this thread and is restored on scope exit.
+        let previous = unsafe { SetThreadDpiAwarenessContext(PER_MONITOR_V2) };
+        if previous == 0 {
+            tracing::warn!("could not set per-monitor DPI for popup window creation");
+            return None;
+        }
+        Some(Self(previous))
+    }
+
+    fn report(&self, hwnd: HWND) {
+        if !hwnd.is_null() {
+            // SAFETY: CreateWindowEx just returned this live window; these calls only query it.
+            let per_monitor_v2 = unsafe {
+                AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(hwnd), PER_MONITOR_V2) != 0
+            };
+            tracing::info!(per_monitor_v2, "popup window creation DPI");
+        }
+    }
+}
+
+impl Drop for PopupCreationDpi {
+    fn drop(&mut self) {
+        // SAFETY: restore the DPI context returned on this same thread.
+        unsafe { SetThreadDpiAwarenessContext(self.0) };
+    }
+}
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -165,6 +214,7 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    let dpi = PopupCreationDpi::enter(parent, style);
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
@@ -172,6 +222,7 @@ pub extern "system" fn CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
+    if let Some(dpi) = dpi { dpi.report(hwnd); }
     hook(hwnd);
     hwnd
 }
@@ -191,6 +242,7 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    let dpi = PopupCreationDpi::enter(parent, style);
     let (x, y, width, height) = fit(parent, x, y, width, height);
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
@@ -198,6 +250,7 @@ pub extern "system" fn CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
+    if let Some(dpi) = dpi { dpi.report(hwnd); }
     hook(hwnd);
     hwnd
 }

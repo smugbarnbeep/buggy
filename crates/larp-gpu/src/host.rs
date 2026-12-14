@@ -14792,22 +14792,38 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
-/// Whether explicit VSync (`LARP_VSYNC=1`) was requested.
-pub(crate) fn vsync_requested() -> bool {
-    static VSYNC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *VSYNC.get_or_init(|| {
-        std::env::var("LARP_VSYNC")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+/// Requested host DXGI sync interval, with the existing boolean aliases.
+fn requested_sync_interval() -> u32 {
+    static INTERVAL: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *INTERVAL.get_or_init(|| {
+        let value = std::env::var("LARP_VSYNC").unwrap_or_default();
+        let interval = match value.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "off" | "false" => 0,
+            "1" | "on" | "true" => 1,
+            "2" => 2,
+            "3" => 3,
+            "4" => 4,
+            _ => {
+                tracing::warn!(%value, "LARP_VSYNC: expected 0..4; using 0");
+                0
+            }
+        };
+        tracing::info!(interval, "requested DXGI Present sync interval");
+        interval
     })
 }
 
+pub(crate) fn vsync_requested() -> bool {
+    requested_sync_interval() != 0
+}
+
 /// Resolved `(sync_interval, flags)` for `IDXGISwapChain::Present`.
-/// When `LARP_VSYNC=1`, uses `Present(1, 0)` on plain/FSR/XeSS paths and on
-/// Streamline DLSS-G when `is_vsync_support_available` is supported (falling
+/// A nonzero interval disables tearing for that Present call. This applies to
+/// plain/FSR/XeSS and Streamline DLSS-G where supported (falling
 /// back to `Present(0, 0)` if Streamline explicitly reports VSync unsupported).
 pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
-    if vsync_requested() {
+    let interval = requested_sync_interval();
+    if interval != 0 {
         if crate::streamline::active()
             && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Dlss)
             && crate::streamline::dlssg_vsync_supported() == Some(false)
@@ -14821,7 +14837,7 @@ pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
             }
             return (0, DXGI_PRESENT(0));
         }
-        return (1, DXGI_PRESENT(0));
+        return (interval, DXGI_PRESENT(0));
     }
     (0, present_flags())
 }
@@ -15649,7 +15665,8 @@ impl Host {
                 crate::xefg::before_present();
                 #[cfg(windows)]
                 crate::antilag::before_present(&p.swap_chain);
-                presented(p.swap_chain.Present(0, present_flags()));
+                let (interval, flags) = present_params();
+                presented(p.swap_chain.Present(interval, flags));
                 crate::xefg::after_present();
                 crate::hitch::since(crate::hitch::What::Present, called);
                 if flown != 0 {
@@ -17033,7 +17050,89 @@ pub fn display_mode_status() -> String {
 /// borderless fullscreen safely on its own Win32 message-loop thread.
 const WM_APP_BORDERLESS: u32 = 0x8000 + 0x4C;
 
+static EXACT_POPUP_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn presentation_env_on(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+}
+
+struct PopupDpi(isize);
+
+impl PopupDpi {
+    fn enter() -> Self {
+        // SAFETY: affects only this thread and restores the previous context on drop.
+        Self(unsafe { SetThreadDpiAwarenessContext(-4) })
+    }
+}
+
+impl Drop for PopupDpi {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: this is the previous context returned for the same thread.
+            unsafe { SetThreadDpiAwarenessContext(self.0) };
+        }
+    }
+}
+
+/// On the window thread, preserve the exact popup's non-client geometry.
+fn exact_popup_message(hwnd: HWND, message: u32, lparam: isize) -> bool {
+    if hwnd.0.is_null() || EXACT_POPUP_HWND.load(Ordering::Acquire) != hwnd.0 as usize {
+        return false;
+    }
+    if message == WM_NCDESTROY {
+        EXACT_POPUP_HWND.store(0, Ordering::Release);
+        let mut saved = WINDOWED.lock().unwrap_or_else(|e| e.into_inner());
+        if saved.as_ref().is_some_and(|w| w.hwnd == hwnd.0 as usize) {
+            *saved = None;
+        }
+        BORDERLESS_NOW.store(false, Ordering::Relaxed);
+        return false;
+    }
+    if message == WM_NCCALCSIZE {
+        return true;
+    }
+    if message != WM_WINDOWPOSCHANGING || lparam == 0 || SWITCHING.load(Ordering::Relaxed) {
+        return false;
+    }
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    // SAFETY: WM_WINDOWPOSCHANGING supplies a writable WINDOWPOS on this thread.
+    unsafe {
+        let pos = &mut *(lparam as *mut WINDOWPOS);
+        if IsIconic(hwnd).as_bool() || pos.flags.contains(SWP_HIDEWINDOW)
+            || pos.flags.contains(SWP_NOMOVE | SWP_NOSIZE)
+            || (!pos.flags.contains(SWP_NOMOVE) && (pos.x <= -32000 || pos.y <= -32000))
+        {
+            return false;
+        }
+        let _dpi = PopupDpi::enter();
+        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        let (width, height) = (m.right - m.left, m.bottom - m.top);
+        if width <= 0 || height <= 0 {
+            return false;
+        }
+        let changed = (!pos.flags.contains(SWP_NOMOVE) && (pos.x != m.left || pos.y != m.top))
+            || (!pos.flags.contains(SWP_NOSIZE) && (pos.cx != width || pos.cy != height));
+        if changed {
+            (pos.x, pos.y, pos.cx, pos.cy) = (m.left, m.top, width, height);
+            pos.flags = SET_WINDOW_POS_FLAGS(pos.flags.0 & !(SWP_NOMOVE | SWP_NOSIZE).0);
+        }
+        true
+    }
+}
+
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    if exact_popup_message(HWND(hwnd), message, lparam) {
+        return true;
+    }
     // The startup display mode (`LARP_DISPLAY_MODE`): borderless once, on the window's thread.
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
@@ -17156,6 +17255,7 @@ fn switch_borderless(hwnd: HWND) {
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
+            EXACT_POPUP_HWND.store(0, Ordering::Release);
             SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
             let _ = SetWindowPlacement(hwnd, &was.placement);
@@ -17170,6 +17270,9 @@ fn switch_borderless(hwnd: HWND) {
             tracing::debug!("Alt+Enter: the window is back as it was");
             return;
         }
+        let exact_popup = presentation_env_on("LARP_PRESENT_POPUP") && presentation_env_on("LARP_BORDERLESS_EXACT");
+        let diagnostics = exact_popup || presentation_env_on("LARP_PRESENT_DIAGNOSTICS");
+        let _dpi = exact_popup.then(PopupDpi::enter);
         let mut placement = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         if GetWindowPlacement(hwnd, &mut placement).is_err()
@@ -17182,7 +17285,14 @@ fn switch_borderless(hwnd: HWND) {
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         let frame = WS_OVERLAPPEDWINDOW.0 as isize;
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
+        let style_now = if exact_popup {
+            let remove = WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_MINIMIZE | WS_MAXIMIZE;
+            EXACT_POPUP_HWND.store(hwnd.0 as usize, Ordering::Release);
+            (style & !frame & !(remove.0 as isize)) | WS_POPUP.0 as isize
+        } else {
+            style & !frame
+        };
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style_now);
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
         // Only trim 1px off borderless height when the swap chain exceeds the monitor's
@@ -17206,7 +17316,7 @@ fn switch_borderless(hwnd: HWND) {
         // Windows Shell may not treat the window as fullscreen and leave the taskbar on top.
         // Promote to HWND_TOPMOST while active (cleared on WM_ACTIVATE WA_INACTIVE for Alt+Tab).
         let z_after = if avoid_direct_flip { HWND_TOPMOST } else { HWND_TOP };
-        let _ = SetWindowPos(
+        let positioned = SetWindowPos(
             hwnd,
             Some(z_after),
             m.left,
@@ -17215,6 +17325,55 @@ fn switch_borderless(hwnd: HWND) {
             borderless_h,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
+        if exact_popup && positioned.is_err() {
+            EXACT_POPUP_HWND.store(0, Ordering::Release);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
+            let _ = SetWindowPlacement(hwnd, &placement);
+            let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            tracing::warn!("exact popup positioning failed; restored original window");
+            return;
+        }
+        if diagnostics {
+            let mut outer = RECT::default();
+            let mut client = RECT::default();
+            let mut outer_known = GetWindowRect(hwnd, &mut outer).is_ok();
+            let mut corrected = false;
+            if exact_popup && positioned.is_ok() && outer_known {
+                // Win32 can round the requested size when the window and thread
+                // have different DPI contexts. Correct only a small discrepancy.
+                let dx = m.left - outer.left;
+                let dy = m.top - outer.top;
+                let dw = (m.right - m.left) - (outer.right - outer.left);
+                let dh = (m.bottom - m.top) - (outer.bottom - outer.top);
+                let delta = [dx, dy, dw, dh];
+                if delta.iter().any(|&n| n != 0) && delta.iter().all(|&n| n.abs() <= 2) {
+                    corrected = SetWindowPos(
+                        hwnd,
+                        None,
+                        m.left + dx,
+                        m.top + dy,
+                        (m.right - m.left) + dw,
+                        borderless_h + dh,
+                        SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+                    ).is_ok();
+                    outer_known = GetWindowRect(hwnd, &mut outer).is_ok();
+                }
+            }
+            let client_known = GetClientRect(hwnd, &mut client).is_ok();
+            tracing::info!(
+                exact_popup,
+                corrected,
+                positioned = positioned.is_ok(),
+                outer_exact = outer_known && outer == m,
+                outer = ?outer,
+                client_known,
+                client = ?client,
+                monitor = ?m,
+                style = format_args!("{:#x}", GetWindowLongPtrW(hwnd, GWL_STYLE) as u32),
+                "borderless presentation geometry"
+            );
+        }
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(Windowed { hwnd: hwnd.0 as usize, style, ex_style, placement, topmost: avoid_direct_flip });
         BORDERLESS_NOW.store(true, Ordering::Relaxed);
