@@ -2537,6 +2537,14 @@ const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
 /// play log 17). Fewer reports: left out only when `LARP_AMD_LEAVE_OUT` names it.
 const AMD_MESH_ASKED: &str = "4cc64e0e379e2541";
 
+/// Pixel program of the instanced stadium seats (Catalan Key / Courtland Park
+/// tennis complex, also the crate maze of the mushroom trip). On an RX 7000
+/// (RDNA 3, 7900 XT / XTX) card the driver hangs the GPU (0x887A0006, no page
+/// fault) at its indirect mesh draw, whatever the other programs: larp-amd #1275,
+/// #1134 (narrowed to this one program by xSimple-Jack, #1061), #1264. Left out
+/// by default on an RX 7000 card ([`amd_leave_out`]); its draws are not drawn.
+const AMD_PIXEL_RX7000: &str = "b5640b1075483a54";
+
 /// Whether an AMD card's PCI device id is an RX 9000 card (RDNA 4: Navi 48
 /// 0x7550, Navi 44 0x7590), by the id and not by its driver.
 fn amd_rx9000(device_id: u32) -> bool {
@@ -2544,11 +2552,12 @@ fn amd_rx9000(device_id: u32) -> bool {
 }
 
 /// The programs `LARP_AMD_LEAVE_OUT` leaves out on an AMD card: unset or
-/// `default`, [`AMD_MESH_RX9000`] on an RX 9000 card and none on others; `off`
-/// (or `0`, `none`), none; else a list of `default`, `on` (or `1`: that
-/// program on any AMD card, an RX 7000 too) and 16-digit hashes, as
-/// `default,4cc64e0e379e2541`. A list without `default` replaces it.
-fn amd_leave_out_list(value: Option<&str>, rx9000: bool) -> Vec<String> {
+/// `default`, [`AMD_MESH_RX9000`] on an RX 9000 card, [`AMD_PIXEL_RX7000`] on an
+/// RX 7000 card (`rdna3`) and none on others; `off` (or `0`, `none`), none; else
+/// a list of `default`, `on` (or `1`: [`AMD_MESH_RX9000`] on any AMD card) and
+/// 16-digit hashes, as `default,4cc64e0e379e2541`. A list without `default`
+/// replaces the defaults.
+fn amd_leave_out_list(value: Option<&str>, rx9000: bool, rdna3: bool) -> Vec<String> {
     let value = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
     if matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
         return Vec::new();
@@ -2557,6 +2566,7 @@ fn amd_leave_out_list(value: Option<&str>, rx9000: bool) -> Vec<String> {
     for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
         let add = match token.as_str() {
             "default" if rx9000 => AMD_MESH_RX9000.to_owned(),
+            "default" if rdna3 => AMD_PIXEL_RX7000.to_owned(),
             "default" => continue,
             "on" | "1" => AMD_MESH_RX9000.to_owned(),
             h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => token,
@@ -2575,9 +2585,11 @@ fn amd_leave_out() -> &'static [String] {
     HASHES.get_or_init(|| {
         let ids = crate::host::host().and_then(|h| h.adapter_ids());
         match ids {
-            Some((0x1002, device)) => {
-                amd_leave_out_list(std::env::var("LARP_AMD_LEAVE_OUT").ok().as_deref(), amd_rx9000(device))
-            }
+            Some((0x1002, device)) => amd_leave_out_list(
+                std::env::var("LARP_AMD_LEAVE_OUT").ok().as_deref(),
+                amd_rx9000(device),
+                crate::amdgen::generation(device) == Some(crate::amdgen::AmdGen::Rdna3),
+            ),
             _ => Vec::new(),
         }
     })
@@ -2588,6 +2600,9 @@ fn amd_leave_out_why(hash: &str) -> &'static str {
     match hash {
         AMD_MESH_RX9000 => {
             "AMD RX 9000: the driver loses the device at this mesh program's dispatch (LARP_AMD_LEAVE_OUT=off draws it)"
+        }
+        AMD_PIXEL_RX7000 => {
+            "AMD RX 7000: the driver hangs at this program's indirect draws (stadium seats); LARP_AMD_LEAVE_OUT=off draws it"
         }
         AMD_MESH_ASKED => "AMD: named in LARP_AMD_LEAVE_OUT (mesh program of a second crash record)",
         _ => "AMD: named in LARP_AMD_LEAVE_OUT",
@@ -2718,14 +2733,27 @@ mod tests {
 
     #[test]
     fn amd_leave_out_defaults_and_switch() {
-        let rx9000 = |v: Option<&str>| amd_leave_out_list(v, true);
-        let other = |v: Option<&str>| amd_leave_out_list(v, false);
+        let rx9000 = |v: Option<&str>| amd_leave_out_list(v, true, false);
+        let other = |v: Option<&str>| amd_leave_out_list(v, false, false);
+        let rx7000 = |v: Option<&str>| amd_leave_out_list(v, false, true);
         // Unset or default: the RX 9000 program on an RX 9000 card, none elsewhere.
         assert_eq!(rx9000(None), vec![AMD_MESH_RX9000]);
         assert_eq!(rx9000(Some("")), vec![AMD_MESH_RX9000]);
         assert_eq!(rx9000(Some("default")), vec![AMD_MESH_RX9000]);
         assert!(other(None).is_empty());
         assert!(other(Some("default")).is_empty());
+        // An RX 7000 card: the stadium pixel program, not the RX 9000 mesh program.
+        assert_eq!(rx7000(None), vec![AMD_PIXEL_RX7000]);
+        assert_eq!(rx7000(Some("default")), vec![AMD_PIXEL_RX7000]);
+        assert!(rx7000(Some("off")).is_empty());
+        assert!(rx7000(Some("none")).is_empty());
+        // A list without default replaces it; with default it is added to.
+        assert_eq!(rx7000(Some("4cc64e0e379e2541")), vec![AMD_MESH_ASKED]);
+        assert_eq!(rx7000(Some("default,4cc64e0e379e2541")), vec![AMD_PIXEL_RX7000, AMD_MESH_ASKED]);
+        // on keeps its meaning (the RX 9000 mesh program), also on an RX 7000 card.
+        assert_eq!(rx7000(Some("on")), vec![AMD_MESH_RX9000]);
+        // The hash can still be named on any card.
+        assert_eq!(other(Some("b5640b1075483a54")), vec![AMD_PIXEL_RX7000]);
         // off draws it.
         assert!(rx9000(Some("off")).is_empty());
         assert!(rx9000(Some(" 0 ")).is_empty());
