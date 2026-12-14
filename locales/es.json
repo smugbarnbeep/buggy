@@ -30,7 +30,7 @@
         "controls.keyboard_driving.label": "Conducción con teclado",
         "controls.saved.keyboard_driving": "Conducción con teclado -> {0} (guardado en {1}; requiere reiniciar).",
         "look.bench.no_route": "Sin ruta: falta benchmark\\route-1.txt junto a larp.exe.",
-        "look.bench.record.about": "Graba el recorrido de la cámara mientras juegas, desde que se cierra este menú hasta F11. Sustituye la ruta anterior.",
+        "look.bench.record.about": "Graba el recorrido de la cámara mientras juegas, desde que se cierra este menú hasta F11. Se guarda como una ruta nueva; las rutas que ya hay se conservan.",
         "look.bench.record.label": "Grabar una ruta",
         "look.bench.record.value": "Grabar",
         "look.bench.route": "Ruta: {0} s.",

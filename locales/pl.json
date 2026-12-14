@@ -28,7 +28,7 @@
         "controls.keyboard_driving.label": "Sterowanie jazdą z klawiatury",
         "controls.saved.keyboard_driving": "Sterowanie jazdą z klawiatury -> {0} (zapisano w {1}; wymagany restart).",
         "look.bench.no_route": "Brak trasy: brakuje benchmark\\route-1.txt obok larp.exe.",
-        "look.bench.record.about": "Nagrywa przejazd kamery podczas gry, od zamknięcia tego menu do F11. Zastępuje poprzednią trasę.",
+        "look.bench.record.about": "Nagrywa przejazd kamery podczas gry, od zamknięcia tego menu do F11. Zostaje zapisana jako nowa trasa; istniejące trasy pozostają.",
         "look.bench.record.label": "Nagraj trasę",
         "look.bench.record.value": "Nagraj",
         "look.bench.route": "Trasa: {0} s.",

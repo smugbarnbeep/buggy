@@ -31,7 +31,7 @@
         "controls.keyboard_driving.label": "鍵盤駕駛",
         "controls.saved.keyboard_driving": "鍵盤駕駛 -> {0}（已儲存到 {1}；需要重新啟動）。",
         "look.bench.no_route": "沒有路線：larp.exe 旁缺少 benchmark\\route-1.txt。",
-        "look.bench.record.about": "在你遊玩時錄製攝影機的行進，從關閉此選單到按下 F11 為止。會取代先前的路線。",
+        "look.bench.record.about": "在你遊玩時錄製攝影機的行進，從關閉此選單到按下 F11 為止。會儲存為一條新路線，既有的路線保持不變。",
         "look.bench.record.label": "錄製路線",
         "look.bench.record.value": "錄製",
         "look.bench.route": "路線：{0} 秒。",

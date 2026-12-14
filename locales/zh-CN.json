@@ -32,7 +32,7 @@
         "controls.keyboard_driving.label": "键盘驾驶",
         "controls.saved.keyboard_driving": "键盘驾驶 -> {0}（已保存到 {1}；需要重启）。",
         "look.bench.no_route": "没有路线：larp.exe 旁缺少 benchmark\\route-1.txt。",
-        "look.bench.record.about": "在你游玩时录制摄像机的行进，从关闭此菜单到按下 F11 为止。会替换之前的路线。",
+        "look.bench.record.about": "在你游玩时录制摄像机的行进，从关闭此菜单到按下 F11 为止。会保存为一条新路线，已有的路线保持不变。",
         "look.bench.record.label": "录制路线",
         "look.bench.record.value": "录制",
         "look.bench.route": "路线：{0} 秒。",
