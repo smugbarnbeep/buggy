@@ -42,6 +42,9 @@ static MISSES: AtomicU64 = AtomicU64::new(0);
 /// (`larp_shader::emit::set_learned_no_live_quads`): one 16-digit hash a line.
 const LEARNED_FILE: &str = "no-live-quads-learned.txt";
 static LEARNED_PATH: OnceLock<PathBuf> = OnceLock::new();
+/// The programs the learned list had when this run started: those a translation of this run took
+/// (`larp_shader::emit::learned_takes`), not those learned since.
+static LEARNED_AT_START: OnceLock<Vec<u64>> = OnceLock::new();
 
 pub fn use_shader_cache(dir: PathBuf) {
     let learned_path = dir.join(LEARNED_FILE);
@@ -56,6 +59,7 @@ pub fn use_shader_cache(dir: PathBuf) {
             "shader translation: pixel programs an earlier run removed the device at leave at the kill (AMD, {LEARNED_FILE})"
         );
     }
+    let _ = LEARNED_AT_START.set(learned.clone());
     larp_shader::emit::set_learned_no_live_quads(learned);
     let _ = LEARNED_PATH.set(learned_path);
     match Cache::open(dir.clone()) {
@@ -285,6 +289,90 @@ fn build() -> &'static [u8; 32] {
     })
 }
 
+/// What the safer form of the learned list changes in a program, for the log: the form of
+/// `larp_shader::structure::without_live_quads`, which `translate_built` takes for a pixel program
+/// only if it has killed lanes that go on with their quad
+/// (`larp_shader::structure::live_quad_sources` not empty). Read only: nothing here decides what
+/// is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaferForm {
+    /// A pixel program with such lanes: the safer form is another translation.
+    Differs,
+    /// No such lanes, or a program of another stage: the safer form is the form it has anyway.
+    Same,
+    /// The program does not parse or build here: not known.
+    Unknown,
+}
+
+fn safer_form_of_program(stage: HwStage, p: &larp_shader::ir::Program) -> SaferForm {
+    if stage != HwStage::Ps || larp_shader::structure::live_quad_sources(p).is_empty() {
+        SaferForm::Same
+    } else {
+        SaferForm::Differs
+    }
+}
+
+/// [`SaferForm`] of `container`'s program (the first of its vertex, pixel, compute or mesh
+/// programs, as the translation takes it). Builds the program, so ask once per program.
+fn safer_form(container: &[u8]) -> SaferForm {
+    let Ok(c) = larp_shader::Container::parse(container) else { return SaferForm::Unknown };
+    let Some(dxil) = c.part(larp_shader::FourCC::DXIL) else { return SaferForm::Unknown };
+    let Ok(programs) = larp_shader::native_programs(dxil.data) else { return SaferForm::Unknown };
+    let Some(native) = programs
+        .into_iter()
+        .find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms))
+    else {
+        return SaferForm::Unknown;
+    };
+    if native.stage != HwStage::Ps {
+        return SaferForm::Same;
+    }
+    match larp_shader::spill::build(&native) {
+        Ok(p) => safer_form_of_program(native.stage, &p),
+        Err(_) => SaferForm::Unknown,
+    }
+}
+
+fn hash_list(hashes: &[u64]) -> String {
+    hashes.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")
+}
+
+/// What to do when a program hangs again, for the log.
+fn leave_out_hint(names: &str) -> String {
+    format!("add leave_out = {names} to options.ini (LARP_LEAVE_OUT={names}; the draws of pipelines with those programs are skipped)")
+}
+
+/// [`SaferForm`] of the program `hash` among those seen in this run.
+fn safer_form_named(hash: u64) -> SaferForm {
+    crate::pipeline::container_named(&format!("{hash:016x}")).map_or(SaferForm::Unknown, |c| safer_form(&c))
+}
+
+/// Says once for each program the learned list takes (`larp_shader::emit::learned_takes`)
+/// that the list changes nothing in it, where that is so: a program without killed lanes that
+/// go on with their quad is built the same with or without it, and a hang at it goes on.
+/// The program is built to tell, so only once for each container.
+fn say_learned_effect(container: &[u8]) {
+    static ASKED: Mutex<Vec<[u8; 32]>> = Mutex::new(Vec::new());
+    let full = blake3::hash(container);
+    {
+        let mut asked = ASKED.lock().unwrap_or_else(|e| e.into_inner());
+        if asked.contains(full.as_bytes()) {
+            return;
+        }
+        asked.push(*full.as_bytes());
+    }
+    if safer_form(container) == SaferForm::Same {
+        let hex = full.to_hex();
+        let hash = &hex[..16];
+        tracing::warn!(
+            program = hash,
+            "learned program {hash} has nothing to make safer (no killed lanes that go on with their quad), so it is built as \
+             before; if it hangs again {}",
+            leave_out_hint(hash)
+        );
+    }
+}
+
 /// Adds the pixel programs of the commands lists stopped at in a device removal
 /// (`host::in_flight`) to the learned list, for the next start; says which are new. Only
 /// on AMD, where the safer form is what helps (0x887A0006 on entering the world).
@@ -299,9 +387,35 @@ pub(crate) fn learn_from_removal(programs: &[u64]) {
         .filter_map(|l| u64::from_str_radix(l.trim(), 16).ok())
         .collect();
     let mut new = Vec::new();
+    let mut again = Vec::new();
     for &h in programs {
-        if !known.contains(&h) && !new.contains(&h) {
+        if known.contains(&h) {
+            // On the list at the start, and taken by this run's translations: it was in the safer
+            // form (or the form it has anyway) when it hung.
+            let taken = LEARNED_AT_START.get().is_some_and(|l| l.contains(&h))
+                && crate::pipeline::container_named(&format!("{h:016x}"))
+                    .is_none_or(|c| larp_shader::emit::learned_takes(&c));
+            if taken && !again.contains(&h) {
+                again.push(h);
+            }
+        } else if !new.contains(&h) {
             new.push(h);
+        }
+    }
+    for same in [true, false] {
+        let group: Vec<u64> = again.iter().copied().filter(|&h| (safer_form_named(h) == SaferForm::Same) == same).collect();
+        if !group.is_empty() {
+            let names = hash_list(&group);
+            let why = if same {
+                "which changes nothing for them (no killed lanes that go on with their quad)"
+            } else {
+                "so their safer form did not stop it"
+            };
+            tracing::error!(
+                programs = %names,
+                "device removal at pixel programs the learned list had at the start ({LEARNED_FILE}), {why}. If it keeps happening, {}",
+                leave_out_hint(&names)
+            );
         }
     }
     if new.is_empty() {
@@ -314,12 +428,46 @@ pub(crate) fn learn_from_removal(programs: &[u64]) {
         .append(true)
         .open(path)
         .and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
-    let names = new.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",");
+    let names = hash_list(&new);
+    // The safer form is another translation only for a program with killed lanes that go on with
+    // their quad, and only where the learned list is used and the program is not in the safer form
+    // already: for any other the next start builds the program as this run did, and the report
+    // says so, and where to turn.
+    let key = larp_shader::emit::no_live_quads_key();
+    let mut safer = Vec::new();
+    let mut same: Vec<(&str, Vec<u64>)> = vec![
+        ("nothing to make safer (no killed lanes that go on with their quad)", Vec::new()),
+        ("already in the safer form (LARP_NO_LIVE_QUADS, or its default list)", Vec::new()),
+        ("not touched, as LARP_NO_LIVE_QUADS=off turns the learned list off", Vec::new()),
+    ];
+    for &h in &new {
+        match &key {
+            None => same[2].1.push(h),
+            Some(k) if k == "all" || k.contains(&format!("{h:016x}")) => same[1].1.push(h),
+            Some(_) if safer_form_named(h) == SaferForm::Same => same[0].1.push(h),
+            Some(_) => safer.push(h),
+        }
+    }
     match written {
-        Ok(()) => tracing::error!(
-            programs = %names,
-            "device removal: the pixel programs of the stopped commands are noted; the next start translates them in the safer form ({LEARNED_FILE})"
-        ),
+        Ok(()) => {
+            if !safer.is_empty() {
+                tracing::error!(
+                    programs = %hash_list(&safer),
+                    "device removal: the pixel programs of the stopped commands are noted; the next start translates them in the safer form ({LEARNED_FILE})"
+                );
+            }
+            for (why, group) in &same {
+                if !group.is_empty() {
+                    let names = hash_list(group);
+                    tracing::error!(
+                        programs = %names,
+                        "device removal: the pixel programs {names} of the stopped commands are noted ({LEARNED_FILE}), but they are {why}, \
+                         so the next start builds them as this run did. If it hangs again, {}",
+                        leave_out_hint(&names)
+                    );
+                }
+            }
+        }
         Err(e) => tracing::warn!(programs = %names, "device removal: the pixel programs could not be noted: {e}"),
     }
 }
@@ -631,6 +779,9 @@ fn cached(
     // And whether a device removal on this PC put the program on the learned list: keyed per
     // program, so a program learned later costs its own translation, not every one's.
     let learned = larp_shader::emit::learned_takes(container);
+    if learned {
+        say_learned_effect(container);
+    }
     let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], &[u8::from(learned)], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
@@ -970,5 +1121,43 @@ mod tests {
             strips_of(false, false, false, false),
             Strips { vignette: true, gradient: true, dof: true, heat_haze: true }
         );
+    }
+}
+
+#[cfg(test)]
+mod safer_form_tests {
+    use super::{SaferForm, safer_form, safer_form_of_program};
+    use larp_shader::HwStage;
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const fn s_mov_b32(sdst: u32, src0: u32) -> u32 {
+        0xBE80_0300 | sdst << 16 | src0
+    }
+    const fn s_wqm_b32(sdst: u32, src0: u32) -> u32 {
+        0xBE80_0900 | sdst << 16 | src0
+    }
+    fn program(words: &[u32]) -> larp_shader::ir::Program {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        larp_shader::ir::build(&code, false, 4).expect("ir::build")
+    }
+
+    /// A hash on the learned list changes a pixel program only where a mask `s_wqm` reads is
+    /// made (the killed lanes going on with their quad): for any other program the log says
+    /// there is nothing to make safer.
+    #[test]
+    fn the_safer_form_changes_only_a_pixel_program_with_live_quad_sources() {
+        let plain = program(&[s_mov_b32(20, 21), S_ENDPGM]);
+        let live = program(&[s_mov_b32(20, 21), s_wqm_b32(22, 20), S_ENDPGM]);
+        assert_eq!(safer_form_of_program(HwStage::Ps, &plain), SaferForm::Same);
+        assert_eq!(safer_form_of_program(HwStage::Ps, &live), SaferForm::Differs);
+        // Another stage has no whole-quad mode to leave: the same whatever its code holds.
+        for stage in [HwStage::Vs, HwStage::Cs, HwStage::Ms] {
+            assert_eq!(safer_form_of_program(stage, &live), SaferForm::Same, "{stage:?}");
+        }
+    }
+
+    #[test]
+    fn a_container_that_does_not_parse_is_not_known_to_change_nothing() {
+        assert_eq!(safer_form(b"not a container"), SaferForm::Unknown);
     }
 }

@@ -155,6 +155,18 @@ pub(crate) fn shed_dxil() {
         tracing::info!(count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
     }
 }
+/// The container of the program known by `hash` (16 hex digits) among those seen in this run,
+/// for the report of a device removal. `None` when none is, or when the table is being changed
+/// (a report must not wait on it).
+pub(crate) fn container_named(hash: &str) -> Option<Vec<u8>> {
+    let shaders = match SHADERS.try_lock() {
+        Ok(s) => s,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    shaders.as_ref()?.values().find(|s| s.hash == hash).map(|s| s.container.clone())
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     shader_hashed(stage, bytes, blake3::hash(bytes))
