@@ -1,6 +1,6 @@
-# A lean CI for larp-amd: every test target builds, the tests that need no
-# GPU run, and pull requests carry no binaries. A slice of larpcity/larp's
-# ci.yml (its Windows job and binary guard).
+# A lean CI for larp-amd: every test target builds, the tests run (larp-gpu's
+# on WARP, the runner's software D3D12 device), the release build of larp
+# builds, and pull requests carry no binaries.
 
 name: CI
 
