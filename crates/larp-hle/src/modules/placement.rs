@@ -812,6 +812,70 @@ pub fn priority_key() -> bool {
     true
 }
 
+
+// Build L. On a homogeneous eight-core SMT host, prefer a different
+// physical core per recording thread without restricting its affinity.
+fn recording_targets(cores: &[(u8, u64)], allowed: u64) -> Option<[u32; 8]> {
+    if cores.len() != 8 || allowed.count_ones() != 16 {
+        return None;
+    }
+    let mut result = [0; 8];
+    let mut seen = 0u64;
+    for (i, &(class, mask)) in cores.iter().enumerate() {
+        if class != cores[0].0 || mask.count_ones() != 2 || mask & seen != 0 || mask & !allowed != 0 {
+            return None;
+        }
+        seen |= mask;
+        result[i] = mask.trailing_zeros();
+    }
+    Some(result)
+}
+
+fn prefer_recording_core(thread: *mut c_void) {
+    static TARGETS: OnceLock<Option<[u32; 8]>> = OnceLock::new();
+    static IDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let Some(targets) = TARGETS.get_or_init(|| {
+        if std::env::var("LARP_RECORD_SPREAD").as_deref() != Ok("1") {
+            return None;
+        }
+        let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 {
+            return None;
+        }
+        recording_targets(&classed_cores().ok()?, allowed as u64)
+    }) else { return };
+    let id = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
+    let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
+    if id == 0 || ids.contains(&id) || ids.len() >= targets.len() {
+        return;
+    }
+    let cpu = targets[ids.len()];
+    let previous = host!("kernel32.dll", "SetThreadIdealProcessor": extern "system" fn(*mut c_void, u32) -> u32)(thread, cpu);
+    if previous != u32::MAX {
+        ids.push(id);
+        tracing::info!(cpu, worker = ids.len(), "Build L: recording preference accepted");
+    } else {
+        tracing::warn!(cpu, "Build L: recording preference declined");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn build_l_targets() {
+    let mut cores: Vec<_> = (0..8).map(|i| (0u8, 3u64 << (2*i))).collect();
+    assert_eq!(recording_targets(&cores, 65535), Some([0,2,4,6,8,10,12,14]));
+    assert_eq!(recording_targets(&cores, 65534), None);
+    assert_eq!(recording_targets(&cores[..7], 65535), None);
+    cores[7].0 = 1;
+    assert_eq!(recording_targets(&cores, 65535), None);
+    cores[7] = cores[0];
+    assert_eq!(recording_targets(&cores, 65535), None);
+    let interleaved: Vec<_> = (0..8).map(|i| (0u8, 257u64 << i)).collect();
+    assert_eq!(recording_targets(&interleaved, 65535), Some([0,1,2,3,4,5,6,7]));
+}
+
 /// A thread the title places on its recording processors alone is raised
 /// ([`raise`]) to the priority of its task workers (highest; the recording
 /// threads are normal): on the console the two kinds run on processors of
@@ -825,6 +889,7 @@ fn recording_priority(thread: *mut c_void, mask: u64) {
     if mask == 0 || mask & !RECORDING_PROCESSORS != 0 {
         return;
     }
+    prefer_recording_core(thread);
     raise(thread, 0);
 }
 

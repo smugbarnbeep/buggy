@@ -80,6 +80,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
     "LARP_PIPELINE_HOLD_PRIORITY",
+    "LARP_X3D_PIPELINES", // Scheduling only. PSO descriptions and shader code are unchanged.
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",

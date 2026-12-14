@@ -184,7 +184,7 @@ def exercise(stock, package, root):
                   'Unexpected plugins in standard package')
         archive.extractall(root)
     theme = root / 'vice-city/theme.ps1'
-    powershell(root, theme, *(['-Trainer'] if trainer else []))
+    powershell(root, theme, "-NoShortcut", *(['-Trainer'] if trainer else []))
     for name in ('trainer-ui.ps1', 'trainer-launch.ps1', 'larp-trainer-menu.exe', 'vice-menu-input'):
         check((binary / name).exists() == trainer, f'Unexpected install state for {name}')
     for mode in ([False, True] if trainer else [False]):
@@ -194,7 +194,7 @@ def exercise(stock, package, root):
         check_mode(root, mode)
         for path, data in originals.items():
             check(path.read_bytes() == data, f'Launcher changed {path.name}')
-    powershell(root, theme, '-Restore')
+    powershell(root, theme, '-Restore', '-NoShortcut')
     check(snapshot(binary) == initial, 'Restore did not put stock files back')
     print(f'PASS {package.name} install, profile preservation and stock restore', flush=True)
 

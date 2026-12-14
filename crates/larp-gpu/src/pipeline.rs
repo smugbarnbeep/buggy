@@ -800,7 +800,10 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    // A repeat bind need not request exclusive ownership of the shared cache line.
+    if p.bound.load(std::sync::atomic::Ordering::Relaxed)
+        || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
         return;
     }
     let frame = crate::frame::current();
@@ -1228,6 +1231,7 @@ mod created;
 pub(crate) mod host;
 pub(crate) mod samplers;
 mod make;
+mod x3d;
 
 /// Whether the AMD host's compiler makes the breakable-glass prepass (`make`).
 pub(crate) fn set_glass_safe(safe: bool) {

@@ -70,6 +70,7 @@ def check_routes(root):
     probe.write_text(prefix + """
 [ordered]@{
     runtime = Split-Path -Leaf $runtime
+    m3 = "$env:LARP_X3D_PIPELINES,$env:LARP_SEND_AS_PREPARED,$env:LARP_SEND_AS_PREPARED_PARTS,$env:LARP_SEND_AS_PREPARED_MIN_WEIGHT,$env:LARP_RECORD_SPREAD,$env:LARP_THIN_THREADS,$env:LARP_THIN_PRIORITY,$env:LARP_RECORD_PRIORITY"
     layout = $env:LARP_VEHICLE_LAYOUT
     speed = $env:LARP_SPEED_VIGNETTE
     aim = $env:LARP_AIM_VIGNETTE
@@ -88,10 +89,10 @@ def check_routes(root):
 """, encoding="utf-8-sig")
 
     def route(layout=None, speed=None, aim=None, hdr=None, white=None, threads="max",
-              *, windows=None, indirect=None, pacing=None, mvfg=None, wait=None,
+              *, m3="1,1,3,512,1,8,normal,off", windows=None, indirect=None, pacing=None, mvfg=None, wait=None,
               speaker="0", police="0", speaker_db="0"):
         runtime = "larp-vice.exe"
-        expected = dict(runtime=runtime, layout=layout, speed=speed, aim=aim, hdr=hdr,
+        expected = dict(runtime=runtime, m3=m3, layout=layout, speed=speed, aim=aim, hdr=hdr,
                         white=white, threads=threads, windows=windows, indirect=indirect,
                         pacing=pacing, mvfg=mvfg, wait=wait,
                         speaker=speaker, police=police, speaker_db=speaker_db)
@@ -114,6 +115,9 @@ def check_routes(root):
     game = root / "data/7952987A/settings.ini"
     originals = {path: path.read_bytes() for path in (game, options, controls)}
     route()
+    save("launcher:exp_balanced=off")
+    route(m3=",,,,,,,on")
+    save("launcher:exp_balanced=on")
     save("launcher:exp_ds_speaker=on")
     route(speaker="1")
     save("launcher:exp_ds_police_radio=on;launcher:exp_ds_speaker_db=12")
@@ -203,19 +207,22 @@ def exercise(stock, companion, root):
     package = root / "vice-city"
     package.mkdir()
     for name in ("theme.ps1", "launcher2.ps1", "vice-launch.ps1", "save-manager.ps1",
-                 "save-manager-ui.ps1", "vice-logo.png", "vice-sunset.png"):
+                 "save-manager-ui.ps1", "vice-logo.png", "vice-sunset.png", "vice-city.ico"):
         shutil.copyfile(SOURCE / name, package / name)
     shutil.copyfile(companion, package / "larp-vice.exe")
     theme = package / "theme.ps1"
     check_guard(root, binary / "launcher-options.json")
     check_guard(root, binary / "launcher2.ps1")
-    powershell(root, theme)
+    powershell(root, theme, "-ShortcutDirectory", str(root))
+    link = root / "LARP Vice City M3.lnk"
+    check(link.is_file(), "Missing M3 shortcut")
     check(controls.read_bytes() == original_keys, "Installation changed existing bindings")
     check((binary / "larp-vice.exe").read_bytes() == companion.read_bytes(), "Wrong companion")
     check_routes(root)
     saved = controls.read_bytes()
     check_guard(root, binary / "launcher2.ps1", "-Restore")
-    powershell(root, theme, "-Restore")
+    powershell(root, theme, "-Restore", "-ShortcutDirectory", str(root))
+    check(not link.exists(), "Shortcut remained after restore")
     check(snapshot(binary) == initial, "Restore did not put the stock files back")
     check(controls.read_bytes() == saved, "Restore changed saved bindings")
 

@@ -39,6 +39,7 @@ function Verify-Links([int[]]$expected) {
         }
     }
 }
+if ($values['launcher:exp_balanced'] -ne 'on') { throw 'Expected M3 by default' }
 if ($expRows.Count -ne 9) { throw 'Expected nine independent experiments' }
 foreach ($key in 'exp_menu_pointer','exp_native_settings','exp_ds_speaker','exp_ds_police_radio') {
     if ($values["launcher:$key"] -ne 'off') { throw "$key should start off" }
@@ -127,7 +128,7 @@ Save-All
 $saved = Read-ControlKeys ([IO.File]::ReadAllLines($controlsFile))
 if ($saved.vehicle_auto_center -ne 'auto') { throw 'Lost driving camera mode when saving controls' }
 if ($saved.menu_back -ne 'BACKSPACE' -or $saved.menu_prev_tab -ne 'F3' -or $saved.menu_next_tab -ne 'F4') { throw 'Missing menu binding' }
-'PASS 1.5.5 WPF topic links, DualSense speaker, experiments, driving camera, shortcuts and key capture'
+'PASS 1.5.6 WPF topic links, DualSense speaker, experiments, driving camera, shortcuts and key capture'
 """
 
 
@@ -138,13 +139,13 @@ def run(stock):
         binary.mkdir()
         shutil.copyfile(stock / "options.ini", root / "options.ini")
         shutil.copyfile(stock / "bin/launcher-options.json", binary / "launcher-options.json")
-        for glob in ("*.ps1", "*.png"):
+        for glob in ("*.ps1", "*.png", "*.ico"):
             for file in SOURCE.glob(glob):
                 shutil.copyfile(file, binary / file.name)
         probe = binary / "check154.ps1"
         probe.write_text(PROBE, encoding="utf-8-sig")
         report = powershell(root, probe)
-        check("PASS 1.5.5" in report, report)
+        check("PASS 1.5.6" in report, report)
         print(report.splitlines()[-1])
 
 

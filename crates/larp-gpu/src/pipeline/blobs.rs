@@ -864,13 +864,24 @@ pub(crate) fn pipeline(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     LAST.set(None);
-    let (found, replace) = match read(name) {
+    let cached = read(name);
+    let read_us = began.elapsed().as_micros() as u64;
+    let trace_slow = |mode: &'static str, driver: Duration| {
+        if (read_us >= 8_000 || driver.as_millis() >= 8) && super::x3d::enabled()
+            && !super::make::startup_active()
+        {
+            tracing::info!(pipeline = %pipeline_key_now(), blob = name, mode, read_us,
+                create_us = driver.as_micros() as u64, "X3D: slow host pipeline operation");
+        }
+    };
+    let (found, replace) = match cached {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
                 invoke_create(name, kind_name, "load", || create(Some(&blob)))
             };
+            trace_slow("load", created.elapsed());
             LAST.set(Some(if made.is_ok() { Created::WithBlob(created.elapsed()) } else { Created::EntryLost }));
             match made {
                 Ok(pso) => {
@@ -925,6 +936,7 @@ pub(crate) fn pipeline(
         let _call = call("make", name);
         invoke_create(name, kind_name, "make", || create(None))?
     };
+    trace_slow("make", created.elapsed());
     COUNTS.without[kind].add(created.elapsed());
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {

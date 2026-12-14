@@ -179,10 +179,10 @@ def exercise(stock, package, root):
         trainer = 'vice-city/Trainer.cmd' in names
         archive.extractall(root)
     theme = root / 'vice-city/theme.ps1'
-    powershell(root, theme, *(['-Trainer'] if trainer else []))
+    powershell(root, theme, "-NoShortcut", *(['-Trainer'] if trainer else []))
     for mode in ([False, True] if trainer else [False]):
         check_mode(root, mode, stock_files)
-    powershell(root, theme, '-Restore')
+    powershell(root, theme, '-Restore', '-NoShortcut')
     check(snapshot(binary) == initial, 'Restore did not put stock files back')
     print(f'PASS {package.name} preserves stock replacements through install and restore', flush=True)
 

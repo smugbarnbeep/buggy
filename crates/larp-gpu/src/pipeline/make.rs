@@ -42,7 +42,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::Shader;
+use super::{Shader, x3d};
 use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -59,6 +59,8 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// Retain a selected pipeline without fabricating a first use or a draw-history entry.
+    pin: AtomicBool,
     /// Draws and dispatches dropped while it was being made: how many, the
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
@@ -90,6 +92,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            pin: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: None,
@@ -110,6 +113,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            pin: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             base: Some(base.clone()),
@@ -164,7 +168,7 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         // One a draw of an earlier run asked for is made and kept, as if
         // asked for already ([`drawn_before`]).
-        let drawn = !self.computes() && drawn_before(&self.key);
+        let drawn = !self.computes() && (self.pin.load(Ordering::Acquire) || drawn_before(&self.key));
         // A compute pipeline dispatches of earlier runs asked for is kept as
         // one drawn is; the rest are made only for their blobs and released
         // ([`keep_compute`]), made again when a dispatch asks.
@@ -178,7 +182,7 @@ impl Pending {
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+                let asked = self.keep_requested();
                 if !asked {
                     self.warmed.store(true, Ordering::Relaxed);
                     self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
@@ -199,7 +203,7 @@ impl Pending {
         }
         let keep = made.is_none() || compute || drawn || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+            let asked = self.keep_requested();
             if !asked {
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
@@ -229,6 +233,11 @@ impl Pending {
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
         }
+    }
+
+    /// Called under QUEUE, including if a prediction arrived during creation.
+    fn keep_requested(&self) -> bool {
+        self.asked.load(Ordering::Relaxed) != u64::MAX || self.pin.load(Ordering::Relaxed)
     }
 
     /// Whether it is a compute pipeline.
@@ -270,7 +279,7 @@ impl Pending {
             let dispatched = dispatched_list();
             dispatched.is_empty() || dispatched.contains(&self.key)
         } else {
-            drawn_before(&self.key)
+            self.pin.load(Ordering::Acquire) || drawn_before(&self.key)
         }
     }
 
@@ -624,10 +633,18 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    // Publication uses OnceLock. Still run first-ask history exactly once,
+    // including the case where a predicted PSO was already made on a worker.
+    if p.asked.load(Ordering::Relaxed) != u64::MAX && let Some(made) = p.made.get() {
+        return made.as_ref();
+    }
     let frame = crate::frame::current();
     let first_ask = p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
     if first_ask {
+        if x3d::enabled() {
+            x3d::requested(p.pin.load(Ordering::Relaxed), matches!(p.made.get(), Some(Some(_))));
+        }
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -840,6 +857,7 @@ fn note_wait(frame: u64, waited: Duration, unbounded: bool) {
 /// The frame line's companion, every 5 s: title threads' waits for
 /// pipelines since the last one (all zero says no frame stood for one).
 pub(crate) fn wait_line() {
+    x3d::line();
     /// When the last line was said, and the frame then.
     static SINCE: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
     let window = std::mem::replace(&mut *WAITS.lock().unwrap_or_else(|e| e.into_inner()), WaitWindow::new());
@@ -1388,7 +1406,7 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
+pub(super) fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
@@ -1656,6 +1674,22 @@ fn ask_family(p: &Arc<Pending>) {
     }
 }
 
+/// A prediction races the title's creation. Order the pin against the
+/// worker's release check. If the worker already passed over the blob,
+/// queue the real PSO again. Leave in-flight queue accounting unchanged.
+fn queue_prediction(p: &Arc<Pending>, pin: bool) {
+    if pin && !p.shaders.is_empty() && super::skipped_shader(&p.shaders).is_none() {
+        let _lock = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if p.made.get().is_none() && !p.pin.swap(true, Ordering::Release) {
+            x3d::selected();
+            p.warmed.store(false, Ordering::Relaxed);
+            // Do not change an already counted job's lane here. Its
+            // finished() may already be running. Pinning still retains it.
+        }
+    }
+    queue(p);
+}
+
 /// Hands `p` to the workers unless it is queued or made, or one of its
 /// shaders is skipped (`LARP_SKIP_PIPELINES`).
 fn queue(p: &Arc<Pending>) {
@@ -1707,13 +1741,19 @@ fn listed() {
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
-        let target_sets: HashSet<String> = list
-            .iter()
-            .filter(|listed| with_variant.contains(&listed.key()))
-            .filter_map(|listed| Some(listed.graphics()?.target_set()))
-            .collect();
+        let mut plan = x3d::Plan::new(list.len(), hold_drawn());
+        let mut target_sets = HashSet::new();
+        // Reuse the key computation needed by the original target-set pass.
+        for (i, record) in list.iter().enumerate() {
+            let key = record.key();
+            plan.observe(i, record, &key, drawn_list());
+            if with_variant.contains(&key) && let Some(g) = record.graphics() {
+                target_sets.insert(g.target_set());
+            }
+        }
+        plan.finish();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        for listed in &list {
+        for (i, listed) in list.iter().enumerate() {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -1726,10 +1766,10 @@ fn listed() {
             let graphics = listed.graphics();
             let variant = graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
             let p = shared(Pending::new(shaders, graphics));
-            queue(&p);
+            queue_prediction(&p, plan.selected(i, x3d::BASE));
             queued += 1;
             if variant {
-                queue(&shared(Pending::quad_of(&p)));
+                queue_prediction(&shared(Pending::quad_of(&p)), plan.selected(i, x3d::QUAD));
                 variants += 1;
             }
         }
@@ -2830,11 +2870,35 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
+            unreplaced: OnceLock::new(),
+            builder_spilled: OnceLock::new(),
             container: Vec::new(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
+    }
+
+    #[test]
+    fn x3d_pin_keeps_an_unasked_pipeline_without_faking_draw_history() {
+        let p = pending("mesh", "pin-test");
+        assert!(!p.keep_requested());
+        p.pin.store(true, Ordering::Release);
+        assert!(p.first_lane());
+        assert!(p.keep_requested());
+        assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+        assert!(p.made.get().is_none());
+    }
+
+    #[test]
+    fn x3d_read_only_hit_does_not_requeue_a_completed_failure() {
+        let p = pending("mesh", "failed");
+        p.asked.store(2, Ordering::Relaxed);
+        assert!(p.made.set(None).is_ok());
+        assert!(ready(&p).is_none());
+        assert_eq!(p.asked.load(Ordering::Relaxed), 2);
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
     }
 
     fn drained(queue: &mut Queue, rest: bool) -> Vec<(String, bool)> {

@@ -1,6 +1,14 @@
-# Vice City UI 1.5.5 for LARP AMD 4.7.3
+# Vice City UI 1.5.6 for LARP AMD 4.7.3
 
 An optional Windows launcher for the [AMD 4.7.3 Windows package](https://github.com/iceboerg00/larp-amd/releases/tag/amd-4.7.3). Installation preserves existing controls and keeps `bin\larp.exe` in place.
+
+## Build M3
+
+[Standard Windows package and checksum](https://github.com/bizzlebug/larp-vice-city-ui/releases/tag/v1.5.6) · [Benchmark results](https://github.com/iceboerg00/larp-amd/issues/1235)
+
+**Experimental → Performance → M3 performance profile** defaults to on in this optional launcher. It changes pipeline preparation and CPU scheduling while keeping graphics settings intact. Restart the game after changing the profile. For a baseline, turn off M3 separately from the nine linked experiments and remove any overlapping Advanced switches. **Turn all off** only affects the linked experiments.
+
+On a Ryzen 7 9800X3D and Radeon RX 9070 XT, four Route 1 drives averaged 50.71 rendered FPS versus 49.76 in the earlier baseline. The mean 1% low dropped from 31.35 to 30.04 FPS. These figures exclude generated frames and describe one machine.
 
 ## DualSense feedback
 
@@ -20,7 +28,7 @@ Thanks to [Harmer2 for the request and testing leads](https://github.com/iceboer
 
 ## PC controls and menus
 
-This release adapts [DanOSG’s menu and input work](https://github.com/iceboerg00/larp-amd/pull/1189), including Nicolas Ferreira’s menu pointer and [Triston1228’s native Settings work](https://github.com/larpcity/larp/pull/4099). Standard Play, shader preparation and benchmarks use the 1.5.5 companion, leaving the original executable intact. Click a numbered reference in the launcher to open its GitHub discussion.
+This release adapts [DanOSG’s menu and input work](https://github.com/iceboerg00/larp-amd/pull/1189), including Nicolas Ferreira’s menu pointer and [Triston1228’s native Settings work](https://github.com/larpcity/larp/pull/4099). Standard Play, shader preparation and benchmarks use the 1.5.6 companion, leaving the original executable intact. Click a numbered reference in the launcher to open its GitHub discussion.
 
 - **Controls → Driving camera recenter → After 1.5 s** lets you look around with the mouse. Once movement stops, the game takes over centring the camera. **Free look** disables this. **Game default** follows the regular camera.
 - Use Esc to go back in menus, Q/E to change tabs and Enter to select. Rebind the three menu shortcuts in Controls. On AZERTY, the movement keys follow their physical positions.
@@ -88,7 +96,7 @@ python tools/vice-city/build_ray_guard.py C:/LARP/stock473 tools/vice-city/ray-g
 Use the project's Windows build prerequisites, including Rust, MSVC, the Windows SDK and DXC. Save Manager runs entirely in the launcher. From the root of this source checkout, build the companion and copy it into the theme folder.
 
 ```powershell
-$env:LARP_VERSION = 'amd-4.7.3-vice-1.5.5'
+$env:LARP_VERSION = 'amd-4.7.3-vice-1.5.6'
 $env:LARP_RELEASE_VERSION = $env:LARP_VERSION
 $env:CARGO_PROFILE_RELEASE_LTO = 'off'
 $env:CARGO_PROFILE_RELEASE_DEBUG = '0'
@@ -99,7 +107,7 @@ Copy-Item -LiteralPath target\release\larp.exe -Destination tools\vice-city\larp
 
 1. Finish any shader build and close the launcher and game. If an earlier theme is installed, restore it using its own folder before replacing anything.
 2. Copy the full `tools\vice-city` folder next to `launcher.cmd` in an unpacked AMD 4.7.3 release. Keep the folder there for the artwork and restore script.
-3. Open PowerShell beside `launcher.cmd` and run the following command.
+3. Double-click `vice-city/Install.cmd` to install with a desktop shortcut. Alternatively, add `-NoShortcut` to the following command to skip it. Open PowerShell beside `launcher.cmd` and run the following command.
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\vice-city\theme.ps1
@@ -160,9 +168,9 @@ python tools\vice-city\tests\standard.py 'C:\path\to\stock-4.7.3' tools\vice-cit
 python tools\vice-city\tests\controls_migration.py 'C:\path\to\stock-4.7.3' tools\vice-city\larp-vice.exe
 powershell.exe -STA -NoProfile -ExecutionPolicy Bypass -File tools\vice-city\tests\save_manager.ps1
 cargo test --release --locked -p larp-hle --lib -- modules::apu:: modules::dsp:: modules::audio::
-python tools\vice-city\tests\experimental153.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.5.zip'
-python tools\vice-city\tests\experimental152.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.5.zip'
-python tools\vice-city\tests\save_ui.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.5.zip'
+python tools\vice-city\tests\experimental153.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.6.zip'
+python tools\vice-city\tests\experimental152.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.6.zip'
+python tools\vice-city\tests\save_ui.py 'C:\path\to\stock-4.7.3' 'C:\path\to\Vice-City-UI-1.5.6.zip'
 ```
 
 ## Credits

@@ -26,7 +26,7 @@ def exercise(stock, package, example=None):
                   for p in archive.namelist()), 'Unexpected archive contents')
         archive.extractall(root)
         theme = root/'vice-city/theme.ps1'
-        powershell(root, theme)
+        powershell(root, theme, "-NoShortcut")
         profile = root/'data/7952987A'
         for part in ('saves', 'storage'):
             if example:
@@ -44,7 +44,7 @@ def exercise(stock, package, example=None):
                 staged = snapshot(profile/part)
                 check(all(staged[k] == v for k, v in original[part].items()), 'Lost original data')
         archives = snapshot(root/'save-archives')
-        powershell(root, theme, '-Restore')
+        powershell(root, theme, '-Restore', '-NoShortcut')
         check(archives == snapshot(root/'save-archives'), 'Restore changed archives')
         check(initial == snapshot(binary), 'Restore changed stock installation')
         print('PASS stock launcher restored and saves retained',flush=True)

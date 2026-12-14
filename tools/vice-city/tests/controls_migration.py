@@ -32,10 +32,10 @@ def install(stock, companion, root):
     package = root / "vice-city"
     package.mkdir()
     for name in ("theme.ps1", "launcher2.ps1", "vice-launch.ps1", "save-manager.ps1",
-                 "save-manager-ui.ps1", "vice-logo.png", "vice-sunset.png"):
+                 "save-manager-ui.ps1", "vice-logo.png", "vice-sunset.png", "vice-city.ico"):
         shutil.copyfile(SOURCE / name, package / name)
     shutil.copyfile(companion, package / "larp-vice.exe")
-    powershell(root, package / "theme.ps1")
+    powershell(root, package / "theme.ps1", "-NoShortcut")
     return binary / "launcher2.ps1"
 
 
