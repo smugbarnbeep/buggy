@@ -17,9 +17,19 @@
 //! the title has not asked for the camera lately (menus, the map), the mouse
 //! goes to the right stick as before. Nothing is hooked unless the hook's
 //! prologue matches that build's bytes.
+//!
+//! Two switches for the pan's feel (issue 1238, jitter on the character and
+//! near objects since the direct camera became the default in 4.7):
+//! - `LARP_MOUSE_CAMERA_HOLD_MS` (default 50): after the mouse last turned the
+//!   camera, its block keeps saying "looked lately" this long, so a slow pan
+//!   whose counts do not reach every call does not flip the title between
+//!   "stick held" and "stick let go" from one frame to the next. `0`: as before.
+//! - `LARP_MOUSE_CAMERA_SMOOTH_MS` (default 0, off; up to 50): spreads each
+//!   call's counts over the next calls by that time constant, as the stick
+//!   emulation of 4.6 did (about 20 ms), without losing any motion.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
@@ -50,6 +60,13 @@ const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 const LIVE_US: u64 = 100_000;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
+/// Default of `LARP_MOUSE_CAMERA_HOLD_MS`, and its largest value.
+const DEFAULT_HOLD_MS: u64 = 50;
+const MAX_HOLD_MS: u64 = 500;
+/// Largest value of `LARP_MOUSE_CAMERA_SMOOTH_MS` (default 0: off).
+const MAX_SMOOTH_MS: u64 = 50;
+/// A rest of the smoothing under this many counts is handed out whole.
+const SMOOTH_REST: f32 = 0.05;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
@@ -60,13 +77,36 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
-/// Mouse counts not yet given to the camera.
-static CAM_DX: AtomicI32 = AtomicI32::new(0);
-static CAM_DY: AtomicI32 = AtomicI32::new(0);
+/// Mouse counts not yet given to the camera, `dx` in the low and `dy` in the
+/// high half of one word, so a hand-out never takes half of a diagonal report
+/// (the idea of LarpCity PR 6003, which keeps the stick path's counts so).
+static CAM_D: AtomicU64 = AtomicU64::new(0);
+
+fn pack(dx: i32, dy: i32) -> u64 {
+    (dx as u32 as u64) | ((dy as u32 as u64) << 32)
+}
+
+fn unpack(d: u64) -> (i32, i32) {
+    (d as u32 as i32, (d >> 32) as u32 as i32)
+}
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
-/// `(block, when, dx, dy)` of the last hand-out, for the second camera.
-static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+/// The hand-out state.
+struct Motion {
+    /// Block, time (µs since [`START`]) and turn (counts) of the last
+    /// hand-out, repeated for the second camera.
+    block: usize,
+    when: u64,
+    dx: f32,
+    dy: f32,
+    /// Counts the smoothing holds back for the next calls.
+    held_x: f32,
+    held_y: f32,
+    /// When the mouse last turned the camera (0: not since it was let go).
+    moved_us: u64,
+}
+static MOTION: Mutex<Motion> =
+    Mutex::new(Motion { block: 0, when: 0, dx: 0.0, dy: 0.0, held_x: 0.0, held_y: 0.0, moved_us: 0 });
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
 fn parse_direct_camera(value: Option<&str>) -> bool {
@@ -89,6 +129,20 @@ static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
         .and_then(|v| v.trim().parse::<f32>().ok())
         .filter(|v| v.is_finite() && (0.00005..=0.05).contains(v))
         .unwrap_or(DEFAULT_CAMERA_SENS)
+});
+
+/// Milliseconds from an environment value: a whole number, at most `max`;
+/// anything else gives `default`.
+fn parse_ms(value: Option<&str>, default: u64, max: u64) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).map(|v| v.min(max)).unwrap_or(default)
+}
+/// `LARP_MOUSE_CAMERA_HOLD_MS`, in µs.
+static HOLD_US: LazyLock<u64> = LazyLock::new(|| {
+    parse_ms(std::env::var("LARP_MOUSE_CAMERA_HOLD_MS").ok().as_deref(), DEFAULT_HOLD_MS, MAX_HOLD_MS) * 1000
+});
+/// `LARP_MOUSE_CAMERA_SMOOTH_MS`, in µs.
+static SMOOTH_US: LazyLock<u64> = LazyLock::new(|| {
+    parse_ms(std::env::var("LARP_MOUSE_CAMERA_SMOOTH_MS").ok().as_deref(), 0, MAX_SMOOTH_MS) * 1000
 });
 
 thread_local! {
@@ -147,15 +201,20 @@ fn cached_radial_wheel_active() -> bool {
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        let _ = CAM_D.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |d| {
+            let (x, y) = unpack(d);
+            Some(pack(x.saturating_add(dx), y.saturating_add(dy)))
+        });
     }
 }
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
-    CAM_DX.store(0, Ordering::Relaxed);
-    CAM_DY.store(0, Ordering::Relaxed);
+    CAM_D.store(0, Ordering::Relaxed);
+    let mut m = MOTION.lock().unwrap_or_else(|e| e.into_inner());
+    m.held_x = 0.0;
+    m.held_y = 0.0;
+    m.moved_us = 0;
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -169,22 +228,61 @@ pub fn camera_live() -> bool {
     last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
 }
 
-/// The motion since the last hand-out; repeated for the second camera that
-/// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
-/// for (menus, the map) is dropped, so the view does not jump afterwards.
-fn take_motion(block: usize) -> (i32, i32) {
+/// One step of the optional smoothing: of the counts held back plus the new
+/// ones, the share `1 - e^(-dt/tau)` is handed out now and the rest held for
+/// the next calls, so motion is spread out but never lost. A rest under
+/// [`SMOOTH_REST`] counts is handed out whole. `tau_us == 0`: all at once.
+fn smooth_step(held: &mut f32, new: f32, dt_us: u64, tau_us: u64) -> f32 {
+    let total = *held + new;
+    if tau_us == 0 {
+        *held = 0.0;
+        return total;
+    }
+    let out = total * (1.0 - (-(dt_us as f32) / tau_us as f32).exp());
+    let rest = total - out;
+    if rest.abs() < SMOOTH_REST {
+        *held = 0.0;
+        total
+    } else {
+        *held = rest;
+        out
+    }
+}
+
+/// What this call of the look function gets: the turn in counts since the
+/// last hand-out (smoothed by `LARP_MOUSE_CAMERA_SMOOTH_MS`), repeated for the
+/// second camera that asks within [`BLEND_US`], and whether its block is to
+/// say "looked lately" (a turn now, or one within `LARP_MOUSE_CAMERA_HOLD_MS`).
+/// Motion gathered while the camera was not asked for (menus, the map) is
+/// dropped, so the view does not jump afterwards.
+fn take_motion(block: usize) -> (f32, f32, bool) {
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
-        return (last_dx, last_dy);
+    let mut m = MOTION.lock().unwrap_or_else(|e| e.into_inner());
+    let recent = |m: &Motion| m.moved_us != 0 && now.saturating_sub(m.moved_us) < *HOLD_US;
+    if block != m.block && m.block != 0 && now.saturating_sub(m.when) < BLEND_US {
+        return (m.dx, m.dy, m.dx != 0.0 || m.dy != 0.0 || recent(&m));
     }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
-    *latch = (block, now, dx, dy);
-    (dx, dy)
+    let (dx, dy) = unpack(CAM_D.swap(0, Ordering::AcqRel));
+    let (dx, dy) = (dx as f32, dy as f32);
+    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US {
+        m.held_x = 0.0;
+        m.held_y = 0.0;
+        m.moved_us = 0;
+        (0.0, 0.0)
+    } else {
+        let dt = now.saturating_sub(if m.when != 0 { m.when } else { last });
+        let tau = *SMOOTH_US;
+        (smooth_step(&mut m.held_x, dx, dt, tau), smooth_step(&mut m.held_y, dy, dt, tau))
+    };
+    if dx != 0.0 || dy != 0.0 {
+        m.moved_us = now;
+    }
+    m.block = block;
+    m.when = now;
+    m.dx = dx;
+    m.dy = dy;
+    (dx, dy, dx != 0.0 || dy != 0.0 || recent(&m))
 }
 
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
@@ -214,8 +312,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         clear_motion();
         return;
     }
-    let (dx, dy) = take_motion(block as usize);
-    if dx == 0 && dy == 0 {
+    let (dx, dy, looked) = take_motion(block as usize);
+    if !looked {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
@@ -231,15 +329,18 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) { zoom_y } else { 1.0 };
             // Z up, right handed: the mouse right (+dx) turns clockwise
             // (-heading), the mouse up (-dy) raises the pitch.
-            let dh = -(dx as f32) * sens * sx;
-            let dp = if invert_y { dy as f32 } else { -(dy as f32) } * sens * sy;
-            let heading_ptr = (block as *mut u8).cast::<f32>();
-            let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
-            let cur_h = heading_ptr.read_unaligned();
-            let cur_p = pitch_ptr.read_unaligned();
-            heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
-            pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
-            // The block's "looked lately" fields, as a stick that moved.
+            if dx != 0.0 || dy != 0.0 {
+                let dh = -dx * sens * sx;
+                let dp = if invert_y { dy } else { -dy } * sens * sy;
+                let heading_ptr = (block as *mut u8).cast::<f32>();
+                let pitch_ptr = (block as *mut u8).add(0x04).cast::<f32>();
+                let cur_h = heading_ptr.read_unaligned();
+                let cur_p = pitch_ptr.read_unaligned();
+                heading_ptr.write_unaligned(if cur_h.is_finite() { cur_h + dh } else { dh });
+                pitch_ptr.write_unaligned(if cur_p.is_finite() { cur_p + dp } else { dp });
+            }
+            // The block's "looked lately" fields, as a stick that moved; also
+            // on calls with no new counts within the hold time after a turn.
             let now_ms = ((base + ENGINE_TIME_MS) as *const u32).read_unaligned();
             (block as *mut u8).add(0x8c).cast::<f32>().write_unaligned(1.0);
             (block as *mut u8).add(0x90).cast::<u32>().write_unaligned(now_ms);
@@ -374,7 +475,69 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{pack, parse_direct_camera, parse_ms, smooth_step, unpack, SMOOTH_REST};
+
+    #[test]
+    fn counts_pack_into_one_word() {
+        for (x, y) in [(0, 0), (5, -7), (-1, -1), (i32::MAX, i32::MIN), (-300, 42)] {
+            assert_eq!(unpack(pack(x, y)), (x, y));
+        }
+    }
+
+    #[test]
+    fn hold_and_smooth_values_parse_and_clamp() {
+        assert_eq!(parse_ms(None, 50, 500), 50);
+        assert_eq!(parse_ms(Some(""), 50, 500), 50);
+        assert_eq!(parse_ms(Some(" 0 "), 50, 500), 0);
+        assert_eq!(parse_ms(Some("16"), 0, 50), 16);
+        assert_eq!(parse_ms(Some("900"), 0, 50), 50);
+        assert_eq!(parse_ms(Some("-3"), 7, 50), 7);
+        assert_eq!(parse_ms(Some("off"), 7, 50), 7);
+    }
+
+    #[test]
+    fn smoothing_off_hands_out_everything() {
+        let mut held = 0.0;
+        assert_eq!(smooth_step(&mut held, 12.0, 16_000, 0), 12.0);
+        assert_eq!(held, 0.0);
+    }
+
+    #[test]
+    fn smoothing_spreads_but_keeps_every_count() {
+        let mut held = 0.0;
+        let mut given = 0.0;
+        // Uneven input, as when the mouse's reports reach the calls in bursts.
+        for new in [30.0, 0.0, 60.0, 0.0, 30.0, 30.0, 0.0, 0.0] {
+            let out = smooth_step(&mut held, new, 16_667, 20_000);
+            assert!(out.abs() <= new.abs() + 60.0);
+            given += out;
+        }
+        for _ in 0..200 {
+            given += smooth_step(&mut held, 0.0, 16_667, 20_000);
+        }
+        assert_eq!(held, 0.0);
+        assert!((given - 150.0).abs() < 1e-3, "{given}");
+    }
+
+    #[test]
+    fn smoothing_evens_out_bursts() {
+        // 0, 2x, 1x per frame turns into steps closer to each other.
+        let (mut held, mut out) = (0.0, Vec::new());
+        for new in [0.0, 40.0, 20.0, 0.0, 40.0, 20.0, 0.0, 40.0, 20.0] {
+            out.push(smooth_step(&mut held, new, 16_667, 20_000));
+        }
+        let tail = &out[3..];
+        let (lo, hi) = tail.iter().fold((f32::MAX, f32::MIN), |(a, b), v| (a.min(*v), b.max(*v)));
+        assert!(hi - lo < 40.0, "{out:?}");
+    }
+
+    #[test]
+    fn smoothing_rest_below_threshold_is_flushed() {
+        let mut held = 0.0;
+        let out = smooth_step(&mut held, SMOOTH_REST / 2.0, 1, 50_000);
+        assert_eq!(out, SMOOTH_REST / 2.0);
+        assert_eq!(held, 0.0);
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {
