@@ -150,6 +150,8 @@ pub extern "system" fn create(
     if out.is_null() {
         return S_FALSE;
     }
+    // A card without mesh shaders stops here with a message (#1219).
+    crate::host::require_mesh_shaders();
     if *iid == LEVEL_IIDS[8] {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }

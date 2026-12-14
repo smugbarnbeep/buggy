@@ -7,7 +7,7 @@
 //! overlap there.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -1890,6 +1890,123 @@ fn hitch_threshold_us() -> u64 {
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
+    }
+}
+
+/// Whether the device runs mesh shaders at shader model 6.6
+/// (`D3D12_OPTIONS7.MeshShaderTier` and `D3D12_FEATURE_SHADER_MODEL`): what
+/// translated mesh shaders need. `None` if a required query fails.
+pub(crate) fn mesh_shaders_supported(device: &ID3D12Device) -> Option<bool> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    // SAFETY: a plain query into a struct of its size.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS7,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )
+    }
+    .ok()?;
+    if options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
+        return Some(false);
+    }
+    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
+        HighestShaderModel: D3D_SHADER_MODEL_6_6,
+    };
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_SHADER_MODEL,
+            (&raw mut model).cast(),
+            size_of_val(&model) as u32,
+        )
+    };
+    asked.is_ok().then_some(model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0)
+}
+
+/// What a host device's mesh shader probe means for a run.
+#[derive(Debug, PartialEq, Eq)]
+enum MeshShaderVerdict {
+    /// Mesh shaders at shader model 6.6: the run goes on.
+    Supported,
+    /// The probe failed: the run goes on (as before) with a warning, since
+    /// a card that works must not be turned away on a failed query.
+    Unknown,
+    /// Confirmed missing: the title's world is drawn by mesh shaders, so
+    /// the run would only hang or draw nothing.
+    Refused,
+}
+
+/// The verdict for a device's probe (`None`: a query failed). Only a
+/// confirmed `Some(false)` refuses.
+fn mesh_shader_verdict(probe: Option<bool>) -> MeshShaderVerdict {
+    match probe {
+        Some(true) => MeshShaderVerdict::Supported,
+        None => MeshShaderVerdict::Unknown,
+        Some(false) => MeshShaderVerdict::Refused,
+    }
+}
+
+/// The text a run on a card without mesh shaders stops with (the crash
+/// report and `crashes.log`; the card's name is in the report's head).
+fn mesh_shaders_refusal(wine: bool) -> String {
+    format!(
+        "unsupported graphics card: it does not support mesh shaders (shader model 6.6), which the game needs \
+         to draw its world. Cards from the Radeon RX 6000 series or the GeForce RTX 2000 series on can run it; \
+         Polaris (RX 400 / 500, e.g. RX 550), Vega, RX 5000 and GTX 10 cards cannot. \
+         This is a missing card capability, not a lost device.{}",
+        if wine {
+            " Under Wine/Proton this comes from vkd3d-proton: check that it and the Vulkan driver are current."
+        } else {
+            ""
+        }
+    )
+}
+
+/// Stops the run at the title's device creation on a card without mesh
+/// shaders (shader model 6.6), with a message that says so, instead of
+/// starting and hanging the card later (#1219). The shader cache's own use
+/// of the host device (`larp prepare-shaders`) does not come here.
+pub(crate) fn require_mesh_shaders() {
+    static CHECKED: Once = Once::new();
+    CHECKED.call_once(|| {
+        let Some(host) = host() else { return };
+        match mesh_shader_verdict(mesh_shaders_supported(&host.device)) {
+            MeshShaderVerdict::Supported => {}
+            MeshShaderVerdict::Unknown => {
+                tracing::warn!("host device: mesh shader support could not be read; starting anyway");
+            }
+            MeshShaderVerdict::Refused => {
+                let text = format!("host device: {}", mesh_shaders_refusal(on_wine()));
+                tracing::error!("{text}");
+                // Not `fail`: that asks the removal reason and names debug
+                // layers, which has nothing to say about a card that never ran.
+                match ON_FAILURE.get() {
+                    Some(report) => report(&text),
+                    None => std::process::abort(),
+                }
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_confirmed_missing_mesh_shader_refuses() {
+    assert_eq!(mesh_shader_verdict(Some(true)), MeshShaderVerdict::Supported);
+    assert_eq!(mesh_shader_verdict(None), MeshShaderVerdict::Unknown);
+    assert_eq!(mesh_shader_verdict(Some(false)), MeshShaderVerdict::Refused);
+}
+
+#[cfg(test)]
+#[test]
+fn the_mesh_shader_refusal_names_the_cause_and_the_cards() {
+    for wine in [false, true] {
+        let text = mesh_shaders_refusal(wine);
+        for part in ["mesh shaders", "shader model 6.6", "RX 6000", "RTX 2000", "Polaris", "RX 550", "not a lost device"] {
+            assert!(text.contains(part), "{part:?} in {text}");
+        }
+        assert_eq!(text.contains("vkd3d-proton"), wine, "{text}");
     }
 }
 
@@ -7325,31 +7442,7 @@ impl Host {
     pub(crate) fn mesh_shaders(&self) -> bool {
         static MESH: OnceLock<bool> = OnceLock::new();
         *MESH.get_or_init(|| {
-            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-            let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
-                HighestShaderModel: D3D_SHADER_MODEL_6_6,
-            };
-            // SAFETY: each query writes its own structure of the given size.
-            let ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS7,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                    .is_ok()
-                    && self
-                        .device
-                        .CheckFeatureSupport(
-                            D3D12_FEATURE_SHADER_MODEL,
-                            (&raw mut model).cast(),
-                            size_of_val(&model) as u32,
-                        )
-                        .is_ok()
-            };
-            let mesh = ok
-                && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
-                && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+            let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
             tracing::info!(supported = mesh, "host device: mesh shaders");
             mesh
         })
