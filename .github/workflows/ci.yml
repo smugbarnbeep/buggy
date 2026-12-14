@@ -1,0 +1,76 @@
+# A lean CI for larp-amd: every test target builds, the tests that need no
+# GPU run, and pull requests carry no binaries. A slice of larpcity/larp's
+# ci.yml (its Windows job and binary guard).
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  binaries:
+    name: No binaries or archives in pull requests
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Block committed binaries and archives
+        run: |
+          BAD=$(git diff --name-only --diff-filter=AM "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" \
+            | grep -iE '\.(exe|dll|pdb|so|dylib|sys|scr|msi|cab|hta|vbs|com|pif|lnk|jar|zip|7z|rar|tar\.gz|iso|xvd)$' || true)
+          if [ -n "$BAD" ]; then
+            echo "::error::Binaries, installers and archives must not be committed:"
+            echo "$BAD"
+            exit 1
+          fi
+          echo "No binaries or archives in the diff."
+
+  windows:
+    name: Windows build and tests
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' }}
+
+      # The check issue 1171 lacked: every test target compiles.
+      - name: Build every test target
+        run: cargo test --locked --workspace --no-run
+
+      - name: Run the tests that need no GPU
+        run: cargo test --locked --workspace --exclude larp-gpu
+
+      # The runner has no GPU: D3D12 tests run on WARP. This one asks WARP
+      # for more than it gives (E_OUTOFMEMORY on its second placement).
+      - name: Run the larp-gpu tests (WARP)
+        run: cargo test --locked -p larp-gpu -- --skip texheap::tests::a_failed_growth_of_the_shims_counts_is_an_answer_and_gives_the_piece_back
+
+      - name: Build the release binary
+        run: cargo build --locked --release -p larp
