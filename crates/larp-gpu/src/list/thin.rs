@@ -44,7 +44,7 @@
 //!
 //! Translating threads: the logical processors less two, at most 8 (the
 //! best of 4, 8, 16 and 32 at a heavy spot; more contend inside
-//! translation).
+//! translation). Their priority: [`priority`] (`LARP_THIN_PRIORITY`).
 
 use super::*;
 use std::collections::VecDeque;
@@ -452,6 +452,10 @@ pub(crate) struct Recording {
     /// Chunks handed over, and translated.
     handed: AtomicU64,
     translated: AtomicU64,
+    /// The thread of ours translating it now, packed by [`pack_owner`]
+    /// (0: none), so that a submission that waits for it can raise it
+    /// (`LARP_THIN_PRIORITY=demand`, [`boost_owner`]).
+    owner: AtomicU64,
 }
 
 #[derive(Default)]
@@ -482,6 +486,7 @@ impl Recording {
             abandoned: AtomicBool::new(false),
             handed: AtomicU64::new(0),
             translated: AtomicU64::new(0),
+            owner: AtomicU64::new(0),
         }
     }
 
@@ -525,6 +530,7 @@ impl Recording {
                 self.run_guarded();
                 continue;
             }
+            boost_owner(self);
             let inner = held(&self.inner);
             let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
             if finished {
@@ -681,19 +687,259 @@ fn threads() -> usize {
     (cpus / 2).clamp(2, 8)
 }
 
-/// The priority of the threads that translate lists: above normal unless
-/// `LARP_THIN_PRIORITY` says `normal` (or `off`, `0`) or `highest`. The thread
-/// that submits waits for them, and with every processor busy a thread of
-/// normal priority waits its turn behind the title's job workers: in our runs
-/// on a Ryzen 7 5800X3D (every processor busy) the 1 % low rose from 14 to 16
-/// fps and the seconds with a frame over 60 ms fell from 15 to 6 a ride.
-/// (Adapted from vodka 360e65aa, itself from recompdev/tequila b1bafc74, both
-/// GPL-3.0.)
-fn priority() -> Option<(i32, &'static str)> {
-    match std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim) {
-        Some("0" | "off" | "normal" | "OFF" | "NORMAL") => None,
-        Some("2" | "highest" | "HIGHEST") => Some((2, "highest")),
-        _ => Some((1, "above normal")),
+/// The priority of the threads that translate lists (`LARP_THIN_PRIORITY`).
+/// The thread that submits waits for them, and with every processor busy a
+/// thread of normal priority waits its turn behind the title's job workers:
+/// in our runs on a Ryzen 7 5800X3D (every processor busy) the 1 % low rose
+/// from 14 to 16 fps and the seconds with a frame over 60 ms fell from 15 to
+/// 6 a ride, at above normal. (Adapted from vodka 360e65aa, itself from
+/// recompdev/tequila b1bafc74, both GPL-3.0.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Priority {
+    /// `normal` (or `off`, `0`): normal, always.
+    Normal,
+    /// Not given: above normal (1), always; `highest` (or `2`): highest.
+    Fixed(i32, &'static str),
+    /// `demand`: normal, and above normal only while a submission waits for
+    /// the list a thread translates ([`boost_owner`]); back to normal when
+    /// it is done with it. Up to 8 threads at above normal take turns with
+    /// the layer's other threads of that level (the XMA decoder in 4.7.3)
+    /// and, on 12 logical processors or fewer, with the title's capped ones;
+    /// crackling and stutter came with deferred lists (larp-amd issues 1222,
+    /// 1238). At normal they take what is left;
+    /// what a frame waits for still runs above normal. Off by default until
+    /// it is measured on the cards this tree is for. (Ported from vodka
+    /// 8ae22b02, `PriorityMode::Demand`, vodka issue 2091, GPL-3.0; without
+    /// its other scheduling changes.)
+    Demand,
+}
+
+impl Priority {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Fixed(_, label) => label,
+            Self::Demand => "normal, above normal while a submission waits (demand)",
+        }
+    }
+}
+
+fn priority_from(asked: Option<&str>) -> Priority {
+    match asked.map(str::trim) {
+        Some("0" | "off" | "normal" | "OFF" | "NORMAL") => Priority::Normal,
+        Some("2" | "highest" | "HIGHEST") => Priority::Fixed(2, "highest"),
+        Some(s) if s.eq_ignore_ascii_case("demand") => Priority::Demand,
+        _ => Priority::Fixed(1, "above normal"),
+    }
+}
+
+fn priority() -> Priority {
+    static PRIORITY: OnceLock<Priority> = OnceLock::new();
+    *PRIORITY.get_or_init(|| priority_from(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+}
+
+/// Sets the priority of the thread `handle` (0: the calling thread, with
+/// `is_self`) to above normal or normal; false if it could not.
+#[cfg(windows)]
+fn set_thread_priority_os(handle: usize, is_self: bool, above_normal: bool) -> bool {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+    };
+    let target: HANDLE = if handle != 0 {
+        handle as HANDLE
+    } else if is_self {
+        // SAFETY: the pseudo-handle, used on the calling thread.
+        unsafe { GetCurrentThread() }
+    } else {
+        return false;
+    };
+    let level = if above_normal { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+    // SAFETY: this thread's pseudo-handle or a live handle of a thread of ours.
+    unsafe { SetThreadPriority(target, level) != 0 }
+}
+
+#[cfg(not(windows))]
+fn set_thread_priority_os(_handle: usize, _is_self: bool, _above_normal: bool) -> bool {
+    false
+}
+
+/// A handle of the calling thread that other threads may use (0: none).
+#[cfg(windows)]
+fn duplicate_current_thread_handle() -> usize {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, THREAD_SET_INFORMATION};
+    let mut handle: HANDLE = std::ptr::null_mut();
+    // SAFETY: pseudo-handles of this process and thread; the `larp-list-*`
+    // threads live as long as the process, so the handle stays valid.
+    let ok = unsafe {
+        let process = GetCurrentProcess();
+        DuplicateHandle(process, GetCurrentThread(), process, &raw mut handle, THREAD_SET_INFORMATION, 0, 0)
+    };
+    if ok != 0 {
+        return handle as usize;
+    }
+    // SAFETY: as above.
+    let ok = unsafe {
+        let process = GetCurrentProcess();
+        DuplicateHandle(process, GetCurrentThread(), process, &raw mut handle, 0, 0, DUPLICATE_SAME_ACCESS)
+    };
+    if ok != 0 { handle as usize } else { 0 }
+}
+
+#[cfg(not(windows))]
+fn duplicate_current_thread_handle() -> usize {
+    0
+}
+
+#[inline]
+fn pack_owner(slot: usize, epoch: u64) -> u64 {
+    ((slot as u64) + 1) | (epoch << 8)
+}
+
+#[inline]
+fn unpack_owner(packed: u64) -> Option<(usize, u64)> {
+    let tag = (packed & 0xff) as usize;
+    if tag == 0 || tag > MOST_THREADS {
+        return None;
+    }
+    Some((tag - 1, packed >> 8))
+}
+
+struct WorkerCtrl {
+    handle: usize,
+    boosted: bool,
+}
+
+/// A translating thread's place for the demand priority.
+///
+/// `epoch` is even while the thread is between recordings and odd while it
+/// translates one. A thread that waits for a recording (`submitted`,
+/// [`Recording::wait`]) raises its translator only while the epoch it saw
+/// is still the one running (`SeqCst` both ways, so a thread finishing its
+/// recording cannot miss the raise and stay raised). (vodka 8ae22b02.)
+#[repr(align(64))]
+struct WorkerSlot {
+    epoch: AtomicU64,
+    boosted: AtomicBool,
+    ctrl: Mutex<WorkerCtrl>,
+}
+
+impl WorkerSlot {
+    const fn new() -> Self {
+        Self { epoch: AtomicU64::new(0), boosted: AtomicBool::new(false), ctrl: Mutex::new(WorkerCtrl { handle: 0, boosted: false }) }
+    }
+
+    fn register_current_thread(&self) {
+        let handle = duplicate_current_thread_handle();
+        held(&self.ctrl).handle = handle;
+    }
+
+    #[inline]
+    fn is_boosted(&self) -> bool {
+        self.boosted.load(SeqCst)
+    }
+
+    fn begin_recording(&self) -> u64 {
+        self.epoch.fetch_add(1, SeqCst) + 1
+    }
+
+    fn end_recording(&self) {
+        self.epoch.fetch_add(1, SeqCst);
+    }
+
+    fn boost_if_epoch(&self, ep: u64, is_self: bool) -> bool {
+        self.boost_if_epoch_with(ep, is_self, set_thread_priority_os)
+    }
+
+    fn boost_if_epoch_with(&self, ep: u64, is_self: bool, set_prio: impl FnOnce(usize, bool, bool) -> bool) -> bool {
+        if ep & 1 == 0 || self.epoch.load(Acquire) != ep || self.boosted.load(Acquire) {
+            return false;
+        }
+        let mut ctrl = held(&self.ctrl);
+        if ctrl.boosted || self.epoch.load(SeqCst) != ep {
+            return false;
+        }
+        // `boosted` before `epoch` is looked at again: if the thread ends
+        // `ep` after this, its `ensure_normal` sees the raise and undoes it
+        // once this lock is let go.
+        self.boosted.store(true, SeqCst);
+        if self.epoch.load(SeqCst) != ep {
+            self.boosted.store(false, Release);
+            return false;
+        }
+        if set_prio(ctrl.handle, is_self, true) {
+            ctrl.boosted = true;
+            true
+        } else {
+            self.boosted.store(false, Release);
+            false
+        }
+    }
+
+    fn ensure_normal(&self) -> bool {
+        self.ensure_normal_with(set_thread_priority_os)
+    }
+
+    fn ensure_normal_with(&self, mut set_prio: impl FnMut(usize, bool, bool) -> bool) -> bool {
+        if !self.is_boosted() {
+            return false;
+        }
+        let mut ctrl = held(&self.ctrl);
+        if !ctrl.boosted {
+            self.boosted.store(false, Release);
+            return false;
+        }
+        // Only the thread itself puts its priority back; handle 0 is the
+        // pseudo-handle, also used when the duplicate could not be made.
+        let restored = set_prio(ctrl.handle, true, false) || (ctrl.handle != 0 && set_prio(0, true, false));
+        if !restored {
+            drop(ctrl);
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| tracing::warn!("deferred lists: a translating thread's normal priority could not be put back"));
+            return false;
+        }
+        ctrl.boosted = false;
+        self.boosted.store(false, Release);
+        true
+    }
+}
+
+static WORKER_SLOTS: [WorkerSlot; MOST_THREADS] = [const { WorkerSlot::new() }; MOST_THREADS];
+
+/// A translating thread has a recording: its [`Recording::owner`] while it
+/// lives, its epoch odd.
+struct OwnerGuard<'a> {
+    owner: &'a AtomicU64,
+    worker: &'a WorkerSlot,
+    token: u64,
+}
+
+impl<'a> OwnerGuard<'a> {
+    fn begin(owner: &'a AtomicU64, slot: usize) -> Self {
+        let worker = &WORKER_SLOTS[slot];
+        let token = pack_owner(slot, worker.begin_recording());
+        owner.store(token, Release);
+        OwnerGuard { owner, worker, token }
+    }
+}
+
+impl Drop for OwnerGuard<'_> {
+    fn drop(&mut self) {
+        // Another thread may have taken the recording up already.
+        let _ = self.owner.compare_exchange(self.token, 0, Release, Relaxed);
+        self.worker.end_recording();
+    }
+}
+
+/// With `LARP_THIN_PRIORITY=demand`, raises the thread of ours translating
+/// `rec` (if any) to above normal: a submission waits for it.
+fn boost_owner(rec: &Recording) {
+    if priority() != Priority::Demand {
+        return;
+    }
+    if let Some((slot, ep)) = unpack_owner(rec.owner.load(Acquire)) {
+        WORKER_SLOTS[slot].boost_if_epoch(ep, false);
     }
 }
 
@@ -707,18 +953,27 @@ fn start() {
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
-            SHARD.set(i.min(MOST_THREADS - 1));
+            let slot = i.min(MOST_THREADS - 1);
+            SHARD.set(slot);
             if fast_cores {
                 crate::host::frame_thread();
             }
-            if let Some((level, _)) = priority {
-                crate::host::disable_thread_power_throttling();
-                // SAFETY: a plain call on this thread of ours.
-                unsafe {
-                    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(level));
+            match priority {
+                Priority::Normal => {}
+                Priority::Fixed(level, _) => {
+                    crate::host::disable_thread_power_throttling();
+                    // SAFETY: a plain call on this thread of ours.
+                    unsafe {
+                        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(level));
+                    }
+                }
+                Priority::Demand => {
+                    crate::host::disable_thread_power_throttling();
+                    WORKER_SLOTS[slot].register_current_thread();
                 }
             }
+            let demand = priority == Priority::Demand;
             loop {
                 let recording = {
                     let mut ready = held(&READY);
@@ -729,7 +984,15 @@ fn start() {
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
                     }
                 };
-                recording.run_guarded();
+                if demand {
+                    let owned = OwnerGuard::begin(&recording.owner, slot);
+                    recording.run_guarded();
+                    drop(owned);
+                    // Raised for this one only.
+                    WORKER_SLOTS[slot].ensure_normal();
+                } else {
+                    recording.run_guarded();
+                }
             }
         };
         if let Err(e) = std::thread::Builder::new().name(format!("larp-list-{i}")).spawn(worker) {
@@ -738,7 +1001,7 @@ fn start() {
     }
     tracing::info!(
         threads = n,
-        priority = priority.map_or("normal", |p| p.1),
+        priority = priority.label(),
         "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1, or auto: as tried; their priority: LARP_THIN_PRIORITY)"
     );
 }
@@ -821,6 +1084,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     if !pending.is_empty() {
+        // A thread of ours already translating one of them runs beside this
+        // one's own work at once (`LARP_THIN_PRIORITY=demand`).
+        for rec in &pending {
+            boost_owner(rec);
+        }
         // Promote every queued recording in this blocking submission to the
         // front of `READY` (preserving batch order) and immediately claim one
         // for this thread if available.
@@ -871,7 +1139,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 continue;
             }
             // All remaining recordings are actively running on `larp-list-*`
-            // threads; wait briefly on the first one.
+            // threads; wait briefly on the first one, its thread (and the
+            // others') raised while we wait.
+            for rec in &pending {
+                boost_owner(rec);
+            }
             let target = &pending[0];
             let inner = held(&target.inner);
             if !target.done() {
@@ -1922,5 +2194,186 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+}
+
+#[cfg(test)]
+mod demand_tests {
+    use super::*;
+
+    #[test]
+    fn thin_priority_keeps_its_values_and_takes_demand() {
+        for asked in [None, Some(""), Some("1"), Some("above"), Some("fast")] {
+            assert_eq!(priority_from(asked), Priority::Fixed(1, "above normal"));
+        }
+        for asked in ["0", "off", "normal", " NORMAL ", "OFF"] {
+            assert_eq!(priority_from(Some(asked)), Priority::Normal);
+        }
+        for asked in ["2", "highest", "HIGHEST"] {
+            assert_eq!(priority_from(Some(asked)), Priority::Fixed(2, "highest"));
+        }
+        for asked in ["demand", " Demand ", "DEMAND"] {
+            assert_eq!(priority_from(Some(asked)), Priority::Demand);
+        }
+    }
+
+    // The rest from vodka 8ae22b02 (`scheduler_tests`).
+
+    #[test]
+    fn outgoing_owner_does_not_clear_a_successor_after_handoff() {
+        let first = WorkerSlot::new();
+        let next = WorkerSlot::new();
+        let token = pack_owner(0, first.begin_recording());
+        let owner = AtomicU64::new(token);
+        let outgoing = OwnerGuard { owner: &owner, worker: &first, token };
+
+        let successor = pack_owner(1, next.begin_recording());
+        owner.store(successor, Release);
+        let incoming = OwnerGuard { owner: &owner, worker: &next, token: successor };
+        drop(outgoing);
+        assert_eq!(owner.load(Acquire), successor);
+        assert_eq!(first.epoch.load(Acquire), 2);
+        assert_eq!(next.epoch.load(Acquire), 1);
+        drop(incoming);
+        assert_eq!(owner.load(Acquire), 0);
+        assert_eq!(next.epoch.load(Acquire), 2);
+    }
+
+    #[test]
+    fn worker_priority_inheritance_boosts_matching_epoch_and_restores_cleanly() {
+        use std::sync::atomic::AtomicI32;
+
+        let slot = WorkerSlot::new();
+        held(&slot.ctrl).handle = 0x1234;
+        let level = AtomicI32::new(0);
+        let calls = AtomicU64::new(0);
+        let mock_set = |handle: usize, is_self: bool, above: bool| {
+            if handle == 0 && !is_self {
+                return false;
+            }
+            calls.fetch_add(1, Relaxed);
+            level.store(i32::from(above), Relaxed);
+            true
+        };
+
+        // Between recordings (even epoch): not raised.
+        assert!(!slot.boost_if_epoch_with(0, false, mock_set));
+        assert!(!slot.is_boosted());
+        assert_eq!(calls.load(Relaxed), 0);
+
+        // In a recording (epoch 1): raised once.
+        let ep1 = slot.begin_recording();
+        assert_eq!(ep1, 1);
+        let packed = pack_owner(3, ep1);
+        assert_eq!(unpack_owner(packed), Some((3, 1)));
+        assert_eq!(unpack_owner(0), None);
+        assert!(slot.boost_if_epoch_with(ep1, false, mock_set));
+        assert!(slot.is_boosted());
+        assert_eq!(level.load(Relaxed), 1);
+        assert_eq!(calls.load(Relaxed), 1);
+        assert!(!slot.boost_if_epoch_with(ep1, true, mock_set));
+        assert_eq!(calls.load(Relaxed), 1);
+
+        // Done (epoch 2): back to normal, once.
+        slot.end_recording();
+        assert!(slot.ensure_normal_with(mock_set));
+        assert!(!slot.is_boosted());
+        assert_eq!(level.load(Relaxed), 0);
+        assert_eq!(calls.load(Relaxed), 2);
+        assert!(!slot.ensure_normal_with(mock_set));
+        assert_eq!(calls.load(Relaxed), 2);
+
+        // The next recording (epoch 3): a raise for epoch 1 is stale.
+        let ep3 = slot.begin_recording();
+        assert_eq!(ep3, 3);
+        assert!(!slot.boost_if_epoch_with(ep1, false, mock_set));
+        assert!(!slot.is_boosted());
+        assert_eq!(calls.load(Relaxed), 2);
+
+        // No handle: no raise from outside, one by the thread itself.
+        held(&slot.ctrl).handle = 0;
+        assert!(!slot.boost_if_epoch_with(ep3, false, mock_set));
+        assert!(!slot.is_boosted());
+        assert!(slot.boost_if_epoch_with(ep3, true, mock_set));
+        assert!(slot.is_boosted());
+        slot.end_recording();
+        assert!(slot.ensure_normal_with(mock_set));
+        assert_eq!(level.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn worker_priority_restore_falls_back_to_the_current_thread() {
+        let slot = WorkerSlot::new();
+        held(&slot.ctrl).handle = 0x1234;
+        let ep = slot.begin_recording();
+        assert!(slot.boost_if_epoch_with(ep, false, |_, _, _| true));
+        slot.end_recording();
+
+        let mut calls = Vec::new();
+        assert!(slot.ensure_normal_with(|handle, is_self, above| {
+            calls.push((handle, is_self, above));
+            handle == 0 && is_self
+        }));
+        assert_eq!(calls, [(0x1234, true, false), (0, true, false)]);
+        assert!(!slot.is_boosted());
+        assert!(!held(&slot.ctrl).boosted);
+    }
+
+    #[test]
+    fn worker_priority_inheritance_never_stays_stuck_boosted_under_concurrent_finish() {
+        use std::sync::atomic::AtomicI32;
+
+        struct StopBooster<'a>(&'a AtomicBool);
+        impl Drop for StopBooster<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Release);
+            }
+        }
+
+        let slot = WorkerSlot::new();
+        held(&slot.ctrl).handle = 0x5678;
+        let level = AtomicI32::new(0);
+        let mock_set = |_handle: usize, _is_self: bool, above: bool| {
+            level.store(i32::from(above), Release);
+            true
+        };
+        let owner = AtomicU64::new(0);
+        let done = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let booster = scope.spawn(|| {
+                while !done.load(Acquire) {
+                    if let Some((_, ep)) = unpack_owner(owner.load(Acquire)) {
+                        slot.boost_if_epoch_with(ep, false, mock_set);
+                    }
+                    std::hint::spin_loop();
+                }
+            });
+            let stop = StopBooster(&done);
+            for _ in 0..4_000 {
+                let ep = slot.begin_recording();
+                owner.store(pack_owner(0, ep), Release);
+                std::hint::spin_loop();
+                owner.store(0, Release);
+                slot.end_recording();
+                slot.ensure_normal_with(mock_set);
+                let ctrl = held(&slot.ctrl);
+                assert!(!ctrl.boosted);
+                assert!(!slot.is_boosted());
+                assert_eq!(level.load(Acquire), 0);
+            }
+            drop(stop);
+            booster.join().unwrap();
+        });
+        assert!(!slot.is_boosted());
+        assert_eq!(level.load(Acquire), 0);
+    }
+
+    #[test]
+    fn a_recording_starts_without_an_owner() {
+        let rec = Recording::new(0);
+        assert_eq!(rec.owner.load(Acquire), 0);
+        // Nobody to raise: nothing happens.
+        boost_owner(&rec);
     }
 }
