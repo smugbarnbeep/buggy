@@ -550,8 +550,9 @@ mod sampler {
     /// The settings' upscaler modes (`larp_game`'s `upscaler_mode`): the
     /// part of the output's side the title renders, and the key of each's
     /// name.
-    const MODES: [(f64, &str); 5] = [
+    const MODES: [(f64, &str); 6] = [
         (1.0, "menu.choice.native"),
+        (0.77, "menu.choice.ultra_quality"),
         (2.0 / 3.0, "menu.choice.quality"),
         (0.58, "menu.choice.balanced"),
         (0.5, "menu.choice.performance"),
@@ -945,6 +946,11 @@ mod sampler {
         #[test]
         fn modes_by_the_render_width_on_the_grid() {
             // Render widths as `crate::dlss::render_size` makes them.
+            assert_eq!(mode_key(1472, 1920), Some("menu.choice.ultra_quality"));
+            assert_eq!(mode_key(992, 1280), Some("menu.choice.ultra_quality"));
+            assert_eq!(mode_key(1968, 2560), Some("menu.choice.ultra_quality"));
+            assert_eq!(mode_key(2656, 3440), Some("menu.choice.ultra_quality"));
+            assert_eq!(mode_key(2960, 3840), Some("menu.choice.ultra_quality"));
             assert_eq!(mode_key(1280, 1920), Some("menu.choice.quality"));
             assert_eq!(mode_key(1120, 1920), Some("menu.choice.balanced"));
             assert_eq!(mode_key(960, 1920), Some("menu.choice.performance"));
@@ -956,6 +962,7 @@ mod sampler {
             assert_eq!(mode_key(432, 1280), Some("menu.choice.ultra_performance"));
             // 0.6 is none of the settings' modes; the full size is native.
             assert_eq!(mode_key(1152, 1920), None);
+            assert_eq!(mode_key(1440, 1920), None);
             assert_eq!(mode_key(1920, 1920), Some("menu.choice.native"));
         }
 

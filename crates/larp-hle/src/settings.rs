@@ -1342,6 +1342,23 @@ mod tests {
         assert_eq!(parse(s, "boost"), None);
     }
 
+    /// `upscaler_mode = ultra quality`, as the launcher writes it, picks
+    /// 0.77 of the output's side; before it was a choice, the line was
+    /// dropped and the default (performance, 0.5) ran.
+    #[test]
+    fn upscaler_mode_takes_ultra_quality() {
+        let s = SETTINGS.iter().find(|s| s.key == "upscaler_mode").expect("the upscaler mode option");
+        let pick = |v: &str| parse(s, v).map(|p| p.map(|i| (s.choices[i].text, s.choices[i].value)));
+        assert_eq!(pick("ultra quality"), Some(Some(("ultra quality", 0.77))));
+        assert_eq!(pick("Ultra Quality"), Some(Some(("ultra quality", 0.77))));
+        assert_eq!(pick("0.77"), Some(Some(("ultra quality", 0.77))));
+        // The neighbours keep their own values.
+        assert_eq!(pick("quality"), Some(Some(("quality", 2.0 / 3.0))));
+        assert_eq!(pick("native"), Some(Some(("native", 1.0))));
+        assert_eq!(pick("ultra performance"), Some(Some(("ultra performance", 1.0 / 3.0))));
+        assert_eq!(pick("default"), Some(None));
+    }
+
     /// `upscaler_mode` read from a variable of its own, so no other test
     /// or the user's environment can race it.
     fn scale_from_env(value: &str) -> Option<(String, f64)> {
@@ -1373,6 +1390,10 @@ mod tests {
             Some(("Ultra Performance".to_owned(), 1.0 / 3.0))
         );
         assert_eq!(scale_from_env("NATIVE"), Some(("NATIVE".to_owned(), 1.0)));
+        assert_eq!(
+            scale_from_env("ultra quality"),
+            Some(("ultra quality".to_owned(), 0.77))
+        );
         // A number still works, in range only.
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);

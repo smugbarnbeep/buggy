@@ -1529,3 +1529,23 @@ pub(crate) fn evaluated_count() -> u64 {
     EVALUATED.load(Relaxed)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::{GRID, perf_quality};
+
+    /// Each mode's render width on the title's grid, at the common output
+    /// widths, gives that mode's perf-quality value; ultra quality (0.77)
+    /// is told as MaxQuality, as NGX makes no feature under UltraQuality.
+    #[test]
+    fn perf_quality_by_mode_on_the_grid() {
+        let modes = [(1.0, 5), (0.77, 2), (2.0 / 3.0, 2), (0.58, 1), (0.5, 0), (1.0 / 3.0, 3)];
+        for output in [1280, 1920, 2560, 3440, 3840] {
+            for (scale, expected) in modes {
+                let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
+                let width = lines.min(output / GRID).max(1) * GRID;
+                assert_eq!(perf_quality(width as f32 / output as f32), expected, "{output} at {scale}");
+            }
+        }
+    }
+}
+
