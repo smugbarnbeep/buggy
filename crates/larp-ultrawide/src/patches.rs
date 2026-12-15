@@ -1334,7 +1334,11 @@ mod output_tests {
     fn output_dump() {
         let (at, old, new) = super::output(7680, 4320);
         assert_eq!((at, old.len(), new.len()), (0x224352b, 61, 61));
-        std::fs::write("/tmp/out_patch.bin", &new).unwrap();
+        // Windows does not normally have a drive-root /tmp directory.
+        let dump = std::env::temp_dir().join(format!("larp-out-patch-{}.bin", std::process::id()));
+        std::fs::write(&dump, &new).unwrap();
+        assert_eq!(std::fs::read(&dump).unwrap().as_slice(), &new[..]);
+        std::fs::remove_file(dump).unwrap();
     }
 
     #[test]
