@@ -282,6 +282,11 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// asked for doubling each time a lowering is undone soon after
 /// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
 /// stays at level 0: nothing changes there.
+///
+/// With `LARP_PRESSURE_NO_FULL_HOLD=1` ([`full_pool_holds`]) a full pool
+/// that takes what it asks is calm too: the title keeps its pool full as a
+/// cache, so the hold can keep far textures thinned after one loading burst
+/// for the rest of the session (LarpCity PR 6865, where that is the default).
 /// (LarpCity PR #5691.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pressure {
@@ -301,7 +306,7 @@ pub(crate) struct Pressure {
 pub(crate) struct Sample {
     /// Hand-outs refused at the pool's budget or for room since the last step.
     pub(crate) refused: u64,
-    /// The pool's use in thousandths of its budget.
+    /// The pool's use in thousandths of its budget (the full-pool hold).
     pub(crate) pool_milli: u64,
     /// The card's use is past the layer's target.
     pub(crate) card_over: bool,
@@ -327,7 +332,9 @@ impl Pressure {
     const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
 
     /// Steps by one frame's figures; the new level if it changed.
-    pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
+    /// `full_hold`: a pool at nine tenths of its budget or more holds the
+    /// level with no refusals ([`full_pool_holds`]).
+    pub(crate) fn step(&mut self, s: Sample, full_hold: bool) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
         // The card past its target raises only to CARD_OVER_MOST and holds
         // there: much of its use is no streamed texture's (the runtime's,
@@ -349,8 +356,8 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
-        if s.pool_milli >= 900 || (s.card_over && self.level <= CARD_OVER_MOST) {
-            // Full but taking what it asks: hold.
+        if (full_hold && s.pool_milli >= 900) || (s.card_over && self.level <= CARD_OVER_MOST) {
+            // Full but taking what it asks, or the card past its target: hold.
             self.calm = 0;
             return None;
         }
@@ -375,6 +382,25 @@ static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The pressure and the refusal count at its last step.
 static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
 
+/// Whether a full streamed pool that takes what it asks holds the streaming
+/// pressure's level ([`Pressure`]): yes, unless `LARP_PRESSURE_NO_FULL_HOLD=1`,
+/// read once. Off, frames with no refusals and the card under its target are
+/// calm however full the pool is, and the level steps back down to 0 after a
+/// loading burst (LarpCity PR 6865).
+fn full_pool_holds() -> bool {
+    static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *HOLDS.get_or_init(|| {
+        let off = std::env::var("LARP_PRESSURE_NO_FULL_HOLD").is_ok_and(|v| v.trim() == "1");
+        if off {
+            tracing::info!(
+                "streaming pressure: a full streamed pool no longer holds the thinning level; it steps back down \
+                 once nothing is refused (LARP_PRESSURE_NO_FULL_HOLD=1)"
+            );
+        }
+        !off
+    })
+}
+
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
 /// nothing.
@@ -394,7 +420,7 @@ pub(crate) fn pressure_tick(frame: u64) {
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
     }
-    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
+    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }, full_pool_holds()) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -737,7 +763,12 @@ mod tests {
     const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
-        (0..frames).filter_map(|_| p.step(s)).collect()
+        (0..frames).filter_map(|_| p.step(s, true)).collect()
+    }
+
+    /// As with `LARP_PRESSURE_NO_FULL_HOLD=1`.
+    fn run_no_hold(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
+        (0..frames).filter_map(|_| p.step(s, false)).collect()
     }
 
     #[test]
@@ -778,6 +809,26 @@ mod tests {
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
         assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+    }
+
+    /// LarpCity PR 6865 (`LARP_PRESSURE_NO_FULL_HOLD=1`): a full pool that
+    /// takes what it asks is calm, so the level comes back down to 0 after a
+    /// burst, one level a calm.
+    #[test]
+    fn without_the_full_pool_hold_calm_lowers_one_level_per_calm_down_to_zero() {
+        const FULL_CALM: Sample = Sample { refused: 0, pool_milli: 990, card_over: false };
+        let mut p = Pressure::default();
+        assert_eq!(run_no_hold(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        for level in (0..MOST_PRESSURE).rev() {
+            assert!(run_no_hold(&mut p, FULL_CALM, LOWER_FRAMES - 1).is_empty(), "lowered early to {}", p.level);
+            assert_eq!(run_no_hold(&mut p, FULL_CALM, 1), [level]);
+        }
+        assert!(run_no_hold(&mut p, FULL_CALM, 10_000).is_empty());
+        assert_eq!(p.level, 0);
+        // The card past its target still holds its most without the hold.
+        let mut q = Pressure::default();
+        let over = Sample { refused: 0, pool_milli: 990, card_over: true };
+        assert_eq!(run_no_hold(&mut q, over, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
     }
 
     #[test]
