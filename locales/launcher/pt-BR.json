@@ -696,6 +696,16 @@
         "Show now": "Mostrar agora",
         "In the game too": "No jogo também",
         "Show now plays it on this screen, drawn by larp as the game draws it, at the same place and size. In the game too shows it about 40 seconds into the next start.": "Mostrar agora exibe o popup nesta tela, desenhado pelo larp como no jogo, no mesmo lugar e tamanho. No jogo também mostra o popup uns 40 segundos depois que o jogo abrir da próxima vez.",
-        "larp.exe was not found beside the launcher.": "O larp.exe não foi encontrado ao lado do launcher."
+        "larp.exe was not found beside the launcher.": "O larp.exe não foi encontrado ao lado do launcher.",
+        "Add to Steam": "Adicionar à Steam",
+        "Update in Steam": "Atualizar na Steam",
+        "Steam was not found on this PC.": "A Steam não foi encontrada neste PC.",
+        "No Steam account was found: open Steam once and sign in, then try again.": "Nenhuma conta da Steam foi encontrada: abra a Steam uma vez, entre na sua conta e tente de novo.",
+        "Add {0} to your Steam library, with its cover, background and icon?": "Adicionar {0} à sua biblioteca da Steam, com capa, fundo e ícone?",
+        "Add {0} to your Steam library, with its cover, background and icon?\nSteam closes now and opens again when it is done.": "Adicionar {0} à sua biblioteca da Steam, com capa, fundo e ícone?\nA Steam fecha agora e abre de novo quando terminar.",
+        "Steam did not close in 90 seconds.": "A Steam não fechou em 90 segundos.",
+        "Adding to Steam did not work: {0}": "Não foi possível adicionar à Steam: {0}",
+        "{0} is in your Steam library. Create a shortcut on the desktop too?": "{0} está na sua biblioteca da Steam. Criar também um atalho na área de trabalho?",
+        "Done: {0} is in your Steam library, Big Picture included. It starts the game with the settings saved here.": "Pronto: {0} está na sua biblioteca da Steam, inclusive no Big Picture. Ele abre o jogo com as configurações salvas aqui."
     }
 }

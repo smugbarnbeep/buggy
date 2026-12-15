@@ -13,10 +13,12 @@
 #   -Shot <png>     renders the window to a picture and closes (for checking the layout); -ShotTab names the
 #                   page, -ShotSearch a search, -ShotDo an action: changes | settings | first | building | changespage (clicks through the list of
 #                   changes and writes what came of it to <png>.txt)
+#   -AddToSteam     no window: adds the game to the Steam library as the button does (the launcher runs itself
+#                   so, as administrator, when the Steam folder is not writable for the user)
 #   -TestSet <list> sets `src:key=value;...` as a click would, saves and exits without a window
 #   -UpdateFrom <url> asks that address for the newest release in place of GitHub's (for tests); -TestUpdate
 #                   prints what "Check for updates" would offer and exits
-param([string]$Root = (Split-Path -Parent $PSScriptRoot), [switch]$NoStart, [string]$Shot = '', [string]$ShotTab = 'Play', [string]$ShotSearch = '', [string]$ShotDo = '', [string]$TestSet = '', [string]$UpdateFrom = '', [switch]$TestUpdate, [string]$OpenOn = '', [switch]$Start, [string]$StartArgs = '', [string]$BackTo = '')
+param([string]$Root = (Split-Path -Parent $PSScriptRoot), [switch]$NoStart, [string]$Shot = '', [string]$ShotTab = 'Play', [string]$ShotSearch = '', [string]$ShotDo = '', [string]$TestSet = '', [string]$UpdateFrom = '', [switch]$TestUpdate, [string]$OpenOn = '', [switch]$Start, [string]$StartArgs = '', [string]$BackTo = '', [switch]$AddToSteam)
 $ErrorActionPreference = 'Stop'
 # --- the display language: a table of English sentence -> translation, in bin\locales\<tag>.json ---
 # Which one: the game's own `language` of data\7952987A\settings.ini (the Language option of the Display
@@ -914,6 +916,227 @@ function Take-Preset([string]$name) {
     foreach ($id in $w.Keys) { if ($values.ContainsKey($id)) { $values[$id] = $w[$id] } }
     Update-Status; Queue-Render
 }
+# --- Steam: the game as a shortcut of the Steam library ("GTA 6"), with its pictures, for Big Picture ---
+# Steam keeps the shortcuts of games it does not sell in userdata\<account>\config\shortcuts.vdf, a binary
+# key-value file, and their pictures in config\grid named by the shortcut's app id. Steam reads both only when it
+# starts and writes the file again when it closes, so Steam is closed first and started again at the end. The
+# shortcut runs "GTA 6.exe" beside launcher.cmd: a small program made here that starts the game as Play does,
+# without a console window, and waits for it, so that Steam counts the time played and puts its overlay on it.
+# The pictures are cut from the game's own (xbs_splash.png, xbs_logo_480.png in the game's folder).
+$steamName = 'GTA 6'
+function Steam-Dir {
+    $p = (Get-ItemProperty 'HKCU:\Software\Valve\Steam' -ErrorAction SilentlyContinue).SteamPath
+    if ($p) { $p = $p.Replace('/', '\') }
+    if (-not $p -or -not (Test-Path (Join-Path $p 'steam.exe'))) { foreach ($d in "${env:ProgramFiles(x86)}\Steam", "$env:ProgramFiles\Steam") { if (Test-Path (Join-Path $d 'steam.exe')) { return $d } }; return '' }
+    $p
+}
+# the account whose library gets the shortcut: the one signed in (or signed in last), else the only one there is
+function Steam-Account([string]$dir) {
+    $id = (Get-ItemProperty 'HKCU:\Software\Valve\Steam\ActiveProcess' -ErrorAction SilentlyContinue).ActiveUser
+    if ($id -and (Test-Path (Join-Path $dir "userdata\$id"))) { return [string]$id }
+    $login = Join-Path $dir 'config\loginusers.vdf'
+    if (Test-Path $login) {
+        $text = Get-Content $login -Raw
+        foreach ($m in [regex]::Matches($text, '"(\d{17})"\s*\{([^}]*)\}')) {
+            if ($m.Groups[2].Value -match '"MostRecent"\s*"1"') { $acc = [string]([uint64]$m.Groups[1].Value - 76561197960265728); if (Test-Path (Join-Path $dir "userdata\$acc")) { return $acc } }
+        }
+    }
+    $all = @(Get-ChildItem (Join-Path $dir 'userdata') -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d+$' -and $_.Name -ne '0' })
+    if ($all.Count -eq 1) { return $all[0].Name }
+    ''
+}
+# shortcuts.vdf: a map is 0x00 name 0x00 ... 0x08; a string 0x01 name 0x00 text 0x00; a number 0x02 name 0x00 int32
+function Read-Vdf([byte[]]$b) {
+    $script:vdfAt = 0
+    $str = { $s = $script:vdfAt; while ($b[$script:vdfAt] -ne 0) { $script:vdfAt++ }; $t = [Text.Encoding]::UTF8.GetString($b, $s, $script:vdfAt - $s); $script:vdfAt++; $t }
+    $map = $null
+    $map = {
+        $o = [ordered]@{}
+        while ($script:vdfAt -lt $b.Length) {
+            $type = $b[$script:vdfAt]; $script:vdfAt++
+            if ($type -eq 8) { break }
+            $name = & $str
+            switch ($type) {
+                0 { $o[$name] = & $map }
+                1 { $o[$name] = & $str }
+                2 { $o[$name] = [BitConverter]::ToInt32($b, $script:vdfAt); $script:vdfAt += 4 }
+                7 { $o[$name] = [BitConverter]::ToUInt64($b, $script:vdfAt); $script:vdfAt += 8 }
+                default { throw "shortcuts.vdf: unknown field type $type" }
+            }
+        }
+        $o
+    }
+    & $map
+}
+function Write-Vdf($o) {
+    $ms = New-Object IO.MemoryStream
+    $put = { param([byte[]]$x) $ms.Write($x, 0, $x.Length) }
+    $name = { param([string]$s) & $put ([Text.Encoding]::UTF8.GetBytes($s)); $ms.WriteByte(0) }
+    $map = $null
+    $map = {
+        param($m)
+        foreach ($k in $m.Keys) {
+            $v = $m[$k]
+            if ($v -is [Collections.IDictionary]) { $ms.WriteByte(0); & $name $k; & $map $v }
+            elseif ($v -is [int]) { $ms.WriteByte(2); & $name $k; & $put ([BitConverter]::GetBytes([int]$v)) }
+            elseif ($v -is [uint64]) { $ms.WriteByte(7); & $name $k; & $put ([BitConverter]::GetBytes([uint64]$v)) }
+            else { $ms.WriteByte(1); & $name $k; & $name ([string]$v) }
+        }
+        $ms.WriteByte(8)
+    }
+    & $map $o
+    , $ms.ToArray()
+}
+function Crc32([string]$s) {
+    [uint32]$crc = [uint32]::MaxValue
+    foreach ($byte in [Text.Encoding]::UTF8.GetBytes($s)) {
+        $crc = $crc -bxor $byte
+        for ($i = 0; $i -lt 8; $i++) { if ($crc -band 1) { $crc = ($crc -shr 1) -bxor [uint32]3988292384 } else { $crc = $crc -shr 1 } }
+    }
+    [uint32]($crc -bxor [uint32]::MaxValue)
+}
+# a picture cut from $src (the part x, y, w, h of it) and drawn at $ow x $oh, as PNG
+function Save-Cut($src, [int]$x, [int]$y, [int]$w, [int]$h, [int]$ow, [int]$oh, [string]$path) {
+    Add-Type -AssemblyName System.Drawing
+    $bmp = New-Object Drawing.Bitmap $ow, $oh
+    $g = [Drawing.Graphics]::FromImage($bmp)
+    $g.InterpolationMode = 'HighQualityBicubic'; $g.PixelOffsetMode = 'HighQuality'; $g.CompositingQuality = 'HighQuality'
+    $g.DrawImage($src, (New-Object Drawing.Rectangle 0, 0, $ow, $oh), (New-Object Drawing.Rectangle $x, $y, $w, $h), 'Pixel')
+    $g.Dispose(); $bmp.Save($path, [Drawing.Imaging.ImageFormat]::Png); $bmp.Dispose()
+}
+# an .ico of one 256 x 256 PNG picture (Windows reads PNG pictures in icons since Vista)
+function Save-Ico($src, [string]$path) {
+    $png = "$path.png"; Save-Cut $src 0 0 $src.Width $src.Height 256 256 $png
+    $data = [IO.File]::ReadAllBytes($png); Remove-Item -LiteralPath $png
+    $ms = New-Object IO.MemoryStream; $w = New-Object IO.BinaryWriter $ms
+    $w.Write([uint16]0); $w.Write([uint16]1); $w.Write([uint16]1)
+    $w.Write([byte]0); $w.Write([byte]0); $w.Write([byte]0); $w.Write([byte]0); $w.Write([uint16]1); $w.Write([uint16]32); $w.Write([uint32]$data.Length); $w.Write([uint32]22)
+    $w.Write($data); $w.Flush(); [IO.File]::WriteAllBytes($path, $ms.ToArray())
+}
+# GTA 6.exe: starts the game as the Play button does (bin\launcher2.ps1 -Start, the console of launcher.ini's first
+# line) with no window of its own, and waits until it ends; with --launcher it opens the launcher instead
+function Make-SteamExe([string]$exe, [string]$ico) {
+    $cs = @'
+using System; using System.Diagnostics; using System.IO;
+static class Program {
+    [STAThread] static int Main(string[] args) {
+        string root = Path.GetDirectoryName(Path.GetFullPath(System.Reflection.Assembly.GetExecutingAssembly().Location));
+        string script = Path.Combine(root, "bin", "launcher2.ps1");
+        bool window = Array.IndexOf(args, "--launcher") >= 0;
+        string more = "";
+        if (!window) {
+            more = " -Start";
+            try { string ini = Path.Combine(root, "launcher.ini"); if (File.Exists(ini) && File.ReadAllLines(ini)[0].Trim() == "s") more += " -StartArgs SeriesS"; } catch { }
+        }
+        var p = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"),
+            "-NoProfile -ExecutionPolicy Bypass -STA -WindowStyle Hidden -File \"" + script + "\" -Root \"" + root + "\"" + more);
+        p.UseShellExecute = false; p.CreateNoWindow = true; p.WorkingDirectory = root;
+        using (var run = Process.Start(p)) { run.WaitForExit(); return run.ExitCode; }
+    }
+}
+'@
+    $provider = New-Object Microsoft.CSharp.CSharpCodeProvider
+    $opt = New-Object CodeDom.Compiler.CompilerParameters
+    $opt.GenerateExecutable = $true; $opt.OutputAssembly = $exe; $opt.CompilerOptions = '/target:winexe /optimize'
+    if ($ico) { $opt.CompilerOptions += " /win32icon:`"$ico`"" }
+    [void]$opt.ReferencedAssemblies.Add('System.dll')
+    $made = $provider.CompileAssemblyFromSource($opt, $cs)
+    if ($made.Errors.HasErrors) { throw (@($made.Errors | ForEach-Object { $_.ToString() }) -join "`n") }
+}
+function Steam-Running { [bool](Get-Process steam -ErrorAction SilentlyContinue) }
+function Stop-Steam([string]$dir) {
+    Start-Process (Join-Path $dir 'steam.exe') -ArgumentList '-shutdown'
+    $until = (Get-Date).AddSeconds(90)
+    while ((Get-Date) -lt $until -and (Get-Process steam, steamwebhelper -ErrorAction SilentlyContinue)) { Start-Sleep -Milliseconds 500 }
+    if (Get-Process steam -ErrorAction SilentlyContinue) { throw (Tr 'Steam did not close in 90 seconds.') }
+    Start-Sleep -Seconds 1
+}
+# does the whole of it: asks once, closes Steam, writes the shortcut and pictures, opens Steam again, offers the
+# desktop shortcut. With $elevated (the launcher started again as administrator to do this) it asks nothing twice.
+function Add-ToSteam([bool]$elevated = $false) {
+    if (-not (Game-Found)) { Say 'Choose the game''s folder first (Play page, Game files).'; return }
+    $dir = Steam-Dir; if (-not $dir) { Say 'Steam was not found on this PC.'; return }
+    $acc = Steam-Account $dir; if (-not $acc) { Say 'No Steam account was found: open Steam once and sign in, then try again.'; return }
+    $splashFile = Join-Path (Game-Dir) 'xbs_splash.png'; $logoFile = Join-Path (Game-Dir) 'xbs_logo_480.png'
+    $wasOpen = Steam-Running
+    if (-not $elevated) {
+        if (-not (Ask "Add $steamName to your Steam library, with its cover, background and icon?$(if ($wasOpen) { "`nSteam closes now and opens again when it is done." })")) { return }
+    }
+    $cfg = Join-Path $dir "userdata\$acc\config"; $grid = Join-Path $cfg 'grid'; $vdfFile = Join-Path $cfg 'shortcuts.vdf'
+    # can this user write there? If not, the launcher asks Windows for administrator rights and does it all again there
+    if (-not $elevated) {
+        try { [void](New-Item -ItemType Directory -Force $grid); $probe = Join-Path $grid '.larp-write-test'; [IO.File]::WriteAllText($probe, 'x'); Remove-Item -LiteralPath $probe }
+        catch {
+            try { [void](Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -STA -File `"$PSCommandPath`" -Root `"$($Root.TrimEnd('\'))`" -AddToSteam") }
+            catch { Say 'Windows did not give administrator rights: nothing was changed.'; return }
+            # Steam is opened again from here, not from the administrator's window, so that it does not run as administrator
+            if ($wasOpen -and -not (Steam-Running)) { Start-Process (Join-Path $dir 'steam.exe') }
+            $script:steamHas = Steam-Has; Queue-Render
+            return
+        }
+    }
+    try {
+        if (Steam-Running) { Stop-Steam $dir }
+        # the program and its icon, beside launcher.cmd
+        Add-Type -AssemblyName System.Drawing
+        $exe = Join-Path $Root "$steamName.exe"; $ico = Join-Path $Root 'bin\gta6.ico'
+        $logo = if (Test-Path $logoFile) { [Drawing.Image]::FromFile($logoFile) } else { $null }
+        if ($logo) { Save-Ico $logo $ico }
+        Make-SteamExe $exe $(if ($logo) { $ico } else { '' })
+        # the shortcut: the one of the same name or program again, else a new one
+        $all = if (Test-Path $vdfFile) { Read-Vdf ([IO.File]::ReadAllBytes($vdfFile)) } else { [ordered]@{ shortcuts = [ordered]@{} } }
+        if (-not $all.Contains('shortcuts')) { $all['shortcuts'] = [ordered]@{} }
+        $list = $all['shortcuts']
+        $quoted = "`"$exe`""
+        $key = $null
+        foreach ($k in @($list.Keys)) { $e = $list[$k]; if ($e['AppName'] -eq $steamName -or $e['appname'] -eq $steamName -or $e['Exe'] -eq $quoted -or $e['exe'] -eq $quoted) { $key = $k; break } }
+        [uint32]$appid = (Crc32 ($quoted + $steamName)) -bor [uint32]2147483648
+        $signed = [int]([int64]$appid - 4294967296)
+        if ($null -eq $key) { $key = [string]$list.Count; if (Test-Path $vdfFile) { Copy-Item -LiteralPath $vdfFile -Destination "$vdfFile.before-larp" -Force } }
+        elseif ($list[$key].Contains('appid')) { $signed = [int]$list[$key]['appid']; $appid = [uint32]([int64]$signed -band 4294967295) }
+        $tags = [ordered]@{ '0' = 'larp-amd' }
+        $list[$key] = [ordered]@{
+            appid = $signed; AppName = $steamName; Exe = $quoted; StartDir = "`"$($Root.TrimEnd('\'))\`""; icon = $(if ($logo) { $ico } else { '' })
+            ShortcutPath = ''; LaunchOptions = ''; IsHidden = 0; AllowDesktopConfig = 1; AllowOverlay = 1; OpenVR = 0; Devkit = 0
+            DevkitGameID = ''; DevkitOverrideAppID = 0; LastPlayTime = 0; FlatpakAppID = ''; sortas = ''; tags = $tags
+        }
+        [void](New-Item -ItemType Directory -Force $grid)
+        [IO.File]::WriteAllBytes($vdfFile, (Write-Vdf $all))
+        # the pictures: the library's cover (600 x 900), the wide one (920 x 430), the background over the game's page
+        # (1920 x 620) and the icon; the background shows the game's own title, so the logo over it is left empty
+        if (Test-Path $splashFile) {
+            $splash = [Drawing.Image]::FromFile($splashFile)
+            $sw = $splash.Width; $sh = $splash.Height
+            $cw = [int]($sh * 2 / 3); $cx = [int][math]::Max(0, [math]::Min($sw - $cw, $sw * 0.48 - $cw / 2))
+            Save-Cut $splash $cx 0 $cw $sh 600 900 (Join-Path $grid "$($appid)p.png")
+            $wh = [int]($sw * 430 / 920); Save-Cut $splash 0 ([int](($sh - $wh) / 2)) $sw $wh 920 430 (Join-Path $grid "$appid.png")
+            $hh = [int]($sw * 620 / 1920); Save-Cut $splash 0 ([int](($sh - $hh) / 2)) $sw $hh 1920 620 (Join-Path $grid "$($appid)_hero.png")
+            $splash.Dispose()
+            $blank = New-Object Drawing.Bitmap 16, 16; $blank.Save((Join-Path $grid "$($appid)_logo.png"), [Drawing.Imaging.ImageFormat]::Png); $blank.Dispose()
+        }
+        if ($logo) { Save-Cut $logo 0 0 $logo.Width $logo.Height 256 256 (Join-Path $grid "$($appid)_icon.png"); $logo.Dispose() }
+    } catch {
+        Say "Adding to Steam did not work: $($_.Exception.Message)"
+        if ($wasOpen -and -not $elevated -and -not (Steam-Running)) { Start-Process (Join-Path $dir 'steam.exe') }
+        return
+    }
+    # the desktop shortcut opens the game through Steam (steam://rungameid/), so the overlay and the time count too
+    $gameId = ([uint64]$appid -shl 32) -bor [uint64]33554432
+    if (Ask "$steamName is in your Steam library. Create a shortcut on the desktop too?") {
+        $desk = [Environment]::GetFolderPath('Desktop')
+        $url = "[InternetShortcut]`r`nURL=steam://rungameid/$gameId`r`nIconIndex=0`r`nIconFile=$ico`r`n"
+        [IO.File]::WriteAllText((Join-Path $desk "$steamName.url"), $url, [Text.Encoding]::ASCII)
+    }
+    # started again here only by the launcher's own window: the administrator's leaves that to the window that asked for it
+    if (-not $elevated) { Start-Process (Join-Path $dir 'steam.exe'); $script:steamHas = $true; Queue-Render }
+    Say "Done: $steamName is in your Steam library, Big Picture included. It starts the game with the settings saved here."
+}
+function Steam-Has {
+    $dir = Steam-Dir; if (-not $dir) { return $false }
+    $acc = Steam-Account $dir; if (-not $acc) { return $false }
+    $f = Join-Path $dir "userdata\$acc\config\shortcuts.vdf"
+    (Test-Path $f) -and ([IO.File]::ReadAllText($f, [Text.Encoding]::UTF8).Contains($steamName))
+}
 function Show-Play {
     $c = $ui.Content
     $found = Game-Found
@@ -925,7 +1148,15 @@ function Show-Play {
     [void]$left.Children.Add((Text $(if ($found) { 'Ready' } else { 'Choose the game''s folder' }) 26 $null 'SemiBold'))
     [void]$left.Children.Add((Text $lineText 14 $muted))
     $go = Btn 'Play' $null { Start-Game }; $go.Background = $accent; $go.BorderBrush = $accent; $go.Foreground = Brush '#101214'; $go.FontWeight = 'SemiBold'; $go.FontSize = 17; $go.MinHeight = 52; $go.Padding = '48,0'
-    $headRow = Frame-Row $left $go '0,22,0,18'; $headRow.BorderThickness = 0; [void]$c.Children.Add($headRow)
+    # beside Play: the game into the Steam library (Big Picture), or again when it is there already
+    if ($null -eq $script:steamHas) { $script:steamHas = try { Steam-Has } catch { $false } }
+    $heads = New-Object Windows.Controls.StackPanel; $heads.Orientation = 'Horizontal'
+    if ($found -and (Steam-Dir)) {
+        $st = Btn $(if ($script:steamHas) { 'Update in Steam' } else { 'Add to Steam' }) $null { Add-ToSteam }
+        $st.MinHeight = 52; $st.Margin = '0,0,12,0'; $st.VerticalAlignment = 'Center'; [void]$heads.Children.Add($st)
+    }
+    [void]$heads.Children.Add($go)
+    $headRow = Frame-Row $left $heads '0,22,0,18'; $headRow.BorderThickness = 0; [void]$c.Children.Add($headRow)
     if (-not $found -or $script:showFirst) {
         # the first start, three steps
         [void]$c.Children.Add((Heading 'First start'))
@@ -1712,6 +1943,7 @@ $ui.Discard.Add_Click({ foreach ($id in @($values.Keys)) { $values[$id] = $orig[
 $ui.Play.Add_Click({ Start-Game })
 Render; Update-Status
 if ($TestUpdate) { $u = Find-Update; if ($u -is [string]) { $u } else { "offer: $($u.new) (have $($u.have)), $($u.mb) MB, sha $($u.sha), $($u.url)" }; return }
+if ($AddToSteam) { Add-ToSteam $true; return }
 if ($TestSet) {
     foreach ($pair in $TestSet -split ';') {
         $id, $v = $pair -split '=', 2
