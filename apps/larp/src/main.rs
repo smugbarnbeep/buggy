@@ -227,6 +227,9 @@ enum Command {
         /// The popup's style: steam, playstation or xbox.
         #[arg(long, default_value = "steam")]
         style: String,
+        /// Its chime: on or off.
+        #[arg(long, default_value = "on")]
+        sound: String,
     },
 }
 
@@ -333,8 +336,8 @@ fn main() -> Result<()> {
             }
         }
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
-        Command::AchievementPreview { style } => {
-            larp_hle::achievements::preview(&style);
+        Command::AchievementPreview { style, sound } => {
+            larp_hle::achievements::preview(&style, !matches!(sound.to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"));
             Ok(())
         }
     }

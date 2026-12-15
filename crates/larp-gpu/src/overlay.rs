@@ -263,14 +263,15 @@ pub fn hide_notice() {
 /// Queues an achievement toast (`painted::toast`) in `style` (`steam`, the default, `playstation`
 /// or `xbox`): `news` on its first line ("Achievement unlocked"), `name` large under it and
 /// `detail` (may be empty) under that. Toasts show one after another, each for a few seconds.
-pub fn show_achievement(style: &str, news: &str, name: &str, detail: &str) {
-    painted::toast::push(painted::toast::Style::named(style), news, name, detail);
+/// `sound` plays the style's chime with it.
+pub fn show_achievement(style: &str, sound: bool, news: &str, name: &str, detail: &str) {
+    painted::toast::push(painted::toast::Style::named(style), sound, news, name, detail);
 }
 
 /// Plays an achievement toast on the desktop as the game would show it on the main screen, in a
 /// see-through window (the launcher's "Test the popup"); returns once it has gone.
-pub fn preview_achievement(style: &str, news: &str, name: &str, detail: &str) {
-    painted::toast::preview(painted::toast::Style::named(style), news, name, detail);
+pub fn preview_achievement(style: &str, sound: bool, news: &str, name: &str, detail: &str) {
+    painted::toast::preview(painted::toast::Style::named(style), sound, news, name, detail);
 }
 
 /// Shows at the bottom, from the next present on, the picture `painter` paints.

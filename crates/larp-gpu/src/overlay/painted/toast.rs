@@ -93,6 +93,8 @@ static ANCHOR: AtomicU8 = AtomicU8::new(0);
 #[derive(Clone)]
 struct Toast {
     style: Style,
+    /// Whether its chime plays (`chime`).
+    sound: bool,
     news: String,
     name: String,
     detail: String,
@@ -103,9 +105,9 @@ static QUEUE: Mutex<(VecDeque<Toast>, bool)> = Mutex::new((VecDeque::new(), fals
 
 /// Queues a toast for the game's picture: `news` on its first line ("Achievement unlocked"),
 /// `name` large under it, and `detail` (may be empty) under that.
-pub(crate) fn push(style: Style, news: &str, name: &str, detail: &str) {
+pub(crate) fn push(style: Style, sound: bool, news: &str, name: &str, detail: &str) {
     let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    q.0.push_back(Toast { style, news: news.to_owned(), name: name.to_owned(), detail: detail.to_owned() });
+    q.0.push_back(Toast { style, sound, news: news.to_owned(), name: name.to_owned(), detail: detail.to_owned() });
     if !q.1 {
         q.1 = true;
         let started = std::thread::Builder::new().name("larp-toast".into()).spawn(play_all);
@@ -138,6 +140,9 @@ fn play_all() {
 /// Plays one toast through to its end: each frame painted for the height `height` gives, handed to
 /// `show`; `None` at the end.
 fn play(t: &Toast, height: impl Fn() -> u32, mut show: impl FnMut(Option<&Frame>)) {
+    if t.sound {
+        super::chime::play(t.style);
+    }
     let start = Instant::now();
     let mut layers: Option<Painted> = None;
     loop {
@@ -795,7 +800,7 @@ fn inside(poly: &[(f32, f32)], x: f32, y: f32) -> bool {
 /// Plays a toast on the desktop, over whatever is there, at the place and the size the game's
 /// picture would show it on the main screen (the launcher's "Test the popup"): the frames the game
 /// draws, in a see-through window that takes no clicks. Returns when the toast has gone.
-pub(crate) fn preview(style: Style, news: &str, name: &str, detail: &str) {
+pub(crate) fn preview(style: Style, sound: bool, news: &str, name: &str, detail: &str) {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext};
@@ -806,7 +811,7 @@ pub(crate) fn preview(style: Style, news: &str, name: &str, detail: &str) {
         unsafe { DefWindowProcW(w, m, wp, lp) }
     }
 
-    let t = Toast { style, news: news.to_owned(), name: name.to_owned(), detail: detail.to_owned() };
+    let t = Toast { style, sound, news: news.to_owned(), name: name.to_owned(), detail: detail.to_owned() };
     let anchor = Painted::paint(&t, 1080).anchor();
     // SAFETY: plain Win32 calls on this thread's own window; the bitmap is ours and freed below.
     unsafe {
@@ -920,6 +925,7 @@ mod tests {
         for style in [Style::Steam, Style::PlayStation, Style::Xbox] {
             let t = Toast {
                 style,
+                sound: false,
                 news: "Conquista desbloqueada".into(),
                 name: "Bem-vindo a Leonida".into(),
                 detail: "Termine o prólogo da história.".into(),

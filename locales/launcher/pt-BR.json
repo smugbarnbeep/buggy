@@ -706,6 +706,8 @@
         "Steam did not close in 90 seconds.": "A Steam não fechou em 90 segundos.",
         "Adding to Steam did not work: {0}": "Não foi possível adicionar à Steam: {0}",
         "{0} is in your Steam library. Create a shortcut on the desktop too?": "{0} está na sua biblioteca da Steam. Criar também um atalho na área de trabalho?",
-        "Done: {0} is in your Steam library, Big Picture included. It starts the game with the settings saved here.": "Pronto: {0} está na sua biblioteca da Steam, inclusive no Big Picture. Ele abre o jogo com as configurações salvas aqui."
+        "Done: {0} is in your Steam library, Big Picture included. It starts the game with the settings saved here.": "Pronto: {0} está na sua biblioteca da Steam, inclusive no Big Picture. Ele abre o jogo com as configurações salvas aqui.",
+        "Popup sound": "Som do popup",
+        "A short chime of our own with each popup, one for each style, with a soft low note under it. Saved at once.": "Um toque curto próprio junto com cada popup, um para cada estilo, com um grave suave por baixo. Fica salvo na hora."
     }
 }
