@@ -622,14 +622,16 @@ static WORLD_SEEN: AtomicBool = AtomicBool::new(false);
 /// seconds (from [`PRESS_AFTER`] on), which answers the title screen's "press A to start",
 /// so runs asked for need no hand on the keys. Nothing once the world has been there,
 /// nothing after [`PRESS_UNTIL`] (should the world never be seen, A is not pressed in play),
-/// and nothing without `LARP_BENCH_RUNS`.
+/// and nothing without `LARP_BENCH_RUNS`. While the pipelines are still being made and
+/// the title is held at its menu (`larp_gpu::pipeline::holding_input`), A is not pressed
+/// (the hold blanks the host's pads before this is added) and the clock has not started.
 fn start_pressed() -> bool {
     const PRESS_AFTER: Duration = Duration::from_secs(8);
     const PRESS_UNTIL: Duration = Duration::from_secs(5 * 60);
     const EVERY_MS: u128 = 2000;
     const HELD_MS: u128 = 300;
     static SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    if runs_asked() == 0 || WORLD_SEEN.load(Relaxed) {
+    if runs_asked() == 0 || WORLD_SEEN.load(Relaxed) || larp_gpu::pipeline::holding_input() {
         return false;
     }
     let since = SINCE.get_or_init(Instant::now).elapsed();
