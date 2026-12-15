@@ -60,12 +60,35 @@ fn removed_check() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_CARD_WAIT_REMOVED"))
 }
 
+/// The question of a wait's slice, `ask`; with [`removed_check`], an answer
+/// that took 100 ms or more is said, so that a log shows whether the
+/// question itself is what does not return.
+fn asked_in_time<T>(what: &str, ask: impl FnOnce() -> T) -> T {
+    if !removed_check() {
+        return ask();
+    }
+    let asked = Instant::now();
+    let answer = ask();
+    let ms = asked.elapsed().as_millis() as u64;
+    if ms >= 100 {
+        tracing::warn!(
+            what,
+            ms,
+            "card wait: the device's removal question took long (LARP_CARD_WAIT_REMOVED)"
+        );
+    }
+    answer
+}
+
 /// [`removed_check`] after a wait for `what` that ended after `elapsed`.
 fn ask_removed(what: &str, elapsed: Duration) {
     let Some(host) = super::host() else {
         return;
     };
-    tracing::warn!(what, "card wait ended late: asking the device whether it was removed (LARP_CARD_WAIT_REMOVED)");
+    tracing::warn!(
+        what,
+        "card wait ended late: asking the device whether it was removed (LARP_CARD_WAIT_REMOVED)"
+    );
     let asked = Instant::now();
     // SAFETY: a plain query on the live device, as in the wait's slices.
     let reason = unsafe { host.device.GetDeviceRemovedReason() };
@@ -73,7 +96,11 @@ fn ask_removed(what: &str, elapsed: Duration) {
     match reason {
         Ok(()) => tracing::warn!(what, ms, "card wait ended late: the device was not removed"),
         Err(e) => {
-            tracing::error!(what, ms, "card wait ended late: the device was removed ({e})");
+            tracing::error!(
+                what,
+                ms,
+                "card wait ended late: the device was removed ({e})"
+            );
             super::fail(format_args!(
                 "host GPU device removed while waiting for {what} (the wait ended after {} ms)",
                 elapsed.as_millis()
@@ -115,7 +142,7 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
         }
         // SAFETY: a plain query on the live device.
         if let Some(host) = super::host()
-            && unsafe { host.device.GetDeviceRemovedReason() }.is_err()
+            && asked_in_time(what, || unsafe { host.device.GetDeviceRemovedReason() }).is_err()
         {
             super::fail(format_args!(
                 "host GPU device removed while waiting for {what}"
