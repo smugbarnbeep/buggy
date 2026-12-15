@@ -596,7 +596,7 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
             let target = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + slot * views.step };
             // SAFETY: a slot of our own heap and the runtime's live buffer.
             unsafe { host.device.CreateRenderTargetView(output, None, target) };
-            drawn = crate::planes::record_to(host, list, target, out_size, into.Format, current, from.Format, false, true);
+            drawn = crate::planes::record_to(host, list, target, out_size, out_size, into.Format, current, from.Format, false, true);
         } else {
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -623,7 +623,7 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
         unsafe { host.device.CreateRenderTargetView(output, None, target) };
         let _ = &views.heap;
         for (plane, viewed) in &interface.planes {
-            crate::planes::record_to(host, list, target, interface.size, interface.format, plane, *viewed, true, true);
+            crate::planes::record_to(host, list, target, interface.size, interface.size, interface.format, plane, *viewed, true, true);
         }
     }
     // The layer's panels (F9, F10) over it, as they are: in the title's picture they would be

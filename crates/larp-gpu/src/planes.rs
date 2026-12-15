@@ -304,11 +304,15 @@ impl Pass {
 /// 21:9 (`3440x1440`), or 32:9 (`5120x1440`) monitors produces unstretched square pixels
 /// with black letterbox/pillarbox bars (Issue #22). Returns `None` when the aspect ratio
 /// already matches within 1% (all 16:9 monitors) or when `LARP_STRETCH=1` is set.
-fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
-    if buf[0] == 0 || buf[1] == 0 || win[0] == 0 || win[1] == 0 {
+///
+/// `picture`: the size of what is shown, whose shape is kept. The same as
+/// `buf` but where the buffers have the window's size and not the picture's
+/// (`crate::host`, `window_fit`).
+fn aspect_viewport_for(picture: [u32; 2], buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    if picture[0] == 0 || picture[1] == 0 || buf[0] == 0 || buf[1] == 0 || win[0] == 0 || win[1] == 0 {
         return None;
     }
-    let buf_ar = buf[0] as f32 / buf[1] as f32;
+    let buf_ar = picture[0] as f32 / picture[1] as f32;
     let win_ar = win[0] as f32 / win[1] as f32;
     if (win_ar - buf_ar).abs() / buf_ar < 0.01 {
         return None;
@@ -334,18 +338,24 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
 }
 
 pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
+    aspect_viewport_of(buf, buf)
+}
+
+/// [`aspect_viewport`] for a picture of another size than the buffer `buf`.
+pub(crate) fn aspect_viewport_of(picture: [u32; 2], buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     static STRETCH: OnceLock<bool> = OnceLock::new();
     if *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1")) {
         return None;
     }
     let win = crate::host::shown_client_size()?;
-    aspect_viewport_for(buf, win)
+    aspect_viewport_for(picture, buf, win)
 }
 
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
     back: &ID3D12Resource,
+    picture: [u32; 2],
     size: [u32; 2],
     format: DXGI_FORMAT,
     plane: &ID3D12Resource,
@@ -354,7 +364,7 @@ pub(crate) fn record(
     last: bool,
 ) -> bool {
     let target = host.rtv(0, Some(back), None);
-    record_to(host, list, target, size, format, plane, viewed, blend, last)
+    record_to(host, list, target, picture, size, format, plane, viewed, blend, last)
 }
 
 /// As [`record`], into a render target view the caller made of the back
@@ -365,6 +375,7 @@ pub(crate) fn record_to(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
     target: D3D12_CPU_DESCRIPTOR_HANDLE,
+    picture: [u32; 2],
     size: [u32; 2],
     format: DXGI_FORMAT,
     plane: &ID3D12Resource,
@@ -406,7 +417,7 @@ pub(crate) fn record_to(
         };
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
-        let fitted = if last { aspect_viewport(size) } else { None };
+        let fitted = if last { aspect_viewport_of(picture, size) } else { None };
         let vp = fitted.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -433,15 +444,18 @@ mod tests {
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
-        assert!(aspect_viewport_for([3840, 2160], [1920, 1080]).is_none());
-        assert!(aspect_viewport_for([3840, 2160], [2560, 1440]).is_none());
+        assert!(aspect_viewport_for([3840, 2160], [3840, 2160], [1920, 1080]).is_none());
+        assert!(aspect_viewport_for([3840, 2160], [3840, 2160], [2560, 1440]).is_none());
         // 1920x1200 (16:10): letterboxed vertically so displayed image is 1920x1080
-        let vp = aspect_viewport_for([3840, 2160], [1920, 1200]).unwrap();
+        let vp = aspect_viewport_for([3840, 2160], [3840, 2160], [1920, 1200]).unwrap();
         assert_eq!(vp.TopLeftX, 0.0);
         assert!((vp.Height - 1944.0).abs() < 0.5);
         assert!((vp.TopLeftY - 108.0).abs() < 0.5);
         // 3440x1440 (21:9): pillarboxed horizontally so displayed image is 2560x1440
-        let uw = aspect_viewport_for([3840, 2160], [3440, 1440]).unwrap();
+        // Buffers of the screen's size: the picture keeps its shape in them.
+        let own = aspect_viewport_for([3840, 2160], [3440, 1440], [3440, 1440]).unwrap();
+        assert!((own.Width - 2560.0).abs() < 0.5 && (own.TopLeftX - 440.0).abs() < 0.5 && own.Height == 1440.0);
+        let uw = aspect_viewport_for([3840, 2160], [3840, 2160], [3440, 1440]).unwrap();
         assert_eq!(uw.TopLeftY, 0.0);
         assert!((uw.Width - 2857.67).abs() < 1.0);
     }

@@ -159,6 +159,22 @@ pub(crate) fn fed_gpu_upload() -> bool {
     env_bool(&ON, "LARP_FED_GPU_UPLOAD", "the fed graphics heap written by the CPU in the card's memory")
 }
 
+/// A picture larger than its window is drawn to the window's size by the
+/// layer, not by the system's compositor (`LARP_FIT_WINDOW=1`, off without
+/// it: seen on one display only; `crate::host`, `window_fit`).
+#[inline]
+pub(crate) fn fit_window() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FIT_WINDOW")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if on {
+            tracing::info!("pictures larger than the window are drawn to its size (LARP_FIT_WINDOW)");
+        }
+        on
+    })
+}
+
 /// Streamed geometry's pieces are committed whole rather than mapped tile by
 /// tile (`LARP_GEOMETRY_WHOLE=0` turns it off). Only where the card has
 /// [`GEOMETRY_WHOLE_VRAM`] or more: the buffers are 256 MiB each and a drive

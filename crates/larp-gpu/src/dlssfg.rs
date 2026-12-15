@@ -1276,11 +1276,11 @@ impl Presenting {
                 if !whole || (!amd_ui && !over.is_empty()) {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false, !late);
+                        crate::planes::record(host, list, &back, size, size, format, source, DXGI_FORMAT(pictures.made_for.2), false, !late);
                     }
                     if !amd_ui {
                         for (plane, viewed) in over {
-                            crate::planes::record(host, list, &back, size, format, plane, *viewed, true, !late);
+                            crate::planes::record(host, list, &back, size, size, format, plane, *viewed, true, !late);
                         }
                     }
                 }

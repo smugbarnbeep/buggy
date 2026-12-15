@@ -15433,6 +15433,9 @@ impl Host {
         } else {
             over.iter().fold(own, |(w, h), plane| (w.max(plane.2), h.max(plane.3)))
         };
+        // A picture larger than its window is drawn down to the window's own size here.
+        let picture = [width, height];
+        let (width, height) = window_fit(width, height).unwrap_or((width, height));
         // The first plane is copied where it has the picture's size and no
         // exposure adjustment is active; otherwise it is drawn through `planes`.
         // (Under AMD's swap chain with a context on it, its present callback fits the picture
@@ -15584,14 +15587,14 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false, !fitted_later);
+                    crate::planes::record(self, list, &back, picture, [width, height], format, texture, format, false, !fitted_later);
                     // Taken now (valid only now), before the interface planes go over it; left as a render target.
                     if let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]) {
                         copy.hold(Box::new(inputs));
                     }
                 }
                 for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true, !fitted_later);
+                    crate::planes::record(self, list, &back, picture, [width, height], format, &plane.0.texture, plane.1, true, !fitted_later);
                 }
             }
             let capture = crate::capture::wanted(frame)
@@ -15707,32 +15710,10 @@ impl Host {
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
             // (e.g., 3840x2160 on a 2560x1440@240Hz DSC display) to prevent No Signal on Alt+Enter.
-            let oversized = {
-                use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
-                #[link(name = "user32")]
-                unsafe extern "system" {
-                    fn SetThreadDpiAwarenessContext(context: isize) -> isize;
-                }
-                /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
-                const PER_MONITOR: isize = -4;
-                // The monitor in its own pixels, as the swap chain's are, whatever
-                // the process declared of itself (one that declared nothing is told
-                // a monitor scaled by its DPI).
-                let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let was = SetThreadDpiAwarenessContext(PER_MONITOR);
-                let known = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool();
-                if was != 0 {
-                    SetThreadDpiAwarenessContext(was);
-                }
-                if known {
-                    let mw = (mi.rcMonitor.right - mi.rcMonitor.left).max(0) as u32;
-                    let mh = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(0) as u32;
-                    width > mw || height > mh
-                } else {
-                    false
-                }
-            };
-            OVERSIZED_SWAPCHAIN.store(oversized, Ordering::Relaxed);
+            let oversized = monitor_size(hwnd).is_some_and(|(mw, mh)| width > mw || height > mh);
+            // (Fitted to the window, the buffers are the monitor's size once it covers it:
+            // [`window_fit`]. No tearing then either, as before.)
+            OVERSIZED_SWAPCHAIN.store(oversized && !fits_window(), Ordering::Relaxed);
             TEARING.store(!no_tearing && !oversized && asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
@@ -15854,6 +15835,72 @@ fn title_window() -> Option<HWND> {
 
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// `ask` made as a thread that knows each monitor's DPI, whatever the process
+/// declared of itself: sizes are then in the monitor's own pixels, as the
+/// swap chain's are.
+fn in_own_pixels<T>(ask: impl FnOnce() -> T) -> T {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR: isize = -4;
+    // SAFETY: the thread's context is put back as it was.
+    let was = unsafe { SetThreadDpiAwarenessContext(PER_MONITOR) };
+    let answer = ask();
+    if was != 0 {
+        // SAFETY: as above.
+        unsafe { SetThreadDpiAwarenessContext(was) };
+    }
+    answer
+}
+
+/// The size of the monitor `hwnd` is on.
+fn monitor_size(hwnd: HWND) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: plain queries.
+    let known =
+        in_own_pixels(|| unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() });
+    let m = mi.rcMonitor;
+    (known && m.right > m.left && m.bottom > m.top).then(|| ((m.right - m.left) as u32, (m.bottom - m.top) as u32))
+}
+
+/// Whether a picture larger than its window is drawn to the window's size
+/// here ([`window_fit`]). Not under frame generation, whose swap chains
+/// want the picture's size.
+fn fits_window() -> bool {
+    crate::perf_flags::fit_window()
+        && !crate::fsrfg::proxy_asked()
+        && !crate::xefg::on()
+        && !crate::streamline::active()
+        && crate::dlssfg::running().is_none()
+}
+
+/// The size of the swap chain for a picture of `width` x `height` larger
+/// than the window it is shown in: the window's (`LARP_FIT_WINDOW`). The
+/// picture is then drawn once, to the pixels it is shown with
+/// (`crate::planes`). The system's compositor, which made every frame
+/// smaller again, copies it in a window and has nothing to do where the
+/// window covers the monitor. `None`: the picture's own size.
+fn window_fit(width: u32, height: u32) -> Option<(u32, u32)> {
+    /// The window's size as the last present found it, and the size in use.
+    static SIZES: Mutex<(Option<(u32, u32)>, Option<(u32, u32)>)> = Mutex::new((None, None));
+    let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);
+    if hwnd.0.is_null() || !fits_window() {
+        return None;
+    }
+    let now = in_own_pixels(shown_client_size).map(|[w, h]| (w, h));
+    let mut sizes = SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    // (A window being dragged to another size, or put away, keeps the
+    // buffers it has: making them again waits for the card.)
+    if now.is_some() && now == sizes.0 {
+        sizes.1 = now;
+    }
+    sizes.0 = now;
+    sizes.1.filter(|&(w, h)| w < width || h < height)
+}
 
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
