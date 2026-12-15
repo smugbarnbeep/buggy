@@ -137,7 +137,49 @@ pub fn version() -> Option<String> {
 /// releases its resources at once.
 struct Runtime {
     /// One caller at a time (`crate::ffx::Api`).
-    context: Mutex<ffx::Context>,
+    context: Mutex<Upscaler>,
+}
+
+/// The runtime's handle, and whether its history still follows the
+/// title's frames, kept under one lock so a dispatch and its reset are
+/// decided together.
+struct Upscaler {
+    handle: ffx::Context,
+    gap: Gap,
+}
+
+/// A dispatch of the context's that recorded nothing or failed: its history
+/// is then of a frame before the one the title's next motion vectors start
+/// from, and a reset the title asked for in that frame was not passed. The
+/// next dispatch resets ([`Gap::reset`]); only one that runs closes the gap.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Gap(bool);
+
+impl Gap {
+    /// The reset to dispatch with: the title's, or one owed for a gap.
+    fn reset(self, asked: bool) -> bool {
+        asked || self.0
+    }
+
+    /// Runs `dispatch` with the reset to pass ([`Gap::reset`]); a failed
+    /// dispatch leaves (or opens) a gap. Its result and the reset passed.
+    fn record(&mut self, asked: bool, dispatch: impl FnOnce(bool) -> u32) -> (u32, bool) {
+        let reset = self.reset(asked);
+        let result = dispatch(reset);
+        self.0 = result != ffx::OK;
+        (result, reset)
+    }
+
+    /// A dispatch that recorded nothing.
+    fn missed(&mut self) {
+        self.0 = true;
+    }
+}
+
+impl Runtime {
+    fn missed(&self) {
+        self.context.lock().unwrap_or_else(|e| e.into_inner()).gap.missed();
+    }
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -151,7 +193,7 @@ impl Drop for Runtime {
         let context = self.context.get_mut().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a context the runtime made, used by nothing still to run.
         // Traced as its making is, so the tracer's sum for the contexts is what they hold now.
-        let result = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Ffx); unsafe { (api.destroy)(context, std::ptr::null()) } };
+        let result = { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::Ffx); unsafe { (api.destroy)(&mut context.handle, std::ptr::null()) } };
         if result != ffx::OK {
             tracing::warn!(result, "FSR: a context could not be destroyed");
         }
@@ -292,7 +334,8 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         "FSR: the title's upscaler context made"
     );
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })) }, ffx::OK)
+    let upscaler = Upscaler { handle: context, gap: Gap::default() };
+    (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(upscaler) })) }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -317,7 +360,7 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
     copy[1] = 0;
     let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: the runtime's context and a description of the type it names.
-    Some(unsafe { (api.query)(&mut *context, copy.as_mut_ptr().cast()) })
+    Some(unsafe { (api.query)(&mut context.handle, copy.as_mut_ptr().cast()) })
 }
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
@@ -403,10 +446,15 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.sharpness = sharpness;
             crate::cardzones::own(list, "layer: FSR upscaler");
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
-            // SAFETY: the runtime's context, an open host list and live
-            // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            let Upscaler { handle, gap } = &mut *context;
+            result = Some(gap.record(title.reset != 0, |reset| {
+                d.reset = u8::from(reset);
+                // SAFETY: the runtime's context, an open host list and live
+                // host resources.
+                unsafe { (api.dispatch)(handle, &d.header) }
+            }));
         } else {
+            runtime.missed();
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -420,7 +468,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
-        let Some(result) = result else { return };
+        let Some((result, reset)) = result else { return };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the context: destroyed only after it.
@@ -443,7 +491,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,
                 jitter: title.jitter,
-                reset: title.reset != 0,
+                reset,
                 planes: title.planes,
                 fov: title.fov,
                 depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
@@ -453,6 +501,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         );
     });
     if !ran {
+        runtime.missed();
         SKIPPED.fetch_add(1, Relaxed);
     }
     code
@@ -472,4 +521,79 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Dispatches in turn on one context: the title's reset and the
+    /// dispatch's result (None: it recorded nothing); the reset each
+    /// recorded one was given.
+    fn run(gap: &mut Gap, frames: &[(bool, Option<u32>)]) -> Vec<Option<bool>> {
+        frames
+            .iter()
+            .map(|&(asked, result)| match result {
+                Some(code) => {
+                    let mut passed = None;
+                    let (result, reset) = gap.record(asked, |reset| {
+                        passed = Some(reset);
+                        code
+                    });
+                    assert_eq!((result, passed), (code, Some(reset)));
+                    Some(reset)
+                }
+                None => {
+                    gap.missed();
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_dispatch_after_a_missed_or_failed_one_resets_until_one_runs() {
+        const FAIL: u32 = ffx::ERROR;
+        let mut gap = Gap::default();
+        let resets = run(
+            &mut gap,
+            &[
+                (false, Some(ffx::OK)), // runs on: no reset
+                (true, None),           // the title's reset in a frame that recorded nothing
+                (false, Some(FAIL)),    // owed, and failed: still owed
+                (false, Some(FAIL)),
+                (false, Some(ffx::OK)), // owed and run
+                (false, Some(ffx::OK)), // runs on again
+                (false, Some(FAIL)),    // a failure opens a gap
+                (false, Some(ffx::OK)),
+                (true, Some(ffx::OK)), // the title's own reset still passes
+                (false, Some(ffx::OK)),
+            ],
+        );
+        assert_eq!(
+            resets,
+            [
+                Some(false),
+                None,
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(false),
+            ]
+        );
+        assert_eq!(gap, Gap::default());
+    }
+
+    #[test]
+    fn each_context_keeps_its_own_gap() {
+        let mut a = Gap::default();
+        let b = Gap::default();
+        a.missed();
+        assert!(a.reset(false));
+        assert!(!b.reset(false));
+    }
 }
