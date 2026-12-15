@@ -9028,7 +9028,7 @@ mod tests {
 
     #[test]
     fn bucket_watch_lookup_matches_full_scan() {
-        let mut picks = Picks::default();
+        let mut picks: Picks<u32> = Picks::default();
         let watches = [
             (0x10_0000u64, 0x10_0400u64),
             (0x1F_FF00, 0x20_0200),
@@ -9048,7 +9048,7 @@ mod tests {
         ];
         for changes in &queries {
             let mut got = Vec::new();
-            picks.collect_watched_slots(changes, &mut got);
+            picks.slots_meeting(changes, &mut got);
             got.sort_unstable();
             got.dedup();
             let mut want = Vec::new();
@@ -9064,7 +9064,7 @@ mod tests {
         assert!(picks.take(1).is_some());
         assert!(picks.take(101).is_some());
         let mut after = Vec::new();
-        picks.collect_watched_slots(&[(0x20_0000, 0x20_0100)], &mut after);
+        picks.slots_meeting(&[(0x20_0000, 0x20_0100)], &mut after);
         assert!(after.is_empty(), "removed multi-bucket watch should not match");
     }
 }
@@ -9121,7 +9121,7 @@ mod names_the_same_tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod table_tests {
     use super::*;
 
     #[test]

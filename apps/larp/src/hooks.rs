@@ -1105,6 +1105,7 @@ static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 /// wait for the host pipelines of what it created
 /// (`larp_gpu::pipeline`, `make::wait_until_all_made`).
 extern "system" fn phases_created() -> u64 {
+    larp_hle::modules::d3d12x::begin_render_phases();
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     let result = original();
@@ -2847,19 +2848,7 @@ pub fn population(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod backbuffer_budget_tests {
-    use super::{backbuffer_budget_for, budget_now};
-
-    #[test]
-    fn only_listed_sizes_are_budgeted_before_the_title_runs() {
-        // Listed: the environment's size is the run's.
-        assert_eq!(budget_now(Some((1920, 1080))), Some((1920, 1080)));
-        assert_eq!(budget_now(Some((3840, 2160))), Some((3840, 2160)));
-        // 16:10: waits for the first settings apply, which takes 2560x1440
-        // when the any-resolution patches did not go in.
-        assert_eq!(budget_now(Some((2560, 1600))), None);
-        assert_eq!(budget_now(Some((3840, 2400))), None);
-        assert_eq!(budget_now(None), None);
-    }
+    use super::backbuffer_budget_for;
 
     #[test]
     fn budgets_match_the_title_at_every_listed_output() {

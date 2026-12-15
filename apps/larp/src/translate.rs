@@ -1151,7 +1151,7 @@ mod tests {
     }
 
     #[test]
-    fn scan_revisits_only_shader_files_and_keeps_duplicate_sources_as_fallbacks() -> std::io::Result<()> {
+    fn scan_reads_every_file_and_finds_each_container_in_it() -> std::io::Result<()> {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let root = std::env::temp_dir().join(format!("vodka-scan-{}-{nonce}", std::process::id()));
         std::fs::create_dir(&root)?;
@@ -1166,18 +1166,15 @@ mod tests {
         std::fs::write(&copy, [shader, shader].concat())?;
 
         let paths = [first.clone(), other.clone(), copy.clone()];
-        let (mut seen, files) = scan_containers(&paths);
-        assert_eq!(seen.len(), 1);
-        assert_eq!(files.len(), 2);
-        assert!(files.contains(&first) && files.contains(&copy));
+        let mut read = 0;
+        let mut found = Vec::new();
+        each_container(&paths, |len| read += len, |bytes| found.push(bytes.into_owned()));
+        // Every file is read; the one without a container gives none, and
+        // the count of the first pass keeps one of the three alike.
+        assert_eq!(read, 32 + 12 + 64);
+        assert_eq!(found, [shader; 3]);
+        assert_eq!(found.iter().map(|b| blake3::hash(b)).collect::<HashSet<_>>().len(), 1);
         std::fs::remove_file(first)?;
-        let mut changed = shader;
-        changed[4] = 1;
-        std::fs::write(&copy, [changed, shader, shader].concat())?;
-        let mut prepared = Vec::new();
-        remaining_containers(&paths, files, &mut seen, |bytes| prepared.push(bytes));
-        assert_eq!(prepared, [shader]);
-        assert!(seen.is_empty());
         std::fs::remove_file(other)?;
         std::fs::remove_file(copy)?;
         std::fs::remove_dir(root)
@@ -1194,10 +1191,8 @@ mod tests {
         let archive = b"SGD5\x00\x32\x17\0\0\0\xe7\xdc\x0d\0\x17\0\0\0\x20\0\0\0\x73\x89\x70\x72\x66\xc0\x02\x14\xa0\x34\x00";
         std::fs::write(&path, archive)?;
         let paths = [root.clone()];
-        let (mut seen, files) = scan_containers(&paths);
-        assert_eq!(seen.len(), 1);
         let mut prepared = Vec::new();
-        remaining_containers(&paths, files, &mut seen, |bytes| prepared.push(bytes));
+        each_container(&paths, |_| (), |bytes| prepared.push(bytes.into_owned()));
         assert_eq!(prepared.len(), 1);
         assert_eq!(Container::parse(&prepared[0]).unwrap().size, 32);
         std::fs::remove_file(path)?;
