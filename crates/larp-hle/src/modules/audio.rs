@@ -934,24 +934,37 @@ fn xma() -> RwLockReadGuard<'static, Xma> {
 struct Context(*mut u32);
 
 impl Context {
-    fn get(self, word: usize) -> u32 {
-        // SAFETY: inside the context array; the title reads and writes it
+    /// One word as a `u32` shared with the title.
+    fn word(&self, word: usize) -> &AtomicU32 {
+        // SAFETY: inside the context array (on 256 bytes, contexts of 64),
+        // live while the caller holds `XMA`; the title reads and writes it
         // concurrently, like the hardware's.
-        unsafe { self.0.add(word).read_volatile() }
+        unsafe { AtomicU32::from_ptr(self.0.add(word)) }
     }
 
+    fn get(self, word: usize) -> u32 {
+        self.word(word).load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
     fn set(self, word: usize, value: u32) {
-        // SAFETY: as above.
-        unsafe { self.0.add(word).write_volatile(value) }
+        self.word(word).store(value, Ordering::Release);
     }
 
     fn field(self, word: usize, shift: u32, bits: u32) -> u32 {
         (self.get(word) >> shift) & ((1 << bits) - 1)
     }
 
+    /// Changes only this field's bits, in one atomic step (port of vodka
+    /// 0.7.3): the title sets other fields of the same word meanwhile, such
+    /// as an input's valid bit (word 0, bits 20 and 21) next to the write
+    /// cursor written here (bits 27 to 31). A load and a separate store
+    /// would put back a bit the title changed between the two.
     fn set_field(self, word: usize, shift: u32, bits: u32, value: u32) {
         let mask = ((1u32 << bits) - 1) << shift;
-        self.set(word, (self.get(word) & !mask) | ((value << shift) & mask));
+        let _ = self.word(word).fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+            Some((old & !mask) | ((value << shift) & mask))
+        });
     }
 
     /// The caller holds this slot's ring lock. Copying all words here
@@ -2508,6 +2521,40 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A field set while the title sets and clears another bit of the same
+    /// word: the title's bit is never put back or lost.
+    #[test]
+    fn set_field_keeps_the_titles_bits_of_the_same_word() {
+        let mut words = [0u32; 16];
+        let base = words.as_mut_ptr() as usize;
+        let stop = AtomicBool::new(false);
+        let lost = std::thread::scope(|s| {
+            let title = s.spawn(|| {
+                // SAFETY: word 0 of `words`, which outlives the scope.
+                let word = unsafe { AtomicU32::from_ptr(base as *mut u32) };
+                let mut lost = 0u32;
+                for _ in 0..200_000 {
+                    word.fetch_or(1 << 20, Ordering::AcqRel);
+                    lost += u32::from(word.load(Ordering::Acquire) & 1 << 20 == 0);
+                    word.fetch_and(!(1 << 20), Ordering::AcqRel);
+                    lost += u32::from(word.load(Ordering::Acquire) & 1 << 20 != 0);
+                }
+                stop.store(true, Ordering::Release);
+                lost
+            });
+            let context = Context(base as *mut u32);
+            let mut write = 0;
+            while !stop.load(Ordering::Acquire) {
+                write = (write + 1) % 32;
+                context.set_field(0, 27, 5, write);
+                assert_eq!(context.field(0, 27, 5), write);
+            }
+            title.join().unwrap()
+        });
+        assert_eq!(lost, 0);
+        assert_eq!(words[0] & !(31 << 27), 0);
+    }
 
     #[test]
     fn heap_range_check_rejects_overflow_and_out_of_bounds() {
