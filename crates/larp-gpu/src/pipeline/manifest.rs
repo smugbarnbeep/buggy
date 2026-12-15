@@ -66,6 +66,13 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TEXHEAP_FAST_SEARCH",
     "LARP_THIN_PRIORITY",
     "LARP_THIN_CORES",
+    // Who translates lists, with how many threads, and threads' priorities:
+    // an A/B run of one of them (larp-amd issues 1222, 1238) keeps the
+    // manifest. (As vodka lists them, 8ae22b02; the XMA decoder's is ours.)
+    "LARP_DEFER_LISTS",
+    "LARP_THIN_THREADS",
+    "LARP_TITLE_PRIORITY_MAX",
+    "LARP_XMA_PRIORITY",
     "LARP_BG_ECORES",
     "LARP_PIPELINE_BANNER",
     "LARP_IN_WORLD_PIPELINE_WORKERS",
@@ -850,6 +857,21 @@ mod tests {
         }
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
+        }
+    }
+
+    #[test]
+    fn scheduling_switches_keep_the_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in ["LARP_DEFER_LISTS", "LARP_THIN_THREADS", "LARP_THIN_PRIORITY", "LARP_TITLE_PRIORITY_MAX", "LARP_XMA_PRIORITY"] {
+            for value in ["0", "1", "2", "4", "15", "off", "auto", "demand"] {
+                let mut changed = base.clone();
+                changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(changed.identity(), base.identity(), "{key}={value} changed the identity");
+                let entries = decode(&bytes, &changed.identity()).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
+                assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            }
         }
     }
 }
