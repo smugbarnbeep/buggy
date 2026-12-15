@@ -612,6 +612,28 @@ pub fn console_from_command_line(given: bool) {
     CONSOLE_FROM_COMMAND_LINE.store(given, Ordering::Relaxed);
 }
 
+/// The settings file's text; with no file there, its defaults, written.
+/// An error: the file is there but could not be read.
+fn read_or_write_defaults(path: &Path) -> std::io::Result<String> {
+    match read_text(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let text = file::default_text();
+            match save(path, &text) {
+                Ok(()) => println!(
+                    "settings       {} written with its defaults",
+                    path.display()
+                ),
+                Err(e) => tracing::warn!(
+                    "settings: {} not written ({e}), the defaults are used",
+                    path.display()
+                ),
+            }
+            Ok(text)
+        }
+        read => read,
+    }
+}
+
 /// Writes the file's text, through a new file put in its place.
 fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
@@ -646,28 +668,17 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 }
 
 pub fn load(path: PathBuf) {
-    let text = match read_text(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let text = file::default_text();
-            match save(&path, &text) {
-                Ok(()) => println!(
-                    "settings       {} written with its defaults",
-                    path.display()
-                ),
-                Err(e) => tracing::warn!(
-                    "settings: {} not written ({e}), the defaults are used",
-                    path.display()
-                ),
-            }
-            text
-        }
+    let (text, unread) = match read_or_write_defaults(&path) {
+        Ok(text) => (text, None),
+        // There but not read (another program holds it, no right to read
+        // it): written from the menu, it would keep only the one value
+        // changed, so it is not written this run.
         Err(e) => {
             tracing::warn!(
-                "settings: {} not read ({e}), the defaults are used",
+                "settings: {} not read ({e}), the defaults are used and a change in the menu is not written to it this run",
                 path.display()
             );
-            String::new()
+            (String::new(), Some(e.to_string()))
         }
     };
     // Read lossily: a menu change saves the file as UTF-8, and such a byte
@@ -681,7 +692,10 @@ pub fn load(path: PathBuf) {
             );
         }
     }
-    let file = file::File::parse(&text);
+    let file = match unread {
+        Some(why) => file::File::unreadable(why),
+        None => file::File::parse(&text),
+    };
     let mut opts: Vec<Opt> = SETTINGS
         .iter()
         .map(|def| Opt {
@@ -1252,6 +1266,62 @@ mod tests {
 
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
+
+    /// A settings file that is there but could not be read is not written
+    /// over by a change in the menu: it would keep only that one value. The
+    /// change is still made for this run. With no file there, the defaults
+    /// are written, and a change is written, as before.
+    #[test]
+    fn a_settings_file_that_could_not_be_read_is_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("larp-settings-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("folder.ini")).expect("a scratch folder");
+        let path = dir.join("settings.ini");
+        // None there: the defaults, written.
+        let missing = read_or_write_defaults(&path).map_err(|e| e.kind());
+        let defaults = std::fs::read_to_string(&path).ok();
+        // There but not readable: a folder in its place, and on Windows a
+        // file another program holds with no sharing.
+        let folder = read_or_write_defaults(&dir.join("folder.ini")).map_err(|e| e.kind());
+        let original = "[picture]\ntaa = 2\nsharpening = 0.3\n";
+        std::fs::write(&path, original).expect("the settings file");
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).expect("held");
+            read_or_write_defaults(&path).is_err()
+        };
+        let taa = SETTINGS.iter().find(|s| s.key == "taa").expect("setting exists");
+        let state = |file| State {
+            path: path.clone(),
+            file,
+            opts: vec![Opt { def: taa, wanted: None, running: None, queued: None, title: None, env: None }],
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let mut unread = state(file::File::unreadable("held by another program".to_owned()));
+        menu::change(&mut unread, 0, Some(0));
+        let after_unread = std::fs::read_to_string(&path).ok();
+        let new_left = path.with_extension("ini.new").exists();
+        let mut read = state(file::File::parse(original));
+        menu::change(&mut read, 0, Some(0));
+        let after_read = std::fs::read_to_string(&path).ok();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(missing.as_deref().ok(), defaults.as_deref());
+        assert!(defaults.is_some_and(|d| d == file::default_text()));
+        assert!(folder.as_ref().is_err_and(|k| *k != std::io::ErrorKind::NotFound), "{folder:?}");
+        #[cfg(windows)]
+        assert!(held, "a file held with no sharing is not read");
+        assert_eq!(after_unread.as_deref(), Some(original), "not written over");
+        assert!(!new_left);
+        assert_eq!(unread.opts[0].wanted, Some(0), "the change is kept for this run");
+        assert!(unread.file.text().contains("taa = 0"));
+        let after_read = after_read.expect("written");
+        assert!(after_read.contains("taa = 0") && after_read.contains("sharpening = 0.3"), "{after_read}");
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {

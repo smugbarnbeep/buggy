@@ -923,9 +923,13 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
-        Err(e) => format!("not written to {} ({e})", s.path.display()),
+    let saved = match s.file.unread() {
+        // It would keep only what the menu changed this run.
+        Some(why) => format!("not written to {}: it could not be read at the start ({why})", s.path.display()),
+        None => match save(&s.path, &s.file.text()) {
+            Ok(()) => format!("written to {}", s.path.display()),
+            Err(e) => format!("not written to {} ({e})", s.path.display()),
+        },
     };
     let opt = &mut s.opts[o];
     let when = match opt.when(s.live) {

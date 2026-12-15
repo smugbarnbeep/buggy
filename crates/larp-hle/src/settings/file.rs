@@ -6,6 +6,9 @@ use larp_game::settings::{Page, SETTINGS, Setting, When};
 
 pub(super) struct File {
     lines: Vec<String>,
+    /// Why the file is there but could not be read: then a change is not
+    /// written to it, since these lines are none of its own.
+    unread: Option<String>,
 }
 
 /// One `key = value` line: its number (from 1), the key and the value,
@@ -57,7 +60,19 @@ impl File {
                     None => l.to_owned(),
                 })
                 .collect(),
+            unread: None,
         }
+    }
+
+    /// In place of a file that is there but could not be read (`why`): no
+    /// lines, and [`Self::unread`] keeps a change from writing over it.
+    pub(super) fn unreadable(why: String) -> File {
+        File { lines: Vec::new(), unread: Some(why) }
+    }
+
+    /// Why the file could not be read, if it could not.
+    pub(super) fn unread(&self) -> Option<&str> {
+        self.unread.as_deref()
     }
 
     /// Lines that are not entries, comments, blank or a section header.
