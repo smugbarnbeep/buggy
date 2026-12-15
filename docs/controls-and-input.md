@@ -47,6 +47,8 @@ To replace in-game Xbox controller icons with PC Keyboard key caps, set in `Larp
 $env:LARP_PROMPTS = 'keys'
 ```
 
+With `LARP_PROMPTS=auto` (the default; **Auto** in the launcher), prompts follow the device used last, including prompts already on screen. Hint boxes that keep the icon class they loaded with follow it too. Parts of the UI that draw the icons without running its scripts keep the stock Xbox pictures. The same holds with `keys` or `playstation`; `LARP_PROMPTS=xbox` leaves all icons as the game ships them.
+
 ---
 
 ## 2. PlayStation DualSense / DualSense Edge / DualShock 4
