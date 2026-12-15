@@ -177,5 +177,16 @@ pub(crate) fn geometry_whole() -> bool {
 }
 
 
+/// The once-a-second look at the card's memory (`crate::hostmem::second`) is
+/// made by a thread of its own (`LARP_MEMORY_LOOK_ASIDE`, default on). It asks
+/// the system for the memory's budget and use; on the presenting thread, right
+/// behind a present, it took 3.5 to 4 ms in about half of the seconds and once
+/// 16.5 ms. Off: the presenting thread asks.
+#[inline]
+pub(crate) fn memory_look_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MEMORY_LOOK_ASIDE", "the card's memory looked at once a second by a thread of its own")
+}
+
 /// The card memory, in bytes, from which [`geometry_whole`] is worth it: 16 GiB.
 pub(crate) const GEOMETRY_WHOLE_VRAM: u64 = 16 << 30;

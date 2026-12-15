@@ -395,9 +395,32 @@ static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
-/// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+/// Once a second (the frame line's): [`look`], here or by a thread of its own
+/// (`crate::perf_flags::memory_look_aside`).
 pub(crate) fn second() {
+    if !crate::perf_flags::memory_look_aside() {
+        return look();
+    }
+    // One look waits at most; a second that finds one waiting adds none.
+    static ASK: OnceLock<Option<std::sync::mpsc::SyncSender<()>>> = OnceLock::new();
+    let ask = ASK.get_or_init(|| {
+        let (ask, asked) = std::sync::mpsc::sync_channel(1);
+        let looks = move || {
+            while asked.recv().is_ok() {
+                look();
+            }
+        };
+        std::thread::Builder::new().name("larp-memory-look".into()).spawn(looks).ok().map(|_| ask)
+    });
+    match ask {
+        Some(ask) => _ = ask.try_send(()),
+        None => look(),
+    }
+}
+
+/// Writes the account's line every [`EVERY`], and at once when the card's use
+/// first passes its budget.
+fn look() {
     let every = if tracing::enabled!(tracing::Level::DEBUG) { EVERY } else { EVERY_RELEASE };
     // (vodka returns here unless `LARP_MEM_LOG` or the debug level is on; this tree's
     // report also comes in a release build, at the longer interval.)
