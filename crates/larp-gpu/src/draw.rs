@@ -557,6 +557,9 @@ pub(crate) struct State {
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
     /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: Option<RectIndirectCache>,
+    /// `LARP_MESH_DRAIN`: the host list and its dispatches since the last
+    /// drain (`crate::meshdrain`).
+    mesh_drained: (u64, u32),
     /// `(list.id(), Arc::as_ptr(fed_copy))` once this list has already held
     /// the fed heap copy, avoiding redundant `Shadow::refresh` calls on
     /// subsequent `BYTES_IN_HEAP` / fed-heap constant entries in release builds.
@@ -2972,6 +2975,7 @@ impl State {
             input_index,
             input_copies,
             rect_indirect_cache,
+            mesh_drained,
             fed_held,
             kept_list,
             kept_ptrs,
@@ -3058,6 +3062,7 @@ impl State {
         *input_index = None;
         input_copies.clear();
         *rect_indirect_cache = None;
+        *mesh_drained = (0, 0);
         *fed_held = (0, 0);
         *kept_list = 0;
         kept_ptrs.clear();
@@ -5968,7 +5973,7 @@ impl State {
             if crate::meshdrain::on()
                 && let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
             {
-                crate::meshdrain::before(list, p.stages.iter().map(|s| s.shader.hash.as_str()));
+                crate::meshdrain::before(list, &mut self.mesh_drained, p.stages.iter().map(|s| s.shader.hash.as_str()));
             }
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };

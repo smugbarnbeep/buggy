@@ -10,13 +10,11 @@
 //! render pass and no bundle, the two places where it would not be allowed,
 //! and does not start on a host without enhanced barriers.
 //!
-//! The dispatches are counted by host list, and the first one of a list is
-//! drained too: how many the list before it left in flight is not known while
-//! lists are recorded side by side. A list whose recording moves to another
-//! thread, or takes turns with another list's, is drained once more. Nothing
-//! but these dispatches is counted: other draws may be in flight between.
+//! The dispatches are counted by host list, in the list's own state, and the
+//! first one of a list is drained too: how many the list before it left in
+//! flight is not known while lists are recorded side by side. Nothing but
+//! these dispatches is counted: other draws may be in flight between.
 
-use std::cell::Cell;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -24,8 +22,9 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::HostList;
 
-/// The dispatches to a drain where the switch does not say.
-const EVERY: u32 = 8;
+/// The dispatches to a drain where the switch does not say: the value most of
+/// the hang tests ran with.
+const EVERY: u32 = 1;
 
 /// The stages the barrier waits for, and those it holds back: both are the
 /// ones before the rasterizer (the mesh stage is of these) and the pixel
@@ -52,6 +51,9 @@ struct Drain {
 impl Drain {
     /// The switch's value, and what of it is neither a hash nor a count.
     fn read(value: &str) -> (Option<Drain>, Vec<String>) {
+        if matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off") {
+            return (None, Vec::new());
+        }
         let (list, count) = value.split_once(':').map_or((value, None), |(list, n)| (list, Some(n.trim())));
         let words = list.split(',').map(|w| w.trim().to_ascii_lowercase()).filter(|w| !w.is_empty());
         let (programs, mut other): (Vec<_>, Vec<_>) =
@@ -104,16 +106,15 @@ fn step(last: (u64, u32), list: u64, every: u32) -> (bool, (u64, u32)) {
 }
 
 /// Right before a direct mesh dispatch of the programs `hashes` on `list`:
-/// the drain if one is due. Said (INFO) at the first and at each tenfold.
-pub(crate) fn before<'a>(list: &HostList, mut hashes: impl Iterator<Item = &'a str>) {
-    thread_local! {
-        static LAST: Cell<(u64, u32)> = const { Cell::new((0, 0)) };
-    }
+/// the drain if one is due. `last` goes with the list ([`step`]'s), so that
+/// it stays right when another thread goes on recording it. Said (INFO) at the
+/// first and at each tenfold.
+pub(crate) fn before<'a>(list: &HostList, last: &mut (u64, u32), mut hashes: impl Iterator<Item = &'a str>) {
     let Some(asked) = &*DRAIN else { return };
     let Some(program) = hashes.find(|h| asked.has(h)) else { return };
     let dispatches = DISPATCHES.fetch_add(1, Relaxed) + 1;
-    let (due, kept) = step(LAST.get(), list.id(), asked.every);
-    LAST.set(kept);
+    let (due, kept) = step(*last, list.id(), asked.every);
+    *last = kept;
     if !due {
         return;
     }
@@ -151,6 +152,9 @@ mod tests {
         assert_eq!(Drain::read("38AD582F523FD7CF"), (asked(&["38ad582f523fd7cf"], EVERY), vec![]));
         assert_eq!(Drain::read("38ad582f523fd7cf, 0123456789abcdef:1"), (asked(&["38ad582f523fd7cf", "0123456789abcdef"], 1), vec![]));
         assert_eq!(Drain::read("all : 32 "), (asked(&["all"], 32), vec![]));
+        // Off is said by nobody.
+        assert_eq!(Drain::read("0"), (None, vec![]));
+        assert_eq!(Drain::read(" Off "), (None, vec![]));
         // What is neither is said; with no program left there is no drain.
         assert_eq!(Drain::read("38ad582f523fd7cf,on:0"), (asked(&["38ad582f523fd7cf"], EVERY), vec!["on".to_string(), ":0".to_string()]));
         assert_eq!(Drain::read("on:4"), (None, vec!["on".to_string()]));
