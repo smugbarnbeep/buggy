@@ -2982,6 +2982,19 @@ pub(crate) fn thin_frame(now: std::time::Instant) {
     thin::frame(now);
 }
 
+/// Before a ray tracing structure call of the title changes `crate::rt`'s
+/// map: with `LARP_RT_BUILD_ORDER=1` and list calls written down, every title
+/// list handed over so far is translated first (nothing otherwise).
+pub(crate) fn thin_before_structures_change() {
+    thin::before_structures_change();
+}
+
+/// The line of [`thin_before_structures_change`]'s waits (none without
+/// `LARP_RT_BUILD_ORDER=1`).
+pub(crate) fn thin_build_order_line(frames: f64) {
+    thin::build_order_line(frames);
+}
+
 /// The lists to run for a submission of the title's `lists`: with calls
 /// written down, the lists of ours they were translated into (waited for).
 pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {

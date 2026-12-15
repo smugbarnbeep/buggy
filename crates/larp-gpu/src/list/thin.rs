@@ -45,11 +45,26 @@
 //! Translating threads: the logical processors less two, at most 8 (the
 //! best of 4, 8, 16 and 32 at a heavy spot; more contend inside
 //! translation).
+//!
+//! `LARP_RT_BUILD_ORDER=1` (off by default): a ray tracing structure build,
+//! rehydrate or copy of the title's is made outside the stream, at its call
+//! ([`for_external`] waits only for its own list), and changes `crate::rt`'s
+//! map of structures there. A dispatch is bound to the top level that map
+//! holds when it is translated (`crate::rt::structure`). So a dispatch the
+//! title recorded on another list before the build, translated after it,
+//! binds what the build made: a top level that is not built yet when that
+//! list runs before the build (a first build, or one after the record
+//! ended). With the switch, the build first waits until every chunk of every
+//! title list handed over so far is translated ([`before_structures_change`]),
+//! as without deferred lists, where each call is translated at once. Calls
+//! still in another list's words not yet handed over (less than [`CHUNK`]
+//! words) are not covered. With `auto` while the title's own threads
+//! translate, nothing is waiting there and the wait finds nothing.
 
 use super::*;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
@@ -236,6 +251,9 @@ impl Front {
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
         self.leave();
         let recording = Arc::new(Recording::new(kind));
+        if build_order() {
+            note_active(&recording);
+        }
         self.recording = Some(recording);
         self.unrecorded.clear();
         self.closed = false;
@@ -776,6 +794,123 @@ pub(crate) fn for_external(this: This) -> This {
     };
     recording.wait(false);
     recording.back()
+}
+
+/// Whether `value` of `LARP_RT_BUILD_ORDER` asks for the switch.
+fn asks(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// `LARP_RT_BUILD_ORDER=1` with deferred lists on: a ray tracing structure
+/// build waits for every title list handed over before it
+/// ([`before_structures_change`]). The variable is read first: without it,
+/// [`on`] is not asked here.
+pub(crate) fn build_order() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        if !asks(std::env::var("LARP_RT_BUILD_ORDER").ok().as_deref()) {
+            return false;
+        }
+        if !on() {
+            tracing::info!("LARP_RT_BUILD_ORDER=1 asked for, but list calls are not written down (LARP_DEFER_LISTS): nothing to do");
+            return false;
+        }
+        tracing::info!(
+            "deferred lists: a ray tracing structure build, rehydrate or copy waits until every title list handed over \
+             before it is translated (LARP_RT_BUILD_ORDER=1)"
+        );
+        true
+    })
+}
+
+/// With [`build_order`]: the recordings begun, to find those with chunks not
+/// translated yet ([`earlier`]). Weak: a recording is not kept by it.
+static ACTIVE: Mutex<Vec<Weak<Recording>>> = Mutex::new(Vec::new());
+
+/// Registers a recording just begun in [`ACTIVE`]; the ones gone or done
+/// leave it when it has grown.
+fn note_active(recording: &Arc<Recording>) {
+    let mut active = held(&ACTIVE);
+    if active.len() >= 1024 {
+        active.retain(|w| w.upgrade().is_some_and(|r| !r.done()));
+    }
+    active.push(Arc::downgrade(recording));
+}
+
+/// The recordings of `active` with chunks handed over and not translated
+/// yet; those gone or done leave it.
+fn earlier(active: &mut Vec<Weak<Recording>>) -> Vec<Arc<Recording>> {
+    let mut pending = Vec::new();
+    active.retain(|w| {
+        let Some(r) = w.upgrade() else { return false };
+        if r.done() {
+            return false;
+        }
+        if r.translated.load(Acquire) < r.handed.load(Acquire) {
+            pending.push(r);
+        }
+        true
+    });
+    pending
+}
+
+/// Waits until the recordings of `active` with chunks not translated yet
+/// have translated what they had handed over (translating one here if no
+/// thread has taken it, as a submission does). How many there were. No lock
+/// is held while waiting.
+fn wait_earlier(active: &Mutex<Vec<Weak<Recording>>>) -> usize {
+    let pending = earlier(&mut held(active));
+    for r in &pending {
+        r.wait(false);
+    }
+    pending.len()
+}
+
+/// Counts of [`before_structures_change`] since the last line: calls, calls
+/// that waited, recordings waited for, microseconds waited, calls skipped (a
+/// thread rewriting a global table or translating).
+static ORDER: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Before the title's ray tracing structure build, rehydrate or copy changes
+/// `crate::rt`'s map (`LARP_RT_BUILD_ORDER=1`, else nothing): every title
+/// list handed over so far is translated first, so no dispatch recorded
+/// before the call binds the structures the call makes. Not on a thread that
+/// rewrites a global table (the translations wait for its tables) or one of
+/// ours that translates (it would wait for itself).
+pub(crate) fn before_structures_change() {
+    if !build_order() {
+        return;
+    }
+    ORDER[0].fetch_add(1, Relaxed);
+    if REWRITING.get() || TRANSLATOR.get() {
+        ORDER[4].fetch_add(1, Relaxed);
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let n = wait_earlier(&ACTIVE);
+    if n > 0 {
+        ORDER[1].fetch_add(1, Relaxed);
+        ORDER[2].fetch_add(n as u64, Relaxed);
+        ORDER[3].fetch_add(t0.elapsed().as_micros() as u64, Relaxed);
+    }
+}
+
+/// The frame-rate line's companion with `LARP_RT_BUILD_ORDER=1`: the waits
+/// of [`before_structures_change`] per frame.
+pub(crate) fn build_order_line(frames: f64) {
+    if !build_order() || frames <= 0.0 {
+        return;
+    }
+    let [calls, waited, lists, us, skipped] = ORDER.each_ref().map(|c| c.swap(0, Relaxed));
+    tracing::info!(
+        "ray tracing structure calls waiting for earlier lists (LARP_RT_BUILD_ORDER=1), per frame: calls {:.2}, of them \
+         waited {:.2} for {:.2} lists, {:.3} ms; skipped (rewriting a table) {:.2}",
+        calls as f64 / frames,
+        waited as f64 / frames,
+        lists as f64 / frames,
+        us as f64 / 1000.0 / frames,
+        skipped as f64 / frames,
+    );
 }
 
 /// The list a submission of `this` will name in its place ([`submitted`]):
@@ -1922,5 +2057,122 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+}
+
+#[cfg(test)]
+mod build_order_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A recording with `handed` chunks handed over and `translated` of them
+    /// translated (none really: only the counts the wait looks at).
+    fn recording(handed: u64, translated: u64) -> Arc<Recording> {
+        let r = Arc::new(Recording::new(0));
+        r.handed.store(handed, Release);
+        r.translated.store(translated, Release);
+        r
+    }
+
+    #[test]
+    fn the_switch_is_asked_for_by_one_on_true_or_yes() {
+        for v in ["1", "on", "true", "yes", " ON ", "Yes"] {
+            assert!(asks(Some(v)), "{v:?}");
+        }
+        for v in ["0", "off", "", "2", "auto"] {
+            assert!(!asks(Some(v)), "{v:?}");
+        }
+        assert!(!asks(None));
+    }
+
+    /// The build's wait covers every other list with chunks handed over and
+    /// not translated, not only its own; translated, done and dropped ones are
+    /// not waited for, and done and dropped ones leave the registry.
+    #[test]
+    fn the_wait_covers_lists_handed_over_earlier_from_other_lists() {
+        let behind = recording(3, 1);
+        let other_behind = recording(1, 0);
+        let caught_up = recording(2, 2);
+        let done = recording(1, 1);
+        done.done.store(true, Release);
+        let dropped = recording(5, 0);
+        let active = Mutex::new(
+            [&behind, &caught_up, &done, &dropped, &other_behind].map(|r| Arc::downgrade(r)).to_vec(),
+        );
+        drop(dropped);
+
+        // The translating threads, played here: each list's chunks are
+        // translated once the build's thread waits for it.
+        let (b, o) = (behind.clone(), other_behind.clone());
+        let player = std::thread::spawn(move || {
+            [&b, &o].map(|r| {
+                let t0 = Instant::now();
+                let mut waited_for = false;
+                while !waited_for && t0.elapsed() < Duration::from_secs(5) {
+                    waited_for = r.waiters.load(Acquire) != 0;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let _inner = held(&r.inner);
+                r.translated.store(r.handed.load(Acquire), Release);
+                r.moved.notify_all();
+                waited_for
+            })
+        });
+        let n = wait_earlier(&active);
+        let waited_for = player.join().unwrap();
+        assert_eq!(n, 2, "the two lists behind are waited for");
+        assert_eq!(waited_for, [true, true], "the build's thread waited for each of them");
+        for r in [&behind, &other_behind] {
+            assert!(r.translated.load(Acquire) >= r.handed.load(Acquire));
+        }
+        let left = held(&active).len();
+        assert_eq!(left, 3, "done and dropped recordings leave the registry");
+        // Nothing left behind: no wait.
+        assert_eq!(wait_earlier(&active), 0);
+    }
+
+    /// Chunks handed over after the wait began are not waited for: it ends.
+    #[test]
+    fn the_wait_ends_when_what_was_handed_over_at_its_start_is_translated() {
+        let r = recording(1, 0);
+        let active = Mutex::new(vec![Arc::downgrade(&r)]);
+        let feeder = r.clone();
+        let player = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            while feeder.waiters.load(Acquire) == 0 && t0.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _inner = held(&feeder.inner);
+            feeder.translated.store(1, Release);
+            // The title goes on handing over chunks to the same list.
+            feeder.handed.store(5, Release);
+            feeder.moved.notify_all();
+        });
+        assert_eq!(wait_earlier(&active), 1);
+        player.join().unwrap();
+        assert_eq!(r.translated.load(Acquire), 1);
+    }
+
+    /// Without `LARP_RT_BUILD_ORDER` (the tests' environment), a list begun
+    /// is not registered and a structure call waits for nothing.
+    #[test]
+    fn with_the_switch_off_nothing_is_registered_or_waited_for() {
+        if asks(std::env::var("LARP_RT_BUILD_ORDER").ok().as_deref()) {
+            return;
+        }
+        assert!(!build_order());
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let mine = front.recording.clone().expect("a recording");
+        assert!(!held(&ACTIVE).iter().any(|w| w.upgrade().is_some_and(|r| Arc::ptr_eq(&r, &mine))));
+        // A chunk handed over by hand and never translated: the call returns at once.
+        mine.handed.fetch_add(1, Release);
+        let t0 = Instant::now();
+        before_structures_change();
+        assert!(t0.elapsed() < Duration::from_millis(500));
+        assert!(ORDER.iter().all(|c| c.load(Relaxed) == 0), "nothing counted");
+        mine.handed.fetch_sub(1, Release);
+        drop(mine);
+        front.leave();
     }
 }
