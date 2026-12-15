@@ -348,7 +348,9 @@ pub fn row_texts(row: Row) -> (String, String, String) {
             },
         ),
         // The texts of the new menu's row; the file the recording is kept in
-        // (its number, as `start_record` picks it) after them, in no language.
+        // (its number, as `start_record` picks it) before the description, in
+        // no language: the classic panel shows two lines of it, which the
+        // longer translations fill.
         Row::Record => (
             t("look.bench.record.label"),
             t("look.bench.record.value"),
@@ -357,10 +359,10 @@ pub fn row_texts(row: Row) -> (String, String, String) {
     }
 }
 
-/// The record row's text: `about` (translated) and the file the recording
-/// will be kept in, `route-<n>.txt` of the next free route.
+/// The record row's text: the file the recording will be kept in,
+/// `route-<n>.txt` of the next free route, and `about` (translated).
 fn record_about(about: &str, route: usize) -> String {
-    format!("{about} ({})", route_name(route))
+    format!("{}: {about}", route_name(route))
 }
 
 /// What the row does. `Ok(true)`: the menu closes (the game is played, or shows the ride,
@@ -1392,8 +1394,8 @@ mod tests {
     #[test]
     fn the_record_row_says_its_text_and_the_next_routes_file() {
         // No route yet: route-1.txt; after routes 1 and 2 (numbers 0 and 1): route-3.txt.
-        assert_eq!(record_about("Records the ride.", 0), "Records the ride. (route-1.txt)");
-        assert_eq!(record_about("Nimmt die Fahrt auf.", 2), "Nimmt die Fahrt auf. (route-3.txt)");
+        assert_eq!(record_about("Records the ride.", 0), "route-1.txt: Records the ride.");
+        assert_eq!(record_about("Nimmt die Fahrt auf.", 2), "route-3.txt: Nimmt die Fahrt auf.");
         // The row's texts are the new menu's keys, which every language has.
         for key in ["look.bench.record.label", "look.bench.record.value", "look.bench.record.about"] {
             assert!(larp_core::i18n::lookup(key).is_some(), "{key}");
