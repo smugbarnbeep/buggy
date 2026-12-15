@@ -730,6 +730,9 @@ pub fn load(path: PathBuf) {
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
+        if o.def.key == "frame_rate" {
+            larp_gpu::frame::configure_fps(o.written().map(|v| v.round() as u32));
+        }
     }
     let set: Vec<String> = opts
         .iter()
@@ -1163,6 +1166,10 @@ pub unsafe fn asking(manager: usize) {
             continue;
         };
         o.running = pick;
+        if o.def.key == "frame_rate" {
+            // The player's cap, not the title's own value it falls back to.
+            larp_gpu::frame::configure_fps(o.written().map(|v| v.round() as u32));
+        }
         if o.def.target.in_block()
             && let Some(v) = effective_block_value(
                 o.def.key,

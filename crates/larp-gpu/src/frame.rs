@@ -11,7 +11,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::object::{HRESULT, S_FALSE, S_OK, This};
@@ -92,6 +92,15 @@ fn even_pacing() -> bool {
 /// `SetFrameIntervalX` during that commit window eliminates the 1-change lag.
 static LIVE_OVERRIDE_US: AtomicU64 = AtomicU64::new(0);
 static LIVE_OVERRIDE_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// The `frame_rate` the player chose (file, `LARP_FRAME_RATE` or F10); 0 when
+/// none is (the title's own value).
+static CONFIGURED_FPS: AtomicU32 = AtomicU32::new(0);
+
+/// Remembers the player's `frame_rate` (at start and on each F10 change)
+/// without touching the clock; see [`asked_interval`].
+pub fn configure_fps(fps: Option<u32>) {
+    CONFIGURED_FPS.store(fps.unwrap_or(0), Ordering::Relaxed);
+}
 
 /// Applies a live `frame_rate` cap from the layer's F10 settings menu immediately
 /// and shields the clock against the title's stale `SetFrameIntervalX` calls
@@ -133,7 +142,16 @@ fn effective_interval_us(asked_us: u32) -> Duration {
     if override_us != 0 {
         LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
     }
+    asked_interval(asked_us, CONFIGURED_FPS.load(Ordering::Relaxed))
+}
+
+/// The interval for the title's request. With 40 chosen the title still asks
+/// for a sixtieth (16,667 us) at start and on later display applies, so the
+/// cap ran at 60; keep 40 then. Only that exact pair is changed. (vodka
+/// 0.7.0, adapted from Anon0ne.)
+fn asked_interval(asked_us: u32, configured_fps: u32) -> Duration {
     match asked_us {
+        16_667 if configured_fps == 40 => Duration::from_micros(25_000),
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     }
@@ -373,5 +391,21 @@ mod tests {
 
         apply_live_fps(None);
         FRAME.store(saved_frame, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn configured_40_keeps_25ms_when_the_title_asks_a_sixtieth() {
+        assert_eq!(asked_interval(16_667, 40), Duration::from_millis(25));
+        // Any other request with 40 chosen goes through as asked.
+        assert_eq!(asked_interval(0, 40), SIXTIETH);
+        for us in [8_333, 16_666, 16_668, 20_000, 25_000, 33_333, 50_000] {
+            assert_eq!(asked_interval(us, 40), Duration::from_micros(u64::from(us)));
+        }
+        // Other caps, or none (0), leave a sixtieth alone.
+        for fps in [0, 20, 30, 39, 41, 60, 120, 240] {
+            assert_eq!(asked_interval(16_667, fps), SIXTIETH);
+            assert_eq!(asked_interval(0, fps), SIXTIETH);
+            assert_eq!(asked_interval(33_333, fps), Duration::from_micros(33_333));
+        }
     }
 }
