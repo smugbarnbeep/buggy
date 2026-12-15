@@ -71,7 +71,7 @@ static const uint BUDGET = 1u << 27;
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-static const uint SPLIT = 2;
+static const uint SPLIT = 6;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
@@ -489,8 +489,19 @@ fn validate_layout(
 }
 
 /// The parts [`bound_split`] makes of a dispatch, the most groups of each,
-/// and the bytes between them.
-pub(crate) const SPLIT: u32 = 2;
+/// and the bytes between them. The clamp's HLSL has its own `SPLIT`, which
+/// must be this one: the recording executes this many records.
+///
+/// The final gather of indirect light runs 8 groups for each 16x16 tile of
+/// the render size: 259,200 at native 3840x2160, 288,000 at native
+/// 3840x2400 (the Resolution option's largest), 153,920 at 2960x1664 (Ultra
+/// Quality on a 4K output). A record over `SPLIT` parts runs only its first
+/// [`PART`] groups, and every tile after them keeps an earlier frame's light.
+/// Two parts held 131,070 groups (2560x1440); four would hold 262,140, not
+/// enough for 3840x2400; six hold 393,210, which covers every size the
+/// Resolution option gives and 5120x2160 too. A part a record does not need
+/// is a dispatch of no groups.
+pub(crate) const SPLIT: u32 = 6;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
 
@@ -500,11 +511,12 @@ pub(crate) const PART_BYTES: u64 = 12;
 /// device-local scratch buffer ([`record_clamp_at`]): [`SPLIT`]
 /// records follow each
 /// other in the scratch buffer, of which the first has the first [`PART`]
-/// groups in x and the next the ones after (empty if there are none). The
-/// console runs 115,200 groups in one dispatch (the title's final
-/// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
-/// to what the host runs, the tiles at the bottom of the screen kept what
-/// they showed before. The scratch buffer, and where in it the records are.
+/// groups in x and each next one the ones after (empty if there are none).
+/// The console runs 115,200 groups in one dispatch (the title's final
+/// gather of indirect light: 8 for each 16x16 tile of 2560x1440), and
+/// 259,200 at 3840x2160; clamped to what the host runs, the tiles at the
+/// bottom of the screen kept what they showed before. The scratch buffer,
+/// and where in it the records are.
 pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
@@ -563,7 +575,7 @@ pub(crate) fn expand_rect_draw(
 /// Why an indirect dispatch of a program with a group base is executed as
 /// the title made it, not in parts ([`bounded`]): what keeps its record at
 /// or below [`PART`] groups in x at every render size the layer gives (at
-/// most 3840x2160: 240 x 136 tiles of 16 pixels), or that nothing read
+/// most 3840x2400: 240 x 150 tiles of 16 pixels), or that nothing read
 /// says it can pass them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Bound {
@@ -574,7 +586,7 @@ pub(crate) enum Bound {
     /// own (the classified gathers, at most 9,180 at 2160p; the
     /// reconstruction, 1,170 at 1080p; the water simulation, 1,024).
     Writer = 1,
-    /// The writer adds once per 16x16 tile of the screen (at most 32,640).
+    /// The writer adds once per 16x16 tile of the screen (at most 36,000).
     Screen = 2,
     /// No bound is read for it, and nothing read says its record can pass
     /// the limit (it is not one of [`OVER`]); a diagnostics build checks
@@ -881,7 +893,7 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
+    use super::{IN_PARTS, SOURCE, SPLIT, make_for, record_clamp_at};
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
@@ -1015,6 +1027,18 @@ mod clamp_shader_tests {
             *split_src_p.add(2) = 1;
         }
 
+        // 2b. The final gather at native 3840x2400: 288,000 groups, past the
+        // 262,140 four parts hold, written as SPLIT records.
+        let (wide_src, wide_src_p) = make_shared(256);
+        let (wide_dst, wide_dst_p) = make_shared(256);
+        let (wide_budget, wide_budget_p) = make_shared(256);
+        // SAFETY: writing 3 dwords into 256-byte buffer.
+        unsafe {
+            *wide_src_p.add(0) = 288_000;
+            *wide_src_p.add(1) = 1;
+            *wide_src_p.add(2) = 1;
+        }
+
         // 3. Test mesh indirect (rkind = 10) with 3 records: 2 valid (10, 50) + 1 invalid (0xFFFF_FFFF).
         let (mesh_src, mesh_src_p) = make_shared(256);
         let (mesh_dst, mesh_dst_p) = make_shared(256);
@@ -1098,6 +1122,16 @@ mod clamp_shader_tests {
             assert!(record_clamp_at(
                 &clamp,
                 &list,
+                (&wide_dst, 0),
+                wide_budget.GetGPUVirtualAddress(),
+                (&wide_src, 0),
+                None,
+                (2, 12, 1),
+                IN_PARTS,
+            ));
+            assert!(record_clamp_at(
+                &clamp,
+                &list,
                 (&mesh_dst, 0),
                 mesh_budget.GetGPUVirtualAddress(),
                 (&mesh_src, 0),
@@ -1150,6 +1184,20 @@ mod clamp_shader_tests {
             assert_eq!(*split_budget_p.add(0), 115_200 * 64);
             assert_eq!(*split_budget_p.add(5), 0);
             assert_eq!(*split_budget_p.add(6), 1);
+            // The parts past the groups are empty.
+            for part in 2..SPLIT as usize {
+                assert_eq!(*split_dst_p.add(part * 3), 0, "part {part} of 115,200 groups");
+            }
+
+            // Verify Case 2b (4 x 65,535 + 25,860 = 288,000, nothing dropped).
+            let parts: Vec<u32> = (0..SPLIT as usize).map(|part| *wide_dst_p.add(part * 3)).collect();
+            assert_eq!(parts.iter().sum::<u32>(), 288_000, "parts {parts:?}");
+            assert_eq!(&parts[..5], &[65_535, 65_535, 65_535, 65_535, 25_860]);
+            for part in 0..SPLIT as usize {
+                assert_eq!((*wide_dst_p.add(part * 3 + 1), *wide_dst_p.add(part * 3 + 2)), (1, 1));
+            }
+            assert_eq!(*wide_budget_p.add(0), 288_000 * 64);
+            assert_eq!(*wide_budget_p.add(5), 0, "the record is not changed");
 
             // Verify Case 3 (mesh: 10 + 50 valid, u32::MAX clamped to 0).
             assert_eq!((*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)), (10, 1, 1));
@@ -1191,6 +1239,69 @@ mod tests {
         assert_eq!(expand_rect_vertices(9), 18);
         assert_eq!(expand_rect_vertices(300), 600);
         assert_eq!(expand_rect_vertices(u32::MAX), u32::MAX);
+    }
+
+    /// The groups of the final gather of indirect light at a render size:
+    /// 8 for each 16x16 tile, the rows and columns of tiles rounded up to
+    /// an even count (240 x 136 at 2160p), the most it can ask.
+    fn final_gather_groups(width: u32, height: u32) -> u32 {
+        let tiles = |n: u32| n.div_ceil(32) * 2;
+        tiles(width) * tiles(height) * 8
+    }
+
+    /// What the clamp lets a one-dimensional record in parts run: all of
+    /// it up to `SPLIT` parts of [`PART`] groups, else only the first part.
+    fn runs_in_parts(given: u32, split: u32) -> u32 {
+        if given <= split * PART { given } else { given.min(PART) }
+    }
+
+    #[test]
+    fn the_clamp_shader_writes_the_parts_the_recording_executes() {
+        // draw.rs executes `SPLIT` records of `PART_BYTES` from the scratch
+        // slot `bound_split` sizes; the shader writes its own `SPLIT`.
+        assert!(SOURCE.contains(&format!("static const uint SPLIT = {SPLIT};\n")));
+        assert!(SOURCE.contains("x = groups.x > before ? min(groups.x - before, 65535u) : 0u"));
+        assert_eq!(PART, 65_535, "D3D12's most thread groups in a dimension");
+        assert_eq!(PART_BYTES, 12, "D3D12_DISPATCH_ARGUMENTS");
+    }
+
+    #[test]
+    fn the_final_gather_runs_whole_at_every_resolution_choice() {
+        // Native: the Resolution option's choices (larp-game settings.rs),
+        // and 5120x2160.
+        let native = [
+            (3840, 2400),
+            (3840, 2160),
+            (5120, 1440),
+            (3840, 1600),
+            (3440, 1440),
+            (2560, 1440),
+            (2560, 1080),
+            (1920, 1080),
+            (5120, 2160),
+        ];
+        for (w, h) in native {
+            let groups = final_gather_groups(w, h);
+            assert!(groups <= SPLIT * PART, "{w}x{h}: {groups} groups past {SPLIT} parts");
+            assert_eq!(runs_in_parts(groups, SPLIT), groups);
+            // Nor does the record pass the clamp's other bounds: its
+            // dispatch's groups (`GROUPS`) and the list's budget (64 a group).
+            assert!(groups <= 1 << 20);
+            assert!(u64::from(groups) * 64 < 1 << 27);
+        }
+        // 3840x2160 (259,200 groups as 240 x 135 tiles, 261,120 as 240 x
+        // 136) needs more than the two parts there were: those ran 65,535
+        // groups, a quarter of the screen.
+        for groups in [259_200, final_gather_groups(3840, 2160)] {
+            assert!(groups > 2 * PART);
+            assert_eq!(runs_in_parts(groups, 2), PART);
+            assert_eq!(runs_in_parts(groups, SPLIT), groups);
+        }
+        // Ultra Quality on a 4K output (2960x1664) too.
+        assert!(final_gather_groups(2960, 1664) > 2 * PART);
+        // Four parts do not hold native 3840x2400.
+        assert_eq!(final_gather_groups(3840, 2400), 288_000);
+        assert!(final_gather_groups(3840, 2400) > 4 * PART);
     }
 
     #[test]
