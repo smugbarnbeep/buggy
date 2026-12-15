@@ -199,38 +199,164 @@ pub fn title() -> Title {
 /// timer resolution and CPU execution speed (EcoQoS) while the window is
 /// unfocused or occluded (e.g. Alt-Tabbed behind a browser during pipeline
 /// compilation) unless the process explicitly opts out. Process-wide, for the
-/// whole run.
+/// whole run. `LARP_DISABLE_ECOQOS=0` leaves the execution speed to Windows
+/// and keeps only the timer opt-out.
 pub fn use_console_timers() {
     use windows_sys::Win32::Media::timeBeginPeriod;
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
-    };
-    // Call separately so Windows 10 (which does not know IGNORE_TIMER_RESOLUTION)
-    // still applies the EXECUTION_SPEED opt-out cleanly.
-    for flag in [
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-    ] {
-        let keep = PROCESS_POWER_THROTTLING_STATE {
-            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: flag,
-            StateMask: 0,
-        };
-        // SAFETY: plain process settings; `keep` outlives the call.
-        unsafe {
-            SetProcessInformation(
-                GetCurrentProcess(),
-                ProcessPowerThrottling,
-                (&raw const keep).cast(),
-                size_of_val(&keep) as u32,
-            );
-        }
-    }
+    keep_power_in_background();
     // SAFETY: process-wide timer resolution request.
     unsafe {
         timeBeginPeriod(1);
+    }
+}
+
+/// Opts out of background power throttling and logs what Windows kept.
+fn keep_power_in_background() {
+    let setting = std::env::var("LARP_DISABLE_ECOQOS").ok();
+    let what = match throttling_opt_out(setting.as_deref(), set_power_throttling) {
+        Some(SPEED_AND_TIMER) => "execution speed and timer resolution kept",
+        Some(SPEED) => "execution speed kept; Windows refused the timer resolution opt-out",
+        Some(_) => "timer resolution kept; execution speed left to Windows (LARP_DISABLE_ECOQOS=0)",
+        None => {
+            tracing::warn!(
+                "power throttling: Windows refused the opt-out; it may slow the process in the background"
+            );
+            return;
+        }
+    };
+    match power_throttling() {
+        Ok(state) => tracing::info!(
+            control_mask = state.ControlMask,
+            state_mask = state.StateMask,
+            "power throttling: {what}"
+        ),
+        Err(error) => {
+            tracing::info!(%error, "power throttling: {what}; could not read the state back")
+        }
+    }
+}
+
+const SPEED: u32 = windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+const TIMER: u32 =
+    windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+const SPEED_AND_TIMER: u32 = SPEED | TIMER;
+
+/// The control mask that `apply` got through, `None` if it refused every
+/// try. Both opt-outs go in one update: each update replaces the whole
+/// mask, so a second one for the timer would hand the execution speed back
+/// to Windows. Windows 10 does not know the timer bit and refuses the pair;
+/// there the execution speed goes alone. `setting` is
+/// `LARP_DISABLE_ECOQOS`: `0` asks for the timer bit only.
+fn throttling_opt_out(setting: Option<&str>, mut apply: impl FnMut(u32) -> bool) -> Option<u32> {
+    let tries: &[u32] = if setting.map(str::trim) == Some("0") {
+        &[TIMER]
+    } else {
+        &[SPEED_AND_TIMER, SPEED]
+    };
+    tries.iter().copied().find(|&mask| apply(mask))
+}
+
+/// Keeps the throttling of `mask` off for this process; false if Windows
+/// refused.
+fn set_power_throttling(mask: u32) -> bool {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+    };
+    let keep = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: mask,
+        StateMask: 0,
+    };
+    // SAFETY: the current process pseudo-handle; `keep` outlives the call.
+    let ok = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const keep).cast(),
+            size_of_val(&keep) as u32,
+        )
+    };
+    if ok == 0 {
+        let error = std::io::Error::last_os_error();
+        tracing::debug!(mask, %error, "power throttling: Windows refused a control mask");
+    }
+    ok != 0
+}
+
+/// This process's power throttling state as Windows reports it.
+fn power_throttling()
+-> std::io::Result<windows_sys::Win32::System::Threading::PROCESS_POWER_THROTTLING_STATE> {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling,
+    };
+    let mut state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ..Default::default()
+    };
+    // SAFETY: the current process pseudo-handle; `state` outlives the call.
+    let ok = unsafe {
+        GetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw mut state).cast(),
+            size_of_val(&state) as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_throttling_opt_out_is_one_update() {
+        // Windows refuses the masks that share a bit with `refused`.
+        let tried = |setting, refused: u32| {
+            let mut calls = Vec::new();
+            let kept = throttling_opt_out(setting, |mask| {
+                calls.push(mask);
+                mask & refused == 0
+            });
+            (kept, calls)
+        };
+        assert_eq!(
+            tried(None, 0),
+            (Some(SPEED_AND_TIMER), vec![SPEED_AND_TIMER])
+        );
+        assert_eq!(
+            tried(Some("1"), 0),
+            (Some(SPEED_AND_TIMER), vec![SPEED_AND_TIMER])
+        );
+        // Windows 10: no timer bit.
+        assert_eq!(
+            tried(None, TIMER),
+            (Some(SPEED), vec![SPEED_AND_TIMER, SPEED])
+        );
+        assert_eq!(
+            tried(None, SPEED_AND_TIMER),
+            (None, vec![SPEED_AND_TIMER, SPEED])
+        );
+        assert_eq!(tried(Some(" 0 "), 0), (Some(TIMER), vec![TIMER]));
+        assert_eq!(tried(Some("0"), TIMER), (None, vec![TIMER]));
+    }
+
+    #[test]
+    fn windows_keeps_the_mask_that_was_applied() {
+        let kept =
+            throttling_opt_out(None, set_power_throttling).expect("Windows refused every opt-out");
+        let state = match power_throttling() {
+            Ok(state) => state,
+            Err(error) => {
+                eprintln!("skipped: could not read the power throttling state back: {error}");
+                return;
+            }
+        };
+        assert_eq!((state.ControlMask, state.StateMask), (kept, 0));
     }
 }
