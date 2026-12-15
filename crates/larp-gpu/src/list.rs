@@ -116,7 +116,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    state: StateCell,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -145,9 +145,68 @@ struct Part {
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
-/// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
-pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+/// The draw state of a title list, and whether it is as `State::clear`
+/// leaves it (nothing took it for writing since): the reset of a list
+/// whose submission took its host side and state away (`detach`) finds the
+/// spare one cleared, and need not clear it again.
+struct StateCell(std::sync::Mutex<Slot>);
+
+struct Slot {
+    state: crate::draw::State,
+    clean: bool,
+}
+
+struct StateGuard<'a>(std::sync::MutexGuard<'a, Slot>);
+
+impl StateCell {
+    /// A state as `State::reset` leaves it.
+    fn new(state: crate::draw::State) -> Self {
+        StateCell(std::sync::Mutex::new(Slot { state, clean: true }))
+    }
+
+    fn lock(&self) -> StateGuard<'_> {
+        StateGuard(self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// `spare` (cleared: [`spare_state`]) in place of the state, which is
+    /// returned.
+    fn swap(&self, spare: crate::draw::State) -> crate::draw::State {
+        let mut guard = self.lock();
+        guard.0.clean = true;
+        std::mem::replace(&mut guard.0.state, spare)
+    }
+}
+
+impl StateGuard<'_> {
+    /// `State::reset`, without the clearing of a state that is clear.
+    fn reset(&mut self, pipeline: This) {
+        let slot = &mut *self.0;
+        if slot.clean {
+            slot.state.reset_clean(pipeline);
+        } else {
+            slot.state.reset(pipeline);
+            slot.clean = true;
+        }
+    }
+}
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = crate::draw::State;
+    fn deref(&self) -> &crate::draw::State {
+        &self.0.state
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut crate::draw::State {
+        self.0.clean = false;
+        &mut self.0.state
+    }
+}
+
+/// Runs `f` with the host list and the state cell of a title list, if
+/// there is a host GPU.
+fn with_cell(this: This, f: impl FnOnce(&crate::host::HostList, &StateCell)) {
     // A title list written down: the list of ours, its stream translated so far.
     let this = thin::for_external(this);
     if this.is_null() {
@@ -161,9 +220,15 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    f(list, state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+}
+
+/// Runs `f` with the host list and draw state of a title list, if there
+/// is a host GPU.
+pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_cell(this, |list, state| f(list, &mut state.lock()));
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -177,7 +242,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if !waits_in(list) {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            list.state.lock().tables_done();
         }
     }
 }
@@ -253,7 +318,7 @@ pub(crate) fn with_recording<R>(
     let host = list.host.as_ref()?;
     host.note_gpu_work();
     host.bump_indirect_epoch();
-    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = list.state.lock();
     Some(f(host, &mut state))
 }
 
@@ -321,7 +386,12 @@ static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mute
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> crate::draw::State {
     let spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop();
-    spare.unwrap_or_default()
+    spare.unwrap_or_else(|| {
+        // (A cleared state is what the list's reset may skip clearing.)
+        let mut state = crate::draw::State::default();
+        state.clear();
+        state
+    })
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
@@ -483,10 +553,7 @@ fn cut(this: This, wait: ValueWait) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    list.state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .flush_kept(current);
+    list.state.lock().flush_kept(current);
     if current.untouched() {
         list.gate.push(wait);
         return;
@@ -512,10 +579,7 @@ fn cut(this: This, wait: ValueWait) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.lock().replay(host);
         if !open.is_empty() {
             host.note_gpu_work();
         }
@@ -579,10 +643,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    list.state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .flush_kept(current);
+    list.state.lock().flush_kept(current);
     if list.gate.is_empty()
         && current.untouched()
         && let Some(last) = list.earlier.last()
@@ -622,10 +683,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.lock().replay(host);
         if !open.is_empty() {
             host.note_gpu_work();
         }
@@ -704,7 +762,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = list.state.swap(spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -798,7 +856,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = list.state.swap(spare);
         let start = taken.len();
         for part in earlier {
             taken.push(Detached {
@@ -940,7 +998,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         state: {
             let mut state = crate::draw::State::default();
             state.reset(pipeline);
-            std::sync::Mutex::new(state)
+            StateCell::new(state)
         },
         earlier: Vec::new(),
         gate: Vec::new(),
@@ -978,7 +1036,7 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = host_list(this) {
         // SAFETY: the title passes one of our lists.
         let state = unsafe { &(*this.cast::<List>()).state };
-        state.lock().unwrap_or_else(|e| e.into_inner()).flush_kept(host);
+        state.lock().flush_kept(host);
         host.close_title();
     }
     S_OK
@@ -1005,10 +1063,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
     }
-    with_state(this, |host, state| {
+    with_cell(this, |host, state| {
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
-        state.reset(pipeline);
+        state.lock().reset(pipeline);
     });
     S_OK
 }
