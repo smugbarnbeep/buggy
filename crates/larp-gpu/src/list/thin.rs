@@ -652,11 +652,19 @@ impl Drop for Recording {
 
 /// A list of ours, closed (opened by its stream's first call, a reset).
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+    let want_compute = super::compute_for(kind);
+    let mut backs = held(&BACKS);
+    if let Some(i) = backs.iter().rposition(|&back| {
+        // SAFETY: a list of ours nobody uses.
+        unsafe { (*(back as *const List)).host.as_ref().is_some_and(|h| h.compute == want_compute) }
+    }) {
+        let back = backs.swap_remove(i);
+        drop(backs);
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
+    drop(backs);
     Box::into_raw(super::back_list_boxed(kind)).cast_const().cast()
 }
 

@@ -7423,10 +7423,11 @@ impl Host {
     }
 
     /// A new list, closed and on no allocator, as one given back is
-    /// ([`HostList::release`]): [`HostList::reset`] opens it.
+    /// ([`HostList::release`]): [`HostList::reset`] opens it. For graphics or
+    /// compute, as [`Host::new_list_for`].
     #[track_caller]
-    pub(crate) fn new_closed_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(false, false)
+    pub(crate) fn new_closed_list_for(&self, compute: bool) -> windows::core::Result<HostList> {
+        self.counted_list(false, compute)
     }
 
     #[track_caller]
