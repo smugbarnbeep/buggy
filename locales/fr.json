@@ -32,7 +32,7 @@
         "controls.keyboard_driving.label": "Conduite au clavier",
         "controls.saved.keyboard_driving": "Conduite au clavier -> {0} (enregistré dans {1} ; redémarrage requis).",
         "look.bench.no_route": "Aucun parcours : benchmark\\route-1.txt manque à côté de larp.exe.",
-        "look.bench.record.about": "Enregistre le trajet de la caméra pendant que vous jouez, de la fermeture de ce menu jusqu'à F11. Remplace le parcours précédent.",
+        "look.bench.record.about": "Enregistre le trajet de la caméra pendant que vous jouez, de la fermeture de ce menu jusqu'à F11. Il est enregistré comme nouveau parcours ; les parcours existants sont conservés.",
         "look.bench.record.label": "Enregistrer un parcours",
         "look.bench.record.value": "Enregistrer",
         "look.bench.route": "Parcours : {0} s.",

@@ -32,7 +32,7 @@
         "controls.keyboard_driving.label": "Tastatursteuerung",
         "controls.saved.keyboard_driving": "Tastatursteuerung -> {0} (in {1} gespeichert; Neustart erforderlich).",
         "look.bench.no_route": "Keine Route: benchmark\\route-1.txt neben larp.exe fehlt.",
-        "look.bench.record.about": "Nimmt die Kamerafahrt auf, während du spielst, ab dem Schließen des Menüs bis F11. Ersetzt die vorige Route.",
+        "look.bench.record.about": "Nimmt die Kamerafahrt auf, während du spielst, ab dem Schließen des Menüs bis F11. Sie wird als neue Route gespeichert; die vorhandenen Routen bleiben.",
         "look.bench.record.label": "Route aufnehmen",
         "look.bench.record.value": "Aufnehmen",
         "look.bench.route": "Route: {0} s.",

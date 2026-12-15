@@ -29,7 +29,7 @@
         "controls.keyboard_driving.label": "Guida con la tastiera",
         "controls.saved.keyboard_driving": "Guida con la tastiera -> {0} (salvato in {1}; riavvio necessario).",
         "look.bench.no_route": "Nessun percorso: manca benchmark\\route-1.txt accanto a larp.exe.",
-        "look.bench.record.about": "Registra il tragitto della telecamera mentre giochi, dalla chiusura di questo menu fino a F11. Sostituisce il percorso precedente.",
+        "look.bench.record.about": "Registra il tragitto della telecamera mentre giochi, dalla chiusura di questo menu fino a F11. Viene salvato come nuovo percorso; i percorsi già presenti restano.",
         "look.bench.record.label": "Registra un percorso",
         "look.bench.record.value": "Registra",
         "look.bench.route": "Percorso: {0} s.",

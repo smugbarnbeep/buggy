@@ -29,7 +29,7 @@
         "controls.keyboard_driving.label": "Keyboard driving",
         "controls.saved.keyboard_driving": "Keyboard driving -> {0} (saved to {1}; restart required).",
         "look.bench.no_route": "No route: benchmark\\route-1.txt beside larp.exe is missing.",
-        "look.bench.record.about": "Records the camera's ride while you play, from when this menu closes until F11. Replaces the route before.",
+        "look.bench.record.about": "Records the camera's ride while you play, from when this menu closes until F11. It is kept as a new route; the routes already there stay.",
         "look.bench.record.label": "Record a route",
         "look.bench.record.value": "Record",
         "look.bench.route": "Route: {0} s.",
