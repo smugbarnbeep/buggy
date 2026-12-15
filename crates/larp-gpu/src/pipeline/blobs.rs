@@ -846,9 +846,31 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
+/// Whether a creation that failed with `code` failed because the device is
+/// gone: by the code itself, or else by `removed` (the device's own answer,
+/// asked only then). Such a failure says nothing of the cached blob, and a
+/// second creation on the same device cannot succeed.
+fn device_lost(code: windows::core::HRESULT, removed: impl FnOnce() -> bool) -> bool {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    };
+    matches!(
+        code,
+        DXGI_ERROR_DEVICE_HUNG | DXGI_ERROR_DEVICE_REMOVED | DXGI_ERROR_DEVICE_RESET | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    ) || removed()
+}
+
+/// Whether the creation that failed with `e` failed because the host device
+/// is gone ([`device_lost`], asking the host device
+/// (`crate::descriptor::host::device_removed`) for a code that does not say).
+pub(crate) fn device_gone(e: &windows::core::Error) -> bool {
+    device_lost(e.code(), || crate::descriptor::host::device_removed().is_some())
+}
+
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
-/// its blob then queued for the writer. Returned once made; queuing waits
+/// its blob then queued for the writer; a failure because the device is
+/// gone ([`device_gone`]) is returned at once. Returned once made; queuing waits
 /// only on a pipeline worker while the writers' queue is full ([`queue`]),
 /// at most [`ROOM_PATIENCE`], and never on a title thread.
 pub(crate) fn pipeline(
@@ -885,6 +907,12 @@ pub(crate) fn pipeline(
                         )
                     });
                     return Ok(pso);
+                }
+                // The device is gone: the blob was not refused, its entry is
+                // kept, and the pipeline is not made again without it.
+                Err(e) if device_gone(&e) => {
+                    LAST.set(None);
+                    return Err(e);
                 }
                 Err(e) => {
                     invalidate_indexed(name);
@@ -1424,6 +1452,39 @@ mod seh_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lost_device_keeps_the_entry_and_a_refusal_does_not() {
+        use windows::Win32::Foundation::{
+            D3D12_ERROR_ADAPTER_NOT_FOUND, D3D12_ERROR_DRIVER_VERSION_MISMATCH, E_FAIL, E_INVALIDARG, E_OUTOFMEMORY,
+        };
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        };
+        // The codes that say it: the device is not asked.
+        for code in [
+            DXGI_ERROR_DEVICE_HUNG,
+            DXGI_ERROR_DEVICE_REMOVED,
+            DXGI_ERROR_DEVICE_RESET,
+            DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+        ] {
+            assert!(device_lost(code, || panic!("{code:?} needs no query")), "{code:?}");
+        }
+        // Refusals on a live device: the entry is replaced, as before.
+        for code in [
+            D3D12_ERROR_DRIVER_VERSION_MISMATCH,
+            D3D12_ERROR_ADAPTER_NOT_FOUND,
+            E_INVALIDARG,
+            E_OUTOFMEMORY,
+            E_FAIL,
+        ] {
+            assert!(!device_lost(code, || false), "{code:?}");
+        }
+        // A plain error from a device that is gone.
+        assert!(device_lost(E_INVALIDARG, || true));
+        assert!(device_lost(E_FAIL, || true));
+    }
 
     #[test]
     fn scan_uses_metadata_and_load_validates_payload() -> std::io::Result<()> {
