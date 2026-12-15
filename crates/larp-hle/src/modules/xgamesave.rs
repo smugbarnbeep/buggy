@@ -166,6 +166,26 @@ fn decode(file: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// The name behind a folder or blob of the old layout: only a name that
+/// [`file_name`] gives back as it is, so a folder such as `My Backups`
+/// (`decode` takes it as is) is no container.
+fn legacy_name(file: &str) -> Option<String> {
+    let name = decode(file)?;
+    file_name(&name).eq_ignore_ascii_case(file).then_some(name)
+}
+
+/// A symbolic link or junction (a reparse point on Windows).
+fn linked(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    meta.is_symlink()
+}
+
 /// The container's folder: its name made safe, cut short, then `~` and a
 /// hash of the exact name (64-bit FNV-1a, stable across builds).
 fn container_dir(root: &Path, name: &str) -> PathBuf {
@@ -362,64 +382,143 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
             if let Ok(Some(v)) = current(&path) {
                 out.push((v.name, path));
             }
-        } else if let Some(name) = decode(&file)
+        } else if let Some(name) = legacy_name(&file)
+            && !std::fs::symlink_metadata(&path).is_ok_and(|m| linked(&m))
             && let Some(dir) = migrate(root, &name, &path)
         {
             out.push((name, dir));
         }
     }
+    // An old folder that keeps other files is there at the next call too,
+    // as is the new folder; a folder made by `migrate` may also be listed.
     out.sort();
+    out.dedup();
     out
 }
 
+/// The blobs and the display name of a container of the old layout, read.
+struct Legacy {
+    display: Option<String>,
+    blobs: Vec<(String, PathBuf, Vec<u8>)>,
+}
+
+/// Reads a folder of the old layout: every file named as a blob, and the
+/// `.display` file. Any other entry (a file with a dot, a folder, a link)
+/// is no part of it. A file that cannot be read stops it, named.
+fn legacy_contents(old: &Path) -> Result<Legacy, (PathBuf, std::io::Error)> {
+    use std::io::{Error, ErrorKind};
+    let mut blobs = Vec::new();
+    for entry in std::fs::read_dir(old).map_err(|e| (old.to_owned(), e))? {
+        let entry = entry.map_err(|e| (old.to_owned(), e))?;
+        let Some(blob) = entry.file_name().to_str().and_then(legacy_name) else { continue };
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| (path.clone(), e))?;
+        if !meta.is_file() || linked(&meta) {
+            continue;
+        }
+        let data = std::fs::read(&path).map_err(|e| (path.clone(), e))?;
+        blobs.push((blob, path, data));
+    }
+    blobs.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some(pair) = blobs.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+        let e = Error::new(ErrorKind::InvalidData, "two files name the same blob");
+        return Err((pair[1].1.clone(), e));
+    }
+    let display = match std::fs::read_to_string(old.join(".display")) {
+        Ok(display) => Some(display),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err((old.join(".display"), e)),
+    };
+    Ok(Legacy { display, blobs })
+}
+
 /// Moves a container of the old layout (blob files named by encoded name,
-/// a `.display` file) into a committed version, then removes it.
+/// a `.display` file) into a committed version, then removes the files it
+/// moved, and the old folder if nothing else is in it. A file or folder
+/// that is no blob (a backup a player put there) stays where it is; before,
+/// the whole folder was removed with it.
 fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
     let dir = container_dir(root, name);
-    let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
-    if !done {
-        // Every blob is read or nothing is moved: a blob left out here would
-        // be deleted with the old folder below, now or at a later open. What
-        // cannot be read now (another program holds it) stays where it is.
-        let refused = |what: &Path, e: std::io::Error| -> Option<PathBuf> {
+    // Every blob is read or nothing is moved: a blob left out here would
+    // stay behind in the old folder. What cannot be read now (another
+    // program holds it) stays where it is, and the move is made at a later
+    // open.
+    let legacy = match legacy_contents(old) {
+        Ok(legacy) => legacy,
+        Err((what, e)) => {
             tracing::warn!(
                 container = name,
                 file = %what.display(),
                 %e,
                 "game save: not moved to the versioned layout yet"
             );
-            None
-        };
-        let display = match std::fs::read_to_string(old.join(".display")) {
-            Ok(display) => display,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return refused(&old.join(".display"), e),
-        };
-        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
-        for entry in std::fs::read_dir(old).ok()? {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(e) => return refused(old, e),
-            };
-            let Some(blob) = entry.file_name().to_str().and_then(decode) else { continue };
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            match std::fs::read(entry.path()) {
-                Ok(data) => blobs.push((blob, data)),
-                Err(e) => return refused(&entry.path(), e),
-            }
+            return None;
         }
-        blobs.sort();
-        let sources: Vec<_> = blobs
-            .iter()
-            .map(|(n, d)| (n.as_str(), Source::Data(d)))
-            .collect();
-        commit(&dir, 1, name, &display, &sources).ok()?;
+    };
+    type Moved<'a> = Vec<&'a (String, PathBuf, Vec<u8>)>;
+    let (moved, saved_display): (Moved<'_>, String) = match current_named(&dir, name).ok()? {
+        None => {
+            if legacy.blobs.is_empty() {
+                return None; // no blob: other files, no container
+            }
+            let sources: Vec<_> = legacy
+                .blobs
+                .iter()
+                .map(|(n, _, d)| (n.as_str(), Source::Data(d)))
+                .collect();
+            let display = legacy.display.as_deref().unwrap_or("");
+            commit(&dir, 1, name, display, &sources).ok()?;
+            tracing::debug!(container = name, "game save: moved to the versioned layout");
+            (legacy.blobs.iter().collect(), display.to_owned())
+        }
+        // A crash after the commit: the blobs moved are those the save
+        // has as they are. One that differs (a copy put back later) stays.
+        Some(v) => {
+            let saved = |n: &str| {
+                let i = v.blobs.iter().position(|b| b == n)?;
+                std::fs::read(v.blob(i)).ok()
+            };
+            let same = legacy.blobs.iter().filter(|(n, _, d)| saved(n).as_ref() == Some(d));
+            (same.collect(), v.display)
+        }
+    };
+    // Only what is as it was read: a file written since stays.
+    for (_, path, data) in moved {
+        if std::fs::read(path).is_ok_and(|now| now == *data) {
+            let _ = std::fs::remove_file(path);
+        }
     }
-    std::fs::remove_dir_all(old).ok()?;
-    tracing::debug!(container = name, "game save: moved to the versioned layout");
+    let display = old.join(".display");
+    if legacy.display.as_ref() == Some(&saved_display)
+        && std::fs::read_to_string(&display).is_ok_and(|now| now == saved_display)
+    {
+        let _ = std::fs::remove_file(&display);
+    }
+    if std::fs::remove_dir(old).is_err() {
+        left_behind(old);
+    }
     Some(dir)
+}
+
+/// Says once per folder and run what stays in an old folder after the move.
+fn left_behind(old: &Path) {
+    use std::collections::BTreeSet;
+    static TOLD: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    if !TOLD.lock().unwrap_or_else(|e| e.into_inner()).insert(old.to_owned()) {
+        return;
+    }
+    let mut left: Vec<String> = std::fs::read_dir(old)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    left.sort();
+    tracing::warn!(
+        folder = %old.display(),
+        ?left,
+        "game save: moved to the versioned layout; what is no part of the save stays in the old folder"
+    );
 }
 
 fn used_bytes(root: &Path) -> u64 {
@@ -613,6 +712,107 @@ fn a_blob_that_cannot_be_read_is_not_lost_when_the_old_layout_is_moved() {
     assert_eq!(names, ["a", "b"]);
     assert_eq!(blobs[1].1, b"second");
     assert_eq!(found.len(), 1, "{found:?}");
+}
+
+#[cfg(test)]
+fn scratch_root(what: &str) -> PathBuf {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    std::env::temp_dir().join(format!("larp-{what}-{}-{unique}", std::process::id()))
+}
+
+/// Moving the old layout takes the blobs and the display name and nothing
+/// else: a file whose name is no blob's, a folder and what is in it stay,
+/// and so does the old folder with them. Before, it was removed whole.
+#[cfg(test)]
+#[test]
+fn moving_the_old_layout_keeps_what_is_no_part_of_the_save() {
+    let root = scratch_root("migrate-keeps");
+    let old = root.join(file_name("slot"));
+    std::fs::create_dir_all(old.join("backup")).unwrap();
+    std::fs::write(old.join(file_name("a")), b"first").unwrap();
+    std::fs::write(old.join(file_name("b")), b"second").unwrap();
+    std::fs::write(old.join(".display"), b"Slot").unwrap();
+    std::fs::write(old.join("notes.txt"), b"mine").unwrap();
+    std::fs::write(old.join("my notes"), b"mine too").unwrap();
+    std::fs::write(old.join("backup").join("slot1.bak"), b"old save").unwrap();
+    let found = containers(&root);
+    let again = containers(&root);
+    let used = used_bytes(&root);
+    let c = Container { dir: container_dir(&root, "slot"), name: "slot".into() };
+    let blobs = read(&c, None);
+    let display = current_named(&c.dir, "slot").unwrap().map(|v| v.display);
+    let gone = [file_name("a"), file_name("b"), ".display".into()].map(|f| !old.join(f).exists());
+    let kept = (
+        std::fs::read(old.join("notes.txt")).ok(),
+        std::fs::read(old.join("my notes")).ok(),
+        std::fs::read(old.join("backup").join("slot1.bak")).ok(),
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    let blobs = blobs.expect("the container is there");
+    assert_eq!(blobs, [("a".to_owned(), b"first".to_vec()), ("b".to_owned(), b"second".to_vec())]);
+    assert_eq!(display.as_deref(), Some("Slot"));
+    assert_eq!(gone, [true; 3]);
+    assert_eq!(kept.0.as_deref(), Some(&b"mine"[..]));
+    assert_eq!(kept.1.as_deref(), Some(&b"mine too"[..]));
+    assert_eq!(kept.2.as_deref(), Some(&b"old save"[..]));
+    assert_eq!(found, [("slot".to_owned(), c.dir.clone())]);
+    assert_eq!(again, found, "the old folder left is not a second container");
+    assert_eq!(used, 11);
+}
+
+/// A folder in the saves that holds no blob is no container: nothing in it
+/// is moved or removed, and no empty save is made of it.
+#[cfg(test)]
+#[test]
+fn a_folder_of_other_files_is_left_alone() {
+    let root = scratch_root("migrate-foreign");
+    std::fs::create_dir_all(root.join("backup")).unwrap();
+    std::fs::write(root.join("backup").join("slot1.bak"), b"old save").unwrap();
+    std::fs::create_dir_all(root.join("My Backups")).unwrap();
+    std::fs::write(root.join("My Backups").join("slot1"), b"older save").unwrap();
+    let found = containers(&root);
+    let mut names: Vec<String> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let kept = (
+        std::fs::read(root.join("backup").join("slot1.bak")).ok(),
+        std::fs::read(root.join("My Backups").join("slot1")).ok(),
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(found.is_empty(), "{found:?}");
+    assert_eq!(names, ["My Backups", "backup"]);
+    assert_eq!(kept.0.as_deref(), Some(&b"old save"[..]));
+    assert_eq!(kept.1.as_deref(), Some(&b"older save"[..]));
+}
+
+/// After a crash between the commit and the clean-up, an old blob is
+/// removed only if the save holds it as it is; one that differs stays.
+#[cfg(test)]
+#[test]
+fn after_a_crash_only_blobs_the_save_holds_are_removed() {
+    let root = scratch_root("migrate-crash");
+    let old = root.join(file_name("slot"));
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join(file_name("a")), b"first").unwrap();
+    std::fs::write(old.join(file_name("b")), b"put back").unwrap();
+    std::fs::write(old.join(".display"), b"Slot").unwrap();
+    let dir = container_dir(&root, "slot");
+    let blobs = [("a", Source::Data(b"first")), ("b", Source::Data(b"second"))];
+    commit(&dir, 1, "slot", "Slot", &blobs).unwrap();
+    let found = containers(&root);
+    let c = Container { dir: dir.clone(), name: "slot".into() };
+    let read_back = read(&c, None);
+    let a_gone = !old.join(file_name("a")).exists();
+    let b_kept = std::fs::read(old.join(file_name("b"))).ok();
+    let display_gone = !old.join(".display").exists();
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(found, [("slot".to_owned(), dir)]);
+    assert_eq!(read_back.unwrap()[1].1, b"second");
+    assert!(a_gone);
+    assert_eq!(b_kept.as_deref(), Some(&b"put back"[..]));
+    assert!(display_gone);
 }
 
 #[cfg(test)]
