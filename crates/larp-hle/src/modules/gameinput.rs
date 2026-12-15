@@ -896,7 +896,7 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
-                taps: Default::default(),
+                taps: std::array::from_fn(|_| taps::Taps::new(taps::keep_taps())),
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
