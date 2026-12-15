@@ -584,9 +584,10 @@ impl HostHeap {
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
         // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
+        // null instead, but for a sampler heap's past the title's: they keep
+        // the plain samplers written above.
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
+        if let Err(e) = h.fill_null(kind, null_fill_count(sampler, count, size)) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
@@ -604,14 +605,17 @@ impl HostHeap {
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_size = null_fill_block_size(total);
+        if block_size == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         { let _vt = crate::vramtrace::scope(crate::vramtrace::Site::DescriptorHeap); unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -624,14 +628,14 @@ impl HostHeap {
                 null_view(start);
             }
             let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
+            while filled < block_size {
+                let n = filled.min(block_size - filled);
                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                 filled += n;
             }
             let mut done = 0;
             while done < total {
-                let n = BLOCK.min(total - done);
+                let n = block_size.min(total - done);
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                 done += n;
             }
@@ -644,6 +648,19 @@ impl HostHeap {
     fn null_sampler(&self, index: u32) {
         null_sampler(self.cpu(index));
     }
+}
+
+/// The slots `fill_null` makes null when a heap is made: a view heap's
+/// every one; a sampler heap's the title's only, as `count..size` hold the
+/// plain samplers for computed indices past them. From LarpCity PR 4133.
+fn null_fill_count(sampler: bool, count: u32, size: u32) -> u32 {
+    if sampler { count } else { size }
+}
+
+/// The CPU-side block `fill_null` copies from: 64K slots at most, and no
+/// more than it fills (a 2,048-slot sampler heap's block has 2,048, not 64K).
+fn null_fill_block_size(total: u32) -> u32 {
+    total.min(1 << 16)
 }
 
 /// A plain point sampler at `at`.
@@ -4295,6 +4312,67 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sampler heap's null fill stops at the title's slots, a view heap's
+    /// covers it all, and the block is no larger than the fill.
+    #[test]
+    fn the_null_fill_leaves_a_sampler_heaps_plain_samplers_and_fits_its_block() {
+        assert_eq!(null_fill_count(true, 128, SAMPLERS), 128);
+        assert_eq!(null_fill_count(true, 0, SAMPLERS), 0);
+        assert_eq!(null_fill_count(true, 4096, 4096), 4096);
+        assert_eq!(null_fill_count(false, 1024, 131_072), 131_072);
+        assert_eq!(null_fill_block_size(0), 0);
+        assert_eq!(null_fill_block_size(128), 128);
+        assert_eq!(null_fill_block_size(SAMPLERS), SAMPLERS);
+        assert_eq!(null_fill_block_size(1 << 16), 1 << 16);
+        assert_eq!(null_fill_block_size(1_000_000), 1 << 16);
+    }
+
+    /// A sampler heap of fewer slots than the most a host takes: the title's
+    /// slots hold the null (point) sampler, the ones past them the plain
+    /// linear one that computed indices clamped to 2,047 read. Compares each
+    /// slot's bytes with the two samplers made in a CPU-side heap (a CPU
+    /// handle is the slot's address).
+    #[test]
+    #[ignore = "requires a D3D12 device; reads descriptors through their CPU handles"]
+    fn a_sampler_heap_keeps_its_plain_samplers_past_the_titles_slots() {
+        let host = host().expect("a D3D12 device");
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+        let linear = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxLOD: f32::MAX,
+            MaxAnisotropy: 1,
+            ..Default::default()
+        };
+        // SAFETY: plain heap creation; slots 0 and 1 of it; bytes read
+        // inside live heaps, a slot's increment each.
+        unsafe {
+            let reference: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: 2, ..Default::default() })
+                .expect("a CPU-side sampler heap");
+            let start = reference.GetCPUDescriptorHandleForHeapStart();
+            let step = host.device.GetDescriptorHandleIncrementSize(kind) as usize;
+            let point_at = start;
+            let linear_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + step };
+            null_sampler(point_at);
+            host.device.CreateSampler(&linear, linear_at);
+            let bytes = |at: D3D12_CPU_DESCRIPTOR_HANDLE| std::slice::from_raw_parts(at.ptr as *const u8, step).to_vec();
+            let (point, linear) = (bytes(point_at), bytes(linear_at));
+            assert_ne!(point, linear, "the two samplers' bytes differ");
+            for count in [128, 0, SAMPLERS] {
+                let heap = HostHeap::new(true, count).expect("a host sampler heap");
+                for slot in 0..SAMPLERS {
+                    let (want, what) = if slot < count { (&point, "null") } else { (&linear, "plain") };
+                    assert_eq!(&bytes(heap.cpu(slot)), want, "slot {slot} of a heap of {count} title slots: not the {what} sampler");
+                }
+            }
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+        }
+    }
 
     #[test]
     #[ignore = "requires a D3D12 device"]
