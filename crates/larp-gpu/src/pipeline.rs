@@ -167,17 +167,22 @@ pub(crate) fn shed_dxil() {
         }
         let Ok(lock) = t.dxil.try_lock() else { continue };
         if let Some(bytes) = lock.as_ref()
-            && bytes.len() >= 64 << 10 && Arc::strong_count(bytes) == 1
+            && bytes.len() >= 32 << 10 && Arc::strong_count(bytes) == 1
         {
             candidates.push((bytes.len(), s));
         }
     }
     candidates.sort_unstable_by_key(|(len, _)| std::cmp::Reverse(*len));
-    for (i, (_, s)) in candidates.into_iter().take(3072).enumerate() {
-        if kept()[3] <= 512 << 20 || freed >= 320 << 20 {
+    for (i, (_, s)) in candidates.into_iter().take(6144).enumerate() {
+        if kept()[3] <= 512 << 20 || freed >= 512 << 20 {
             break;
         }
         if i % 8 == 0 {
+            // The smaller entries require more cache reads per MiB. Stop
+            // probing once the title is rendering sustained gameplay.
+            if make::GAMEPLAY.loaded() {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(8));
         }
         if let Some(bytes) = s.shed_dxil_if_safe(false) {
@@ -836,6 +841,7 @@ pub(crate) fn bound(this: This) {
         || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    make::prefetch(&p.host);
     let frame = crate::frame::current();
     for shader in &p.shaders {
         tracing::trace!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "pipeline: first bind");
@@ -1334,6 +1340,14 @@ fn only_a_working_render_phase_barrier_allows_input_during_startup() {
 /// (`make::wait_until_all_made`).
 pub fn wait_until_all_made() {
     make::wait_until_all_made();
+}
+
+pub fn begin_render_phases() {
+    make::GAMEPLAY.begin_load();
+}
+
+pub(crate) fn note_title_frame(draws: u64) {
+    make::GAMEPLAY.note_frame(draws);
 }
 
 /// How many of `max` threads compiling host pipelines may compile at once

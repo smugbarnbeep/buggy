@@ -55,6 +55,7 @@ pub(crate) struct Pending {
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
+    hint: BindHint,
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
@@ -90,6 +91,7 @@ impl Pending {
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
+            hint: BindHint::default(),
             warmed: AtomicBool::new(false),
             skipped_cached: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -111,6 +113,7 @@ impl Pending {
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
+            hint: BindHint::default(),
             warmed: AtomicBool::new(false),
             skipped_cached: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -172,7 +175,7 @@ impl Pending {
         // one drawn is; the rest are made only for their blobs and released
         // ([`keep_compute`]), made again when a dispatch asks.
         let kept_compute = self.computes() && keep_compute(&self.key);
-        let warming = !drawn && !kept_compute && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let warming = !drawn && !kept_compute && !self.hint.wanted(&self.asked);
         let pass = warming && pass_over(self);
         // A manifest hit saves translation and root-signature construction
         // only where the normal disk path would pass over the same PSO.
@@ -205,7 +208,7 @@ impl Pending {
         if passed {
             let released = {
                 let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+                let asked = self.hint.wanted(&self.asked);
                 if !asked {
                     self.skipped_cached.store(true, Ordering::Relaxed);
                     self.warmed.store(true, Ordering::Relaxed);
@@ -227,7 +230,7 @@ impl Pending {
         }
         let keep = made.is_none() || compute || drawn || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-            let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
+            let asked = self.hint.wanted(&self.asked);
             if !asked {
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
@@ -675,8 +678,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     let frame = crate::frame::current();
     let first_ask = p.asked.load(Ordering::Relaxed) == u64::MAX
-        && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
+        && p.asked.compare_exchange(u64::MAX, frame, Ordering::SeqCst, Ordering::Relaxed).is_ok();
     if first_ask {
+        p.hint.release();
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -878,6 +882,185 @@ pub(crate) fn wait_line() {
         ms(window.longest),
         ms(window.worst_frame),
     );
+}
+
+/// First-bind prefetch adapted from larpcity/larp #2673.
+/// The count and loading sentinel share one atomic so a frame cannot
+/// overwrite a concurrent reset. Keep all accesses SeqCst to preserve
+/// one order across the phase-reset and present threads.
+pub(super) struct Gameplay(AtomicU8);
+pub(super) static GAMEPLAY: Gameplay = Gameplay::new();
+
+impl Gameplay {
+    const LOADING: u8 = u8::MAX;
+    const READY: u8 = 120;
+
+    const fn new() -> Self {
+        Self(AtomicU8::new(Self::LOADING))
+    }
+
+    pub(super) fn begin_load(&self) {
+        self.0.store(Self::LOADING, Ordering::SeqCst);
+    }
+
+    fn finish_load(&self) {
+        self.0.store(0, Ordering::SeqCst);
+    }
+
+    fn next_state(n: u8, draws: u64) -> Option<u8> {
+        match n {
+            Self::LOADING => None,
+            _ if draws < 500 => (n != 0).then_some(0),
+            Self::READY => None,
+            _ => Some(n + 1),
+        }
+    }
+
+    pub(super) fn note_frame(&self, draws: u64) {
+        self.note_frame_from(self.0.load(Ordering::SeqCst), draws);
+    }
+
+    /// Continue from a sampled value so a stale frame CAS observes a phase reset.
+    #[inline]
+    fn note_frame_from(&self, mut current: u8, draws: u64) {
+        loop {
+            let Some(next) = Self::next_state(current, draws) else {
+                return;
+            };
+            match self.0.compare_exchange(
+                current,
+                next,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    pub(super) fn loaded(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == Self::READY
+    }
+}
+
+// A bind is not a draw. Keep its PSO until first use without marking
+// history. Cap unused hints across the process, including in-flight builds.
+const MAX_BIND_HINTS: usize = 32;
+static BIND_HINTS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Default)]
+struct BindHint(AtomicBool);
+
+impl BindHint {
+    fn reserve(&self, asked: &AtomicU64) -> bool {
+        if BIND_HINTS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n|
+            (n < MAX_BIND_HINTS).then_some(n + 1)).is_err() {
+            return false;
+        }
+        if self.0.swap(true, Ordering::SeqCst) {
+            BIND_HINTS.fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        // A first draw may have won the race before the slot was set.
+        if asked.load(Ordering::SeqCst) != u64::MAX {
+            self.release();
+            return false;
+        }
+        true
+    }
+
+    fn wanted(&self, asked: &AtomicU64) -> bool {
+        // A draw publishes its frame before releasing its hint.
+        self.0.load(Ordering::SeqCst) || asked.load(Ordering::SeqCst) != u64::MAX
+    }
+
+    fn release(&self) {
+        if self.0.swap(false, Ordering::SeqCst) {
+            BIND_HINTS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for BindHint {
+    fn drop(&mut self) {
+        if *self.0.get_mut() {
+            BIND_HINTS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Leave draw history to `ready`, which also promotes a still-queued hint.
+pub(super) fn prefetch(p: &Arc<Pending>) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if GAMEPLAY.loaded() && !holding_input() && *ON.get_or_init(|| larp_core::switch::on("LARP_ASYNC_PIPELINES")) {
+        prefetch_with(p, workers, start);
+    }
+}
+
+fn prefetch_with(p: &Arc<Pending>, running: impl FnOnce() -> bool, enqueue: impl FnOnce(&Arc<Pending>, u8)) {
+    if p.made.get().is_none()
+        && !p.hint.wanted(&p.asked)
+        && p.base.is_none()
+        && !p.shaders.is_empty()
+        && !p.lasting()
+        && super::skipped_shader(&p.shaders).is_none()
+        // Never take start's synchronous fallback for a speculative bind.
+        && running()
+        && p.hint.reserve(&p.asked)
+    {
+        enqueue(p, QUEUED);
+    }
+}
+
+#[cfg(test)]
+mod world_load_tests {
+    use super::Gameplay;
+
+
+    #[test]
+    fn world_loaded_resets_across_menu_and_world_reload() {
+        let play = Gameplay::new();
+        for _ in 0..2 {
+            for _ in 0..150 {
+                play.note_frame(600);
+            }
+            assert!(!play.loaded());
+            play.finish_load();
+            for _ in 0..119 {
+                play.note_frame(500);
+            }
+            assert!(!play.loaded());
+            play.note_frame(500);
+            assert!(play.loaded());
+            play.note_frame(499);
+            assert!(!play.loaded());
+            for _ in 0..120 {
+                play.note_frame(500);
+            }
+            assert!(play.loaded());
+            play.begin_load();
+            assert!(!play.loaded());
+        }
+    }
+
+    #[test]
+    fn stale_frame_sample_cannot_overwrite_a_phase_reset() {
+        let play = Gameplay::new();
+        play.finish_load();
+        let sampled = play.0.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(sampled, 0);
+
+        // Force the dangerous interleaving: the frame samples 0, the phase
+        // reset stores LOADING, and only then does the frame attempt its CAS.
+        play.begin_load();
+        play.note_frame_from(sampled, 500);
+
+        assert_eq!(
+            play.0.load(std::sync::atomic::Ordering::SeqCst),
+            Gameplay::LOADING
+        );
+    }
 }
 
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
@@ -1934,6 +2117,7 @@ pub fn wait_until_all_made() {
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
+    GAMEPLAY.finish_load();
     if EARLY_RELEASE.load(Ordering::Acquire) {
         larp_core::crashctx::note_world();
         tracing::info!(remaining = counted.load(Ordering::Relaxed), "pipelines: world preload continues in background");
@@ -2424,7 +2608,11 @@ static AVAILABLE: Condvar = Condvar::new();
 fn start(p: &Arc<Pending>, priority: u8) {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
-    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
+    // A bind racing the release of a warm-only build must recheck under
+    // QUEUE just like a draw. Otherwise it could miss the return to idle.
+    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority
+        && !p.hint.0.load(Ordering::SeqCst)
+    {
         return;
     }
     if !workers() {
@@ -2990,7 +3178,10 @@ mod tests {
             stage,
             hash: name.to_owned(),
             container: Vec::new(),
+            cull: false,
+            builder_spilled: OnceLock::new(),
             translated: OnceLock::new(),
+            unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
@@ -3002,6 +3193,30 @@ mod tests {
 
     fn named(list: &[(&str, bool)]) -> Vec<(String, bool)> {
         list.iter().map(|&(name, of_rest)| (name.to_owned(), of_rest)).collect()
+    }
+
+    #[test]
+    fn first_bind_queue_is_promoted_only_once_and_never_counts_as_a_draw() {
+        let mut queue = Queue::new();
+        let p = pending("vertex", "first");
+        prefetch_with(&p, || false, |_, _| panic!());
+        prefetch_with(&p, || true, |p, priority| {
+            assert_eq!(queue.push(p, priority, false), Some(true));
+        });
+        prefetch_with(&p, || panic!(), |_, _| panic!());
+        assert_eq!(p.asked.load(Ordering::Relaxed), u64::MAX);
+        assert!(p.hint.wanted(&p.asked));
+        p.asked.store(12, Ordering::SeqCst);
+        p.hint.release();
+        assert!(p.hint.wanted(&p.asked));
+        assert!(!p.hint.reserve(&p.asked));
+        assert_eq!(queue.push(&p, REQUESTED, false), Some(false));
+        assert_eq!(drained(&mut queue, true), named(&[("first", false)]));
+        let made = pending("vertex", "ready");
+        assert!(made.made.set(None).is_ok());
+        for excluded in [made, pending("compute", "cs"), pending("pixel", crate::draw::BAKE_PIXEL_SHADERS[0])] {
+            prefetch_with(&excluded, || panic!(), |_, _| panic!());
+        }
     }
 
     #[test]
