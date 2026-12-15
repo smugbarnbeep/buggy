@@ -2013,7 +2013,7 @@ fn create() -> windows::core::Result<Host> {
     unsafe {
         // The debug layer under its switch, in every build: a fault that
         // shows only at a release build's frame times is looked for there.
-        let debug = std::env::var_os("LARP_D3D12_DEBUG").is_some();
+        let debug = d3d12_debug_on();
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -2024,7 +2024,7 @@ fn create() -> windows::core::Result<Host> {
             // descriptor heap indices and the like become messages naming
             // the command instead of page faults. Without state tracking
             // (directly indexed textures are not transitioned).
-            if std::env::var_os("LARP_D3D12_GBV").is_some()
+            if d3d12_gbv_on()
                 && let Some(l) = &layer
             {
                 if let Ok(d1) = l.cast::<ID3D12Debug1>() {
@@ -3180,9 +3180,47 @@ pub(crate) fn dred_on() -> bool {
 /// without what the full report turns off or adds: `LARP_D3D12_DRED=1` or `=hw` (vodka v0.6.0).
 pub(crate) fn dred_hw_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_D3D12_DRED").is_ok_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | ""))
-    })
+    *ON.get_or_init(|| switch_set("LARP_D3D12_DRED"))
+}
+
+/// Whether a switch's value turns it on: anything but `0`, `off`, `false`
+/// or empty (case and surrounding spaces ignored; a `.cmd` line keeps a
+/// trailing space).
+fn switch_on(value: &str) -> bool {
+    !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "")
+}
+
+/// [`switch_on`] for an environment variable; unset (or not text) is off.
+fn switch_set(var: &str) -> bool {
+    std::env::var(var).is_ok_and(|v| switch_on(&v))
+}
+
+/// The D3D12 debug layer (`LARP_D3D12_DEBUG`). `0` turns it off, as
+/// `docs/environment-variables.md` has it; any value used to turn it on.
+pub(crate) fn d3d12_debug_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch_set("LARP_D3D12_DEBUG"))
+}
+
+/// GPU-based validation (`LARP_D3D12_GBV`), only with the debug layer on.
+pub(crate) fn d3d12_gbv_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| d3d12_debug_on() && switch_set("LARP_D3D12_GBV"))
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::switch_on;
+
+    #[test]
+    fn a_switch_is_off_for_zero_off_false_and_empty_and_on_otherwise() {
+        for off in ["0", "off", "OFF", "false", "", " 0 ", "0 "] {
+            assert!(!switch_on(off), "{off:?}");
+        }
+        for on in ["1", "on", "true", "yes", " 1", "2"] {
+            assert!(switch_on(on), "{on:?}");
+        }
+    }
 }
 
 /// Indirect mesh dispatches since the last frame line: the largest group
