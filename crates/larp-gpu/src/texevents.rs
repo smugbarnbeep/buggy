@@ -128,6 +128,32 @@ pub(crate) fn takes(view: &View) -> bool {
         && (crate::mips::is_handle(address(d)) || crate::resource::object_at(address(d)).is_none()))
 }
 
+/// [`takes`] of a view of the 0x230 call, and where it is not the
+/// registry's because a texture object lies at its address, that counted:
+/// the lookup of the object made once.
+pub(crate) fn takes_or_left(view: &View) -> bool {
+    let View::Placed(false, r, d) = view else {
+        return false;
+    };
+    if r[0] == BUFFER {
+        return false;
+    }
+    if crate::mips::is_handle(address(d)) {
+        return true;
+    }
+    match crate::resource::object_at(address(d)) {
+        None => true,
+        Some(crate::resource::ObjectAt::HostWritten) => {
+            add(LEFT_HOST_WRITTEN, 1);
+            false
+        }
+        Some(crate::resource::ObjectAt::Created) => {
+            add(LEFT_CREATED, 1);
+            false
+        }
+    }
+}
+
 /// How the levels of a texture of one description, from one first level,
 /// go from title memory to the host.
 pub(crate) struct Shape {
@@ -1998,20 +2024,6 @@ pub(crate) fn slot_writing(handle: u64, key: u64) {
 /// slot is made at the next drain, after the event's copy.
 pub(crate) fn slot_written(handle: u64) {
     with_queue(|q| q.mirrors.push(handle));
-}
-
-/// A placed texture view the registry leaves at its 0x230 call, because a
-/// texture object lies at its address (counted).
-pub(crate) fn left(view: &View) {
-    if let View::Placed(false, resource, desc) = view
-        && resource[0] != BUFFER
-    {
-        match crate::resource::object_at(address(desc)) {
-            Some(crate::resource::ObjectAt::HostWritten) => add(LEFT_HOST_WRITTEN, 1),
-            Some(crate::resource::ObjectAt::Created) => add(LEFT_CREATED, 1),
-            None => {}
-        }
-    }
 }
 
 /// The entry at `address` is another's, or none, from now on: a staged view

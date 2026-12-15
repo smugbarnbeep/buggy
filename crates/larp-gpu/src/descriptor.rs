@@ -895,14 +895,22 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
 }
 
 /// A placed view's shape and its address.
+#[cfg(test)]
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let resource = crate::resource::placed_desc_key(resource);
     let desc = normalize_placed_desc(unordered, desc);
+    shape_of_normal(unordered, &resource, &desc)
+}
+
+/// [`shape_of`] of a resource description and view words in their normal
+/// forms.
+#[inline]
+fn shape_of_normal(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, resource, rest),
+        (unordered, *resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
 }
@@ -1049,6 +1057,17 @@ impl Views {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(mut view: View) -> [u32; 2] {
+    if let View::Placed(unordered, resource, desc) = &mut view {
+        *resource = crate::resource::placed_desc_key(resource);
+        *desc = normalize_placed_desc(*unordered, desc);
+    }
+    words_for_normal(view)
+}
+
+/// [`words_for`] of a view whose words are in their normal forms already
+/// (a placed view's resource description by `placed_desc_key`, its view
+/// words by [`normalize_placed_desc`], which is idempotent).
+fn words_for_normal(mut view: View) -> [u32; 2] {
     match &mut view {
         View::Constant(address, size) => {
             if let Some(words) = constant_words(*address, *size) {
@@ -1058,9 +1077,7 @@ fn words_for(mut view: View) -> [u32; 2] {
             }
         }
         View::Placed(unordered, resource, desc) => {
-            *resource = crate::resource::placed_desc_key(resource);
-            *desc = normalize_placed_desc(*unordered, desc);
-            let (shape, address) = shape_of(*unordered, resource, desc);
+            let (shape, address) = shape_of_normal(*unordered, resource, desc);
             if crate::mips::is_handle(address)
                 && let Some(shape) = shape_number(shape)
             {
@@ -1925,14 +1942,13 @@ pub(crate) extern "system" fn create_placed_srv(
         let view = View::Placed(false, resource, normalize_placed_desc(false, &desc));
         // A texture of `crate::texevents`: its levels go up now, and the
         // slot is made after their copy, at the next submission.
-        if crate::texevents::takes(&view) {
+        if crate::texevents::takes_or_left(&view) {
             crate::texevents::placed(&view);
             if handle != 0 {
-                event_record(handle, view);
+                event_record_by(handle, view, words_for_normal);
             }
             return;
         }
-        crate::texevents::left(&view);
         placed_record(handle, view);
     }
 }
@@ -1958,8 +1974,14 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 /// under that lock ([`apart_from_makings`]), so a making reads both before
 /// the write or both after it.
 fn event_record(handle: u64, view: View) {
+    event_record_by(handle, view, words_for);
+}
+
+/// [`event_record`] with `words`, [`words_for`] or, for a view in its
+/// normal forms, [`words_for_normal`].
+fn event_record_by(handle: u64, view: View, words: fn(View) -> [u32; 2]) {
     let host = view.clone();
-    let [i, generation] = words_for(view);
+    let [i, generation] = words(view);
     let carried = stage::carry(&host, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2022,7 +2044,8 @@ fn placed_record(handle: u64, view: View) {
         return;
     }
     let host = view.clone();
-    let [i, generation] = words_for(view);
+    // (Both callers pass a view in its normal forms.)
+    let [i, generation] = words_for_normal(view);
     let carried = stage::carry(&host, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a

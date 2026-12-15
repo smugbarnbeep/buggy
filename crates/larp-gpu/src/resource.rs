@@ -2535,10 +2535,13 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
         if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+            let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
+            // (Counted before the insert, under the lock: [`object_at`].)
+            if !targets.contains_key(&(resource.data() as u64)) {
+                AT_COUNT[at_bucket(resource.data() as u64)].fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            targets.insert(resource.data() as u64, at);
+            drop(targets);
             object_changed(resource.data() as u64);
         }
     }
@@ -2596,6 +2599,7 @@ impl Drop for Resource {
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
+                    AT_COUNT[at_bucket(at)].fetch_sub(1, std::sync::atomic::Ordering::Release);
                     object_changed(at);
                 }
             }
@@ -2611,6 +2615,7 @@ impl Drop for Resource {
                     objects.retain(|&o| o != this);
                     if objects.is_empty() {
                         addressed.remove(&(at as u64));
+                        AT_COUNT[at_bucket(at as u64)].fetch_sub(1, std::sync::atomic::Ordering::Release);
                         object_changed(at as u64);
                     }
                 }
@@ -2868,7 +2873,14 @@ pub(crate) extern "system" fn create_at_address(
     if made == S_OK && !this.is_null() && desc.dimension != BUFFER {
         // SAFETY: on success the title's out pointer holds the resource.
         let object = unsafe { out.read() } as usize;
-        ADDRESSED.lock().unwrap_or_else(|e| e.into_inner()).entry(address).or_default().push(object);
+        let mut addressed = ADDRESSED.lock().unwrap_or_else(|e| e.into_inner());
+        let objects = addressed.entry(address).or_default();
+        if objects.is_empty() {
+            // (Counted before the push, under the lock: [`object_at`].)
+            AT_COUNT[at_bucket(address)].fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        objects.push(object);
+        drop(addressed);
         object_changed(address);
         evented_from_creation(object as This, Creation::Address);
     }
@@ -2968,12 +2980,32 @@ pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
     found
 }
 
+/// Buckets of [`AT_COUNT`].
+const AT_BUCKETS: usize = 1 << 15;
+
+/// The bucket of `address` in [`AT_COUNT`].
+#[inline(always)]
+fn at_bucket(address: u64) -> usize {
+    (address.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - AT_BUCKETS.trailing_zeros())) as usize
+}
+
+/// By bucket of the address, how many addresses [`TARGETS_AT`] and
+/// [`ADDRESSED`] hold between them (a key of each counted once, changed
+/// under that table's lock): a bucket of none has no object at any of its
+/// addresses, which [`object_at`] answers without the locks.
+static AT_COUNT: [std::sync::atomic::AtomicU16; AT_BUCKETS] = [const { std::sync::atomic::AtomicU16::new(0) }; AT_BUCKETS];
+
 /// What title texture object has its memory at `address`, if any: one the
 /// title created there ([`create_at_address`]), or one the host writes
 /// (target, depth, unordered access) wherever its memory is. A placed view
 /// of such memory shows that object's contents, whose events are the
 /// object's (`crate::texevents`).
 pub(crate) fn object_at(address: u64) -> Option<ObjectAt> {
+    // No address of the two tables hashes to this bucket: none there, with
+    // no lock taken (the lookups of every placed view of a texture).
+    if AT_COUNT[at_bucket(address)].load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return None;
+    }
     if TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&address) {
         return Some(ObjectAt::HostWritten);
     }

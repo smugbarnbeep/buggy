@@ -95,6 +95,10 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// The raw pointer of what `kept` holds at each slot (0: nothing),
+    /// stored under the slot's lock with each change of it: `keep_shown`
+    /// finds a slot that holds its resource already without the lock.
+    shown: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -557,6 +561,7 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            shown: (0..slots_end).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -1513,10 +1518,19 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
-            self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
-        });
+        let old = give_back(
+            &self.next,
+            &self.kept,
+            |index| self.shown[index].store(0, std::sync::atomic::Ordering::Release),
+            self.dynamic_base,
+            self.dynamic,
+            at,
+            n,
+            |given| {
+                self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            },
+        );
         for old in old {
             crate::host::retire(old);
         }
@@ -1626,7 +1640,12 @@ impl HostHeap {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            use windows::core::Interface;
+            let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
+            self.shown[index as usize]
+                .store(resource.as_ref().map_or(0, |r| r.as_raw() as usize), std::sync::atomic::Ordering::Release);
+            let old = std::mem::replace(&mut *held, resource);
+            drop(held);
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
@@ -1645,10 +1664,16 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
         if let Some(slot) = self.kept.get(index as usize) {
+            // Held already, by the slot's mirror: no lock (and none of the
+            // line the lock is a write of).
+            if self.shown[index as usize].load(std::sync::atomic::Ordering::Acquire) == resource.as_raw() as usize {
+                return;
+            }
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
             if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
                 return;
             }
+            self.shown[index as usize].store(resource.as_raw() as usize, std::sync::atomic::Ordering::Release);
             let old = kept.replace(resource.clone());
             drop(kept);
             // As in `keep`.
@@ -4259,9 +4284,11 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 /// held: once they read free, another taker may get them and keep its own
 /// resources there, which a later take here would retire from under it.
 /// Only slots that were taken are emptied.
+#[allow(clippy::too_many_arguments)]
 fn give_back<T>(
     next: &Mutex<(u32, Vec<bool>)>,
     kept: &[Mutex<Option<T>>],
+    cleared: impl Fn(usize),
     base: u32,
     dynamic: u32,
     at: u32,
@@ -4279,10 +4306,13 @@ fn give_back<T>(
             }
             count += 1;
             let index = (base as usize).saturating_add(at as usize + i);
-            if let Some(slot) = kept.get(index)
-                && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-            {
-                old.push(resource);
+            if let Some(slot) = kept.get(index) {
+                let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(resource) = held.take() {
+                    // (Under the slot's lock, as every change of it.)
+                    cleared(index);
+                    old.push(resource);
+                }
             }
             *taken = false;
         }
@@ -4815,7 +4845,7 @@ mod tests {
                     next.lock().unwrap().1[0] = true;
                     barrier.wait();
                     let mut count = 0;
-                    retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
+                    retired.extend(give_back(&next, &kept, |_| {}, 0, 1, 0, 1, |given| count = given));
                     assert_eq!(count, 1);
                     barrier.wait();
                     // The taker looks at the slot before the next round.
@@ -4860,13 +4890,13 @@ mod tests {
         let next = Mutex::new((0u32, vec![true, false, true, true]));
         let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
         let mut count = 0;
-        let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
+        let old = give_back(&next, &kept, |_| {}, 2, 4, 0, 3, |given| count = given);
         assert_eq!((count, old), (2, vec![2, 4]));
         assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
         assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
-        let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
+        let old = give_back(&next, &kept, |_| {}, 2, 4, 3, u32::MAX, |given| count = given);
         assert_eq!((count, old), (1, vec![5]));
-        let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
+        let old = give_back(&next, &kept, |_| {}, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
     }
 }
