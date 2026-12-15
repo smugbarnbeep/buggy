@@ -396,6 +396,7 @@
         "menu.when.reset": "immédiat(reset)",
         "menu.when.start": "proch. lanc.",
         "overlay.compiling_pipelines": "Compilation des pipelines",
+        "overlay.credit": "",
         "overlay.loading_pipelines": "Chargement du cache des pipelines",
         "overlay.pipelines_hint.cache": "From the cache: quick, nothing is compiled.",
         "overlay.pipelines_hint.compile": "Compiled once; after an update 15+ minutes.",

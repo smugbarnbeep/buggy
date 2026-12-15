@@ -393,6 +393,7 @@
         "menu.when.reset": "hemen(sıfırla)",
         "menu.when.start": "sonraki açılış",
         "overlay.compiling_pipelines": "Ardışık düzenler derleniyor",
+        "overlay.credit": "",
         "overlay.loading_pipelines": "Önbellekteki ardışık düzenler yükleniyor",
         "overlay.pipelines_hint.cache": "From the cache: quick, nothing is compiled.",
         "overlay.pipelines_hint.compile": "Compiled once; after an update 15+ minutes.",

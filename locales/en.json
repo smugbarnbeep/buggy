@@ -393,6 +393,7 @@
         "menu.when.reset": "now, resets",
         "menu.when.start": "next start",
         "overlay.compiling_pipelines": "Compiling pipelines",
+        "overlay.credit": "",
         "overlay.loading_pipelines": "Loading cached pipelines",
         "overlay.pipelines_hint.cache": "From the cache: quick, nothing is compiled.",
         "overlay.pipelines_hint.compile": "Compiled once; after an update 15+ minutes.",

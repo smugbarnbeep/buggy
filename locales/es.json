@@ -394,6 +394,7 @@
         "menu.when.reset": "ahora, reinicia",
         "menu.when.start": "próximo inicio",
         "overlay.compiling_pipelines": "Compilando pipelines",
+        "overlay.credit": "",
         "overlay.loading_pipelines": "Cargando caché de pipelines",
         "overlay.pipelines_hint.cache": "From the cache: quick, nothing is compiled.",
         "overlay.pipelines_hint.compile": "Compiled once; after an update 15+ minutes.",

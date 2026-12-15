@@ -1966,7 +1966,7 @@ fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
     let count = format!("{made} / {of}");
     let count_w = larp_core::i18n::display_width(&count) as u16;
     let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };
-    Panel {
+    let mut panel = Panel {
         columns: COLUMNS,
         rows: vec![
             Row {
@@ -1979,7 +1979,17 @@ fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
             Row { band: Band::Meter { parts: vec![(filled, [120, 170, 255])], mark: None, thick: 4 }, spans: Vec::new() },
             Row { band: Band::Plain, spans: vec![Span { column: 0, text: hint.into(), tone: Tone::Dim }] },
         ],
+    };
+    // The translator's credit, on its own line at the right: empty in a language with none.
+    let credit = larp_core::i18n::text("overlay.credit");
+    if !credit.trim().is_empty() {
+        let credit_w = larp_core::i18n::display_width(credit) as u16;
+        panel.rows.push(Row {
+            band: Band::Plain,
+            spans: vec![Span { column: COLUMNS.saturating_sub(credit_w), text: credit.into(), tone: Tone::Dim }],
+        });
     }
+    panel
 }
 
 /// Title pipelines created (with shaders): graphics and mesh, compute.
