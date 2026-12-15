@@ -117,6 +117,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Store entitlements, the DirectStorage cap and queue/thread layout.
     "LARP_OWNED",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_DSTORAGE_PRIORITY",
     "LARP_SUBRENDER_WORKERS",
     "LARP_ASYNC_COMPUTE",
     "LARP_HEAP_DIRECT",
@@ -717,7 +718,7 @@ mod tests {
             "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_SUBRENDER_WORKERS",
-            "LARP_ASYNC_COMPUTE",
+            "LARP_ASYNC_COMPUTE", "LARP_DSTORAGE_PRIORITY",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));

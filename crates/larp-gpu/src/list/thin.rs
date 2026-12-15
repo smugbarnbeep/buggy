@@ -697,6 +697,14 @@ fn priority() -> Option<(i32, &'static str)> {
     }
 }
 
+/// The translators' thread priority as Windows numbers it ([`priority`]):
+/// 1 (above normal) unless `LARP_THIN_PRIORITY` asks for normal (0) or
+/// highest (2). The storage workers can run level with it
+/// (`LARP_DSTORAGE_PRIORITY=match`, `larp_hle` dstorage).
+pub(super) fn level() -> i32 {
+    priority().map_or(0, |(level, _)| level)
+}
+
 fn start() {
     let n = threads();
     let priority = priority();

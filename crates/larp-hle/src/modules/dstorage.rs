@@ -575,7 +575,8 @@ fn total_ram_gib() -> Option<u64> {
 ///
 /// RAM shared with pipeline compilation, staging and per-worker decode
 /// buffers limits the default worker pool. Explicit worker overrides
-/// still take precedence. Workers run at normal priority for streaming.
+/// still take precedence. Workers run at normal priority for streaming,
+/// or level with the list translators ([`worker_priority`]).
 fn memory_cap(ram_gib: Option<u64>) -> usize {
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
@@ -603,6 +604,46 @@ const DEFAULT_WORKERS_AT_MOST: usize = 4;
 /// memory allows, at most [`DEFAULT_WORKERS_AT_MOST`].
 fn default_workers(ram_gib: Option<u64>, parallelism: usize) -> usize {
     dstorage_workers_for(ram_gib, parallelism).min(DEFAULT_WORKERS_AT_MOST)
+}
+
+/// A worker's thread priority, as Windows numbers it: normal (0), or with
+/// `LARP_DSTORAGE_PRIORITY=match` (also `above`, `1`, `on`) the list
+/// translators' (`translators`: `larp_gpu::list::translator_priority`),
+/// never under normal and never over above normal (1), so the audio's
+/// workers at highest stay above them.
+///
+/// Why: the title stands where it submitted a batch of reads until the
+/// batch's status entry is written, and a batch is up to thousands of
+/// requests. On a host with no idle processor (driving fast through the
+/// city on a 6-core/12-thread CPU) a worker at normal priority runs under
+/// the list translators (above normal) and the title's own threads (capped
+/// to above normal on such hosts, `placement` `title_priority_max`), and is
+/// taken off its processor in the middle of a request whenever frame work
+/// is ready: the road stays blurry and the title holds the car until the
+/// area is loaded. Measured in vodka pull request 1276 (marquezinii) on a
+/// 6C/12T host driving through the city: from the title's Submit to the
+/// status entry 77 ms at the median, 990 ms at the 90th percentile and
+/// 1.7 s at the 99th at normal; 37 ms, 440 ms and 630 ms level with the
+/// translators. Opt-in, as vodka 0.7.2 took it: unset, `normal` or a word
+/// not listed keeps normal. Ported from vodka pull request 1276 and vodka
+/// 0.7.2 (GPL-3.0).
+fn worker_priority(asked: Option<&str>, translators: impl FnOnce() -> i32) -> i32 {
+    const NORMAL: i32 = 0;
+    const ABOVE_NORMAL: i32 = 1;
+    let opt_in = ["match", "above", "1", "on"];
+    if asked.map(str::trim).is_some_and(|v| opt_in.iter().any(|s| v.eq_ignore_ascii_case(s))) {
+        translators().clamp(NORMAL, ABOVE_NORMAL)
+    } else {
+        NORMAL
+    }
+}
+
+/// [`worker_priority`] for this run (`LARP_DSTORAGE_PRIORITY`), read once.
+fn this_runs_worker_priority() -> i32 {
+    static PRIORITY: OnceLock<i32> = OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        worker_priority(std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref(), larp_gpu::list::translator_priority)
+    })
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -648,7 +689,16 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::debug!(workers = started, "dstorage: workers");
+        let priority = this_runs_worker_priority();
+        if priority > 0 {
+            tracing::info!(
+                workers = started,
+                priority,
+                "dstorage: workers level with the list translators (LARP_DSTORAGE_PRIORITY=match)"
+            );
+        } else {
+            tracing::debug!(workers = started, "dstorage: workers");
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
     });
@@ -685,12 +735,13 @@ fn work(scheduler: &'static Scheduler) {
     crate::modules::placement::bind_background_ecores(true);
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
-    // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),
-    // while audio workers stay protected at HIGHEST / TIME_CRITICAL.
+    // (or level with the list translators, [`worker_priority`]) so Windows never starves
+    // world/map streaming behind game threads on 6C/12T CPUs (#185), while audio workers
+    // stay protected at HIGHEST / TIME_CRITICAL.
     unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(
             windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
+            this_runs_worker_priority(),
         );
     }
     let mut lanes = scheduler.lock();
@@ -2102,6 +2153,24 @@ mod queue_tests {
         );
         larp_gpu::mips::release(handle);
         release(q);
+    }
+
+    #[test]
+    fn worker_priority_defaults_to_normal() {
+        for asked in [None, Some("normal"), Some("0"), Some("off"), Some(""), Some("unknown")] {
+            assert_eq!(worker_priority(asked, || panic!("not asked for: the translators are not looked at")), 0);
+        }
+    }
+
+    /// With `match` the workers run level with the translators, never under
+    /// normal and never over above normal (the audio's workers are above).
+    #[test]
+    fn worker_priority_opt_in_matches_translators_between_normal_and_above_normal() {
+        for asked in ["match", "above", "1", "on", " MATCH ", "Above"] {
+            for (translators, expected) in [(-1, 0), (0, 0), (1, 1), (2, 1)] {
+                assert_eq!(worker_priority(Some(asked), || translators), expected, "{asked:?} with translators at {translators}");
+            }
+        }
     }
 
     #[test]
