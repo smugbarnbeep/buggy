@@ -35,6 +35,15 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Larp Settings Menu** | **`F10`** | — |
 | **Larp Performance Overlay** | **`F9`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
+| **Analog Trigger Keys (minigames)** | **`F12`** | — |
+
+### Analog Trigger Keys (`F12`)
+A key presses a trigger all the way, but some minigames want a trigger held part of the way: the safe drill wants both triggers held at different pressures. **`F12`** turns the analog trigger keys on (a system sound plays, and a different one when they are turned off). While they are on:
+- the **move right / move left** keys (`D` / `A` by default) raise and lower the **left trigger**, and the **D-pad up / down** keys (`Up` / `Down`, also `1` / `2`) raise and lower the **right trigger**;
+- a trigger stays where it is when no key is held;
+- those keys no longer move the left stick or press the D-pad, and the mouse buttons press no trigger.
+
+A held key moves a trigger all the way in 0.8 s. **`F12`** again turns them off and lets both triggers go. They are off at every start, and both triggers are let go when the game window loses the focus (Alt+Tab). While they are on, the left trigger keeps its meaning in the game: on foot with a weapon, raising it past half way aims. Turn `F12` off for ordinary play. Not `F11`, which ends a benchmark recording or run. An action bound to `F12` in `controls.ini` still fires as well.
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
