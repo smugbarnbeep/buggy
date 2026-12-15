@@ -245,8 +245,8 @@ pub(crate) fn gone(object: usize, address: usize) {
     if !s.layouts.iter().any(matches) || !*ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_LET_GO")) {
         return;
     }
-    // Resource::drop calls us just before descriptor::forget invalidates
-    // the object's views. Never take the view table lock under STATE.
+    // Resource::drop calls us after descriptor::forget invalidated the
+    // object's views. Never take the view table lock under STATE.
     drop(g);
     let keys = crate::descriptor::pool_view_keys(object);
     if !keys.is_empty()

@@ -2335,18 +2335,70 @@ impl Mine {
     }
 }
 
+/// Clears entry `e`'s key if it still answers `generation`.
+fn clear_released_key(e: &Entry, generation: u32) {
+    let key = e.key.load(Acquire);
+    if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
+        moved_now();
+        count(N::Cleared);
+    }
+}
+
 /// The title released a resource whose views were table entries
 /// (`super::forget`): entry `i`'s view of `generation` answers no more.
-/// Called with the view table locked.
-pub(crate) fn forgot(i: u32, generation: u32) {
+/// Called with the view table locked. Whether entry `i`'s page is made:
+/// the caller ends its kept view ([`retire_released`]) once it has let go
+/// of the view table's lock.
+pub(crate) fn forgot(i: u32, generation: u32) -> bool {
     count(N::Releases);
-    if let Some(e) = entry_made(i) {
-        let key = e.key.load(Acquire);
-        if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-            moved_now();
-            count(N::Cleared);
-        }
+    let Some(e) = entry_made(i) else {
+        return false;
+    };
+    clear_released_key(e, generation);
+    true
+}
+
+/// Ends table entry `i`'s kept view of `generation`, with the view table's
+/// lock let go (a making holds the entry's lock while it takes the
+/// table's). The generation is looked at again under the entry's lock: an
+/// entry made again since for a newer generation keeps its view. A key put
+/// between the table's lock and the entry's is cleared first; then, as
+/// [`sweep`] ends one, its place, its range and its page's count.
+fn forgot_in(table: &Table, ranged: &Mutex<Option<Ranged<u32, u32>>>, i: u32, generation: u32) -> Option<Ended> {
+    let (page, e) = table.made_with_page(i)?;
+    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    if (held.as_ref()?.key >> 32) as u32 != generation {
+        return None;
     }
+    clear_released_key(e, generation);
+    e.used.store(0, Relaxed);
+    // Its key cleared, then its place: it answers no more, and ends.
+    e.view.store(std::ptr::null_mut(), Release);
+    let kept = held.take()?;
+    page.live.fetch_sub(1, AcqRel);
+    // Under the entry's lock: a making of it inserts its range so.
+    if kept.range.is_some()
+        && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        ranged.remove(i);
+    }
+    Some(Ended::Kept(kept))
+}
+
+/// The kept views of the `(entry, generation)` pairs a release found
+/// (`super::forget`, [`forgot`]) end at once, each after the lists that
+/// may name it ([`retire_all`]), instead of at the next [`sweep`]: a kept
+/// view holds its host resource (of a texture, the host copy) until then.
+/// Called with no lock of the view table held.
+pub(crate) fn retire_released(entries: &[(u32, u32)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let ended: Vec<Ended> = entries
+        .iter()
+        .filter_map(|&(i, generation)| forgot_in(&TABLE, &RANGED, i, generation))
+        .collect();
+    retire_all(ended);
 }
 
 /// Whether `view` is one the title made of no resource: a null view of its
@@ -2849,6 +2901,185 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A kept view for the tests of releases: no staging slot, no resource.
+    fn released_test_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
+        Arc::new(Kept {
+            staged: Staged {
+                slot: 0,
+                index: 0,
+                resource: None,
+                #[cfg(feature = "diagnostics")]
+                why: 0,
+            },
+            view: View::Constant(0, 256),
+            key,
+            range,
+            stamp: 0,
+            met: AtomicBool::new(false),
+            resolved: None,
+            texture: None,
+            is_texture: false,
+            used: AtomicU64::new(0),
+        })
+    }
+
+    /// Puts a kept view in entry `i` of `table` as [`take_kept`] does: its
+    /// range in `ranged`, then (by [`put_kept`]) the held view, its place
+    /// and its key, the page's count with them. The view, held weakly.
+    fn put_released_test_entry(
+        table: &Table,
+        ranged: &Mutex<Option<Ranged<u32, u32>>>,
+        i: u32,
+        generation: u32,
+        range: Option<(u64, u64)>,
+    ) -> Weak<Kept> {
+        let (page, e) = table.entry_with_page(i).expect("an index inside the table");
+        let kept = released_test_kept(u64::from(generation) << 32 | u64::from(i), range);
+        if let Some((start, end)) = range {
+            ranged.lock().unwrap().get_or_insert_with(Ranged::default).insert(i, generation, start, end);
+        }
+        let mut held = e.kept.lock().unwrap();
+        assert!(put_kept(page, e, &mut held, &kept, u64::from(generation) << 32 | 7, 10).is_none());
+        Arc::downgrade(&kept)
+    }
+
+    #[test]
+    fn a_released_entry_ends_its_kept_view_at_once_not_at_the_next_sweep() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let (i, generation) = (7, 3);
+        let weak = put_released_test_entry(&table, &ranged, i, generation, Some((0x2000, 0x2100)));
+        let (page, e) = table.made_with_page(i).unwrap();
+        assert_eq!(page.live.load(Acquire), 1);
+
+        // Another generation's release leaves it as it is.
+        assert!(forgot_in(&table, &ranged, i, generation + 1).is_none());
+        assert_ne!(e.key.load(Acquire), 0);
+        assert!(!e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().unwrap().is_some());
+        assert_eq!(page.live.load(Acquire), 1);
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 1);
+
+        // Its own ends it: key, place, range and the page's count, and the
+        // view comes back to be retired.
+        let ended = forgot_in(&table, &ranged, i, generation).expect("the released generation's view ends");
+        assert!(matches!(ended, Ended::Kept(_)));
+        assert_eq!(e.key.load(Acquire), 0);
+        assert_eq!(e.used.load(Relaxed), 0);
+        assert!(e.view.load(Acquire).is_null());
+        assert!(e.kept.lock().unwrap().is_none());
+        assert_eq!(page.live.load(Acquire), 0, "the sweep would look at an empty page");
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 0);
+        assert!(weak.upgrade().is_some());
+        drop(ended);
+        assert!(weak.upgrade().is_none());
+
+        // Once ended, a second release finds nothing.
+        assert!(forgot_in(&table, &ranged, i, generation).is_none());
+
+        // A key a change cleared before the release: its view still ends.
+        let weak = put_released_test_entry(&table, &ranged, i + 1, generation, None);
+        let e = table.made(i + 1).unwrap();
+        e.key.store(0, Release);
+        assert!(forgot_in(&table, &ranged, i + 1, generation).is_some());
+        assert!(e.view.load(Acquire).is_null());
+        assert!(weak.upgrade().is_none());
+        assert_eq!(page.live.load(Acquire), 0);
+    }
+
+    #[test]
+    fn a_release_keeps_an_entry_made_again_for_a_newer_generation() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let (i, old, new) = (9, 3, 4);
+        // The entry was made again for the next view before the release of
+        // the one before ends it.
+        let weak = put_released_test_entry(&table, &ranged, i, new, Some((0x4000, 0x4100)));
+        let (page, e) = table.made_with_page(i).unwrap();
+        let key = e.key.load(Acquire);
+        assert!(forgot_in(&table, &ranged, i, old).is_none());
+        assert_eq!(e.key.load(Acquire), key, "the newer generation's key stays");
+        assert_eq!(e.used.load(Relaxed), 10);
+        assert!(!e.view.load(Acquire).is_null());
+        assert!(weak.upgrade().is_some());
+        assert_eq!(page.live.load(Acquire), 1);
+        assert!(ranged.lock().unwrap().as_ref().is_some_and(|r| r.by_id.contains_key(&i)));
+        // Its own release ends it.
+        assert!(forgot_in(&table, &ranged, i, new).is_some());
+        assert!(weak.upgrade().is_none());
+        assert_eq!(page.live.load(Acquire), 0);
+    }
+
+    /// LarpCity PR 6491: the title's release of a resource ends the kept view
+    /// of its table entry at once, after the lists live then, and takes the
+    /// entry's lock only with the view table's lock let go (a making holds
+    /// the entry's while it takes the table's). The view table, the stage
+    /// table and the order of lists are the process's: run in a process of
+    /// its own.
+    #[test]
+    fn a_release_ends_a_changed_view_after_the_live_lists_with_the_view_table_unlocked() {
+        const CHILD: &str = "TEST_LARP_RELEASE_ENDS_KEPT_VIEW";
+        const NAME: &str =
+            "descriptor::stage::tests::a_release_ends_a_changed_view_after_the_live_lists_with_the_view_table_unlocked";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--test-threads", "1"])
+                .env(CHILD, "1")
+                .output()
+                .expect("the test's own process started");
+            let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success() && stdout.contains("1 passed;"),
+                "the test's own process failed ({})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                out.status
+            );
+            return;
+        }
+
+        let token = Box::new(1u8);
+        let resource = std::ptr::from_ref(token.as_ref()) as usize;
+        let [i, generation] = super::super::VIEWS.lock().unwrap().entry_made(View::Shader(resource, None));
+        let range = (0x2000, 0x2100);
+        let mut live = Live::default();
+        live.begin();
+        let weak = put_released_test_entry(&TABLE, &RANGED, i, generation, Some(range));
+        let e = entry_made(i).unwrap();
+        // A change met it first: its key is cleared, its view still held.
+        changed(range.0, range.1);
+        assert_eq!(e.key.load(Acquire), 0);
+        assert!(e.kept.lock().unwrap().is_some());
+        let before = super::super::ended_count();
+        std::thread::scope(|scope| {
+            let making = e.kept.lock().unwrap();
+            let release = scope.spawn(|| super::super::forget(resource));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            // The release has changed the generation and let go of the view
+            // table while it waits for the entry's lock.
+            let unlocked = loop {
+                if super::super::ended_count() != before
+                    && let Ok(views) = super::super::VIEWS.try_lock()
+                {
+                    break views.list[i as usize].1 != generation;
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::yield_now();
+            };
+            drop(making);
+            release.join().unwrap();
+            assert!(unlocked, "the release held the view table while it waited for the entry");
+        });
+        assert!(matches!(take_kept(i, generation), Got::Gone));
+        assert!(e.view.load(Acquire).is_null(), "the released view's place is cleared");
+        assert!(e.kept.lock().unwrap().is_none(), "the released view ends at once, not at the next sweep");
+        assert!(!RANGED.lock().unwrap().as_ref().is_some_and(|r| r.by_id.contains_key(&i)));
+        assert!(weak.upgrade().is_some(), "a list live before the release may still name the view");
+        live.end();
+        assert!(weak.upgrade().is_none(), "the view goes once the last list live before it has ended");
+    }
+
 
     #[test]
     fn batched_mip_index_matches_point_changes_for_sparse_and_reused_handles() {
