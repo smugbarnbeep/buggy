@@ -427,11 +427,33 @@ mod description_tests {
 
     /// Samplers of fields no host sampler takes, made with the debug layer
     /// on: it says nothing of any, and the device stays.
+    ///
+    /// In a process of its own (this test binary again, this test alone):
+    /// D3D12 has one device per adapter in a process, and turning the debug
+    /// layer on after a device was made removes that device. An earlier test
+    /// of the same run that made the layer's device (`crate::host::host()`,
+    /// kept for the process, e.g. `descriptor::host::tests::
+    /// a_sampler_heap_keeps_its_plain_samplers_past_the_titles_slots`) left
+    /// `D3D12CreateDevice` here that device, removed (`0x887A0007`), and
+    /// this test would remove the device the later tests use.
     #[test]
     #[ignore = "requires D3D12 with the debug layer (Graphics Tools)"]
     fn the_host_takes_samplers_of_invalid_fields() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::core::Interface;
+        const ALONE: &str = "LARP_TEST_DEBUG_LAYER_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = concat!(module_path!(), "::the_host_takes_samplers_of_invalid_fields");
+            let name = name.split_once("::").map_or(name, |(_, path)| path);
+            let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+                .args([name, "--exact", "--include-ignored", "--nocapture", "--test-threads=1"])
+                .env(ALONE, "1")
+                .output()
+                .expect("the test's own process");
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            assert!(out.status.success() && said.contains("1 passed"), "in a process of its own: {said}");
+            return;
+        }
         let none = || 0.0;
         let nan = f32::NAN;
         let inf = f32::INFINITY;
