@@ -323,7 +323,13 @@ impl ConvolutionState {
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        self.fft_re[..BLOCK_SIZE].copy_from_slice(&input[..BLOCK_SIZE]);
+        // A NaN or infinity let into the ring would come back out of every
+        // block for the whole length of the impulse (silence, or a burst of
+        // noise until the reverb is set up again): it goes in as silence.
+        // From LarpCity PR 5132 (via VODKA).
+        for (to, &from) in self.fft_re[..BLOCK_SIZE].iter_mut().zip(&input[..BLOCK_SIZE]) {
+            *to = if from.is_finite() { from } else { 0.0 };
+        }
         self.fft_re[BLOCK_SIZE..].fill(0.0);
         self.fft_im.fill(0.0);
 
@@ -936,6 +942,31 @@ mod tests {
                 (sample - expected).abs() < 1e-5,
                 "sample {i}: got {sample}, expected {expected}"
             );
+        }
+    }
+
+    #[test]
+    fn non_finite_input_does_not_poison_the_reverb() {
+        let mut ir = vec![0.0f32; 2 * FFT_SIZE];
+        ir[2 * 4] = 1.0;
+        ir[FFT_SIZE + 2 * 4] = 1.0;
+        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut conv = ConvolutionState::from_desc(&desc).expect("two partitions");
+
+        let mut input = vec![0.0f32; BLOCK_SIZE];
+        input[0] = f32::NAN;
+        input[1] = f32::INFINITY;
+        input[2] = f32::NEG_INFINITY;
+        input[3] = 0.5;
+        let mut output = vec![0.0f32; BLOCK_SIZE];
+        conv.process(&input, &mut output, [1.0, 1.0]);
+        assert!(output.iter().all(|s| s.is_finite()));
+
+        // The following blocks, which read the ring's earlier partitions, too.
+        let silence = vec![0.0f32; BLOCK_SIZE];
+        for _ in 0..3 {
+            conv.process(&silence, &mut output, [1.0, 1.0]);
+            assert!(output.iter().all(|s| s.is_finite()));
         }
     }
 
