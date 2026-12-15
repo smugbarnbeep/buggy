@@ -9,6 +9,9 @@
 //! `larp run` and `translate` stop at their start, with the folders
 //! they looked for, when none is found or it cannot be read ([`open`]):
 //! the programs the layer runs are those with their replacements.
+//! `LARP_SHADER_REPLACE=0` (or `off`) uses no replacement and reads no
+//! folder ([`turned_off`]): every program runs as translated, and one that
+//! does not translate is not drawn, as without a file for it.
 //!
 //! A diagnostics build uses `diagnostics/<hash>.<stage>.dxil` when supplied,
 //! so that only that build counts ray positions on the GPU.
@@ -222,7 +225,20 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+    FOLDER
+        .get_or_init(|| match folder()? {
+            Some(dir) => read(&dir),
+            None => {
+                tracing::info!(
+                    "shader replacements: off (LARP_SHADER_REPLACE=0): every program runs as translated, \
+                     one that does not translate is not drawn"
+                );
+                Ok(HashMap::new())
+            }
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
 }
 
 /// The usable files, read by [`open`] at the start.
@@ -280,22 +296,31 @@ pub(crate) fn identity() -> [u8; 32] {
     })
 }
 
-/// The replacements' folder: `LARP_SHADER_REPLACE` when set, else the
-/// first that exists of `<executable's folder>\shader-replace` and
+/// Whether a value of `LARP_SHADER_REPLACE` turns the replacements off:
+/// `0` or `off` (any case, spaces around it ignored, which cmd's `set` keeps)
+/// as `docs/environment-variables.md` says, not a folder of that name.
+fn turned_off(value: &std::ffi::OsStr) -> bool {
+    value.to_str().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"))
+}
+
+/// The replacements' folder: `LARP_SHADER_REPLACE` when set (`None`: turned
+/// off, [`turned_off`]), else the first that exists of
+/// `<executable's folder>\shader-replace` and
 /// `<executable's folder>\..\..\shader-replace`.
-fn folder() -> Result<PathBuf, String> {
+fn folder() -> Result<Option<PathBuf>, String> {
     if let Some(dir) = std::env::var_os("LARP_SHADER_REPLACE") {
-        return Ok(PathBuf::from(dir));
+        return Ok((!turned_off(&dir)).then(|| PathBuf::from(dir)));
     }
     let exe = std::env::current_exe()
         .map_err(|e| format!("no replacement shaders: the executable's folder is not known ({e})"))?;
     let at = exe.parent().unwrap_or(Path::new("."));
     let looked: Vec<PathBuf> =
         [Some(at), at.parent().and_then(Path::parent)].into_iter().flatten().map(|d| d.join("shader-replace")).collect();
-    looked.iter().find(|d| d.is_dir()).cloned().ok_or_else(|| {
+    looked.iter().find(|d| d.is_dir()).cloned().map(Some).ok_or_else(|| {
         let looked: Vec<String> = looked.iter().map(|d| d.display().to_string()).collect();
         format!(
-            "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another)",
+            "no replacement shaders: none of these folders exists: {} (LARP_SHADER_REPLACE=<folder> names another, \
+             LARP_SHADER_REPLACE=0 runs without them)",
             looked.join(", ")
         )
     })
@@ -981,7 +1006,17 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReplacementHash, key, retired};
+    use super::{ReplacementHash, key, retired, turned_off};
+
+    #[test]
+    fn zero_or_off_turns_the_replacements_off_and_a_folder_does_not() {
+        for off in ["0", "off", "OFF", " 0 ", "Off "] {
+            assert!(turned_off(std::ffi::OsStr::new(off)), "{off:?}");
+        }
+        for folder in ["", "1", "on", "shader-replace", r"C:\Larp\bin\shader-replace", "00", "./0"] {
+            assert!(!turned_off(std::ffi::OsStr::new(folder)), "{folder:?}");
+        }
+    }
 
     #[test]
     fn retired_replacements_match_whole_names_only() {
