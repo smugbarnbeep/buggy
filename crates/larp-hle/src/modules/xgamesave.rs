@@ -657,6 +657,32 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     S_OK
 }
 
+/// The title's blob records have a 32-bit size even on a 64-bit host.
+fn blob_size(bytes: u64) -> Result<u32, HRESULT> {
+    u32::try_from(bytes).map_err(|_| {
+        tracing::warn!(bytes, "game save: blob size out of range");
+        NO_ACCESS
+    })
+}
+
+/// Reads a blob whose length was `expected` when the version was scanned.
+fn read_payload(path: &Path, expected: u64) -> Result<Vec<u8>, HRESULT> {
+    use std::io::Read;
+
+    let size = blob_size(expected)?;
+    let file = std::fs::File::open(path).map_err(|e| io_error(path, &e))?;
+    // A file can change after the scan. Probe one byte past the recorded
+    // length so growth cannot silently produce a truncated save.
+    let mut data = Vec::new();
+    data.try_reserve_exact(size as usize + 1).map_err(|_| NO_ACCESS)?;
+    file.take(expected + 1).read_to_end(&mut data).map_err(|e| io_error(path, &e))?;
+    if data.len() != size as usize {
+        tracing::warn!(path = %path.display(), "game save: blob size changed while reading");
+        return Err(NO_ACCESS);
+    }
+    Ok(data)
+}
+
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let _saves = settled();
@@ -664,11 +690,12 @@ fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
     let names = names.unwrap_or_else(|| version.blobs.clone());
+    let sizes = version.sizes();
     names
         .into_iter()
         .map(|name| {
             let i = version.blobs.iter().position(|b| *b == name).ok_or(BLOB_NOT_FOUND)?;
-            let data = std::fs::read(version.blob(i)).map_err(|e| io_error(&c.dir, &e))?;
+            let data = read_payload(&version.blob(i), sizes[i].1)?;
             Ok((name, data))
         })
         .collect()
@@ -679,9 +706,10 @@ const BLOB: usize = 24;
 
 /// Blobs laid out as the title reads them: the blob array, then each name
 /// (NUL-terminated) and its data, with pointers `base` plus offset.
-fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Vec<u8> {
+fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Result<Vec<u8>, HRESULT> {
     let mut out = vec![0u8; blobs.len() * BLOB];
     for (i, (name, data)) in blobs.iter().enumerate() {
+        let size = blob_size(data.len() as u64)?;
         let name_at = base + out.len();
         out.extend_from_slice(name.as_bytes());
         out.push(0);
@@ -689,10 +717,10 @@ fn layout(blobs: &[(String, Vec<u8>)], base: usize) -> Vec<u8> {
         out.extend_from_slice(data);
         let entry = &mut out[i * BLOB..(i + 1) * BLOB];
         entry[..8].copy_from_slice(&name_at.to_le_bytes());
-        entry[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        entry[8..12].copy_from_slice(&size.to_le_bytes());
         entry[16..].copy_from_slice(&data_at.to_le_bytes());
     }
-    out
+    Ok(out)
 }
 
 /// The names a title passes (`count` strings, or all blobs if null).
@@ -897,10 +925,11 @@ extern "system" fn enumerate_blobs(
         version.map(|v| v.sizes()).unwrap_or_default()
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
+        let Ok(size) = blob_size(size) else { continue };
         let name = cstring(&name);
         let info = BlobInfo {
             name: name.as_ptr(),
-            size: size as u32,
+            size,
         };
         if !callback(&info, context) {
             break;
@@ -926,7 +955,10 @@ extern "system" fn read_blobs(
         Ok(blobs) => blobs,
         Err(hr) => return hr,
     };
-    let bytes = layout(&blobs, out as usize);
+    let bytes = match layout(&blobs, out as usize) {
+        Ok(bytes) => bytes,
+        Err(hr) => return hr,
+    };
     if out.is_null() || size < bytes.len() {
         return BUFFER_TOO_SMALL;
     }
@@ -945,7 +977,7 @@ extern "system" fn read_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let result = match get(container) {
-        Some(c) => read(c, names(blob_names, count)).map(|blobs| layout(&blobs, 0)),
+        Some(c) => read(c, names(blob_names, count)).and_then(|blobs| layout(&blobs, 0)),
         None => Err(E_INVALIDARG),
     };
     xasync::finished_with(block, (&raw const READ).cast(), result)
@@ -1130,6 +1162,48 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn blob_sizes_cannot_wrap_at_four_gib() {
+        let max = u64::from(u32::MAX);
+        assert_eq!(blob_size(0), Ok(0));
+        assert_eq!(blob_size(max), Ok(u32::MAX));
+        for len in [max + 1, max + 2, u64::MAX] {
+            assert_eq!(blob_size(len), Err(NO_ACCESS));
+        }
+    }
+
+    #[test]
+    fn read_requires_the_size_seen_during_the_scan() {
+        let dir = std::env::temp_dir().join(format!("larp-save-payload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("payload");
+        std::fs::write(&path, b"abc").unwrap();
+        assert_eq!(read_payload(&path, 3).unwrap(), b"abc");
+        assert_eq!(read_payload(&path, 2), Err(NO_ACCESS));
+        assert_eq!(read_payload(&path, 4), Err(NO_ACCESS));
+        assert_eq!(read_payload(&dir.join("missing"), 3), Err(NO_ACCESS));
+        std::fs::write(&path, b"").unwrap();
+        assert_eq!(read_payload(&path, 0).unwrap(), b"");
+        assert_eq!(read_payload(&path, 1 << 32), Err(NO_ACCESS));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layout_keeps_relative_and_absolute_pointers() {
+        let blobs = [("a".to_owned(), vec![1, 2, 3]), ("b".to_owned(), vec![])];
+        for base in [0usize, 0x1000] {
+            let bytes = layout(&blobs, base).unwrap();
+            assert_eq!(&bytes[48..], b"a\0\x01\x02\x03b\0");
+            for (i, name, len, data) in [(0, 48, 3u32, 50), (1, 53, 0, 55)] {
+                let record = &bytes[i * BLOB..][..BLOB];
+                assert_eq!(record[..8], (base + name).to_le_bytes());
+                assert_eq!(record[8..12], len.to_le_bytes());
+                assert_eq!(record[16..], (base + data).to_le_bytes());
+            }
+        }
+    }
 
     /// One test: the turns are the process's.
     #[test]
