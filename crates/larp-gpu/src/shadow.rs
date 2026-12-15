@@ -2430,6 +2430,11 @@ impl Shadow {
         self.owned
     }
 
+    /// Whether it is a buffer object's copy and a write lock on that is open.
+    pub(crate) fn object_open(&self) -> bool {
+        self.uploaded.as_ref().is_some_and(|object| object.lock_open())
+    }
+
     pub(crate) fn has_uploaded(&self) -> bool {
         self.uploaded.is_some()
     }

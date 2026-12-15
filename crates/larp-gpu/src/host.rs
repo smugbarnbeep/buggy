@@ -4195,6 +4195,9 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// As `copies_held`, all the copies of a snapshot of them at once
+    /// ([`HostList::hold_spans`]).
+    spans_held: Vec<HeldSpans>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -4250,11 +4253,13 @@ struct Deferred {
     ends_at_write: bool,
 }
 
+/// Host copies, each with the range of it that is read.
+pub(crate) type HeldSpans = std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64)]>;
+
 /// Batched handle for deferring multiple buffer refreshes / owned holds under one
 /// [`HostList::deferred`] lock acquisition.
 pub(crate) struct DeferredRefreshBatch<'a> {
     deferred: &'a mut Deferred,
-    held_lately: &'a [std::sync::atomic::AtomicUsize; HELD_LATELY],
 }
 
 impl DeferredRefreshBatch<'_> {
@@ -4266,31 +4271,6 @@ impl DeferredRefreshBatch<'_> {
         if self.deferred.refreshed.insert(key) {
             self.deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
         }
-    }
-
-    #[inline]
-    pub(crate) fn hold_plain(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
-        let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        let lately = &self.held_lately[held_lately_slot(copy)];
-        if lately.load(Ordering::Relaxed) == copy {
-            #[cfg(feature = "diagnostics")]
-            crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
-            return;
-        }
-        let first = match self.deferred.copies_held.entry(copy) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(shadow.clone());
-                true
-            }
-            std::collections::hash_map::Entry::Occupied(_) => false,
-        };
-        lately.store(copy, Ordering::Relaxed);
-        #[cfg(feature = "diagnostics")]
-        {
-            use crate::descriptor::host::drawstat;
-            drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
-        }
-        let _ = first;
     }
 }
 
@@ -4317,6 +4297,7 @@ impl Deferred {
             kept,
             kept_ids,
             copies_held,
+            spans_held,
             held,
             refreshed,
             textures,
@@ -4344,6 +4325,7 @@ impl Deferred {
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
+        spans_held.clear();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -5023,6 +5005,9 @@ impl Touch {
                 }
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
+                }
+                for spans in &deferred.spans_held {
+                    t.held.extend(spans.iter().filter(|s| s.0.only_held()).map(|s| Arc::as_ptr(&s.0) as usize));
                 }
             }
             if list.has_dirty(DIRTY_CARD_DECLARED) {
@@ -12770,6 +12755,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.spans_held.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -13008,7 +12994,7 @@ impl HostList {
     /// Runs `f` with a [`DeferredRefreshBatch`] holding `self`'s deferred lock once.
     pub(crate) fn defer_refresh_batch(&self, f: impl FnOnce(&mut DeferredRefreshBatch<'_>)) {
         let mut deferred = self.deferred();
-        let mut batch = DeferredRefreshBatch { deferred: &mut deferred, held_lately: &self.held_lately };
+        let mut batch = DeferredRefreshBatch { deferred: &mut deferred };
         f(&mut batch);
     }
 
@@ -13493,6 +13479,14 @@ impl HostList {
             drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
         }
         first
+    }
+
+    /// Holds every copy of `spans` until the list is reset, as [`Self::hold_copy`]
+    /// does one.
+    pub(crate) fn hold_spans(&self, spans: HeldSpans) {
+        if !spans.is_empty() {
+            self.deferred().spans_held.push(spans);
+        }
     }
 
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
@@ -15400,6 +15394,7 @@ impl Host {
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
+        crate::draw::look_ahead();
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let Some(format) = swap_format(desc.Format) else {
