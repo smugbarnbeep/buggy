@@ -46,6 +46,8 @@
 // Not established: how often the console's cap of 0xfffe node tests is reached for this pass's rays (it would
 // show as rays counted there and not here).
 
+#include "ray_tmin.hlsli"
+
 static bool _3734;
 static uint _3772;
 static int _3866;
@@ -336,15 +338,17 @@ void comp_main()
             // t min v26 (the record's +104 low half), t max v25 (_638); origin v24, v23, v22; direction v37, v36, v35.
             float2 _686 = spvUnpackHalf2x16(_325 & 65535u);
             float _687 = _686.x;
+            // ray_tmin.hlsli (LarpCity PR 4871): a negative t min (from the title's data) is undefined in TraceRayInline; it is clamped to +0, as the translator does since amd-4.7.4.
+            float _687c = RQ_TMIN(_687);
             float3 site1_origin = float3(asfloat(_292), asfloat(_616), asfloat(_615));
             float3 site1_direction = float3(asfloat(_607), asfloat(_614), asfloat(_581));
             float site1_tmax = asfloat(_638);
             bool site1_hit = false;
             float site1_t = 0.0f;
             bool site1_front = false;
-            if ((_687 <= site1_tmax) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
+            if ((_687c <= site1_tmax) && !any(isnan(site1_origin)) && !any(isnan(site1_direction)))
             {
-                RayDesc site1_ray = {site1_origin, _687, site1_direction, site1_tmax};
+                RayDesc site1_ray = {site1_origin, _687c, site1_direction, site1_tmax};
                 RayQuery<RAY_FLAG_CULL_NON_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> site1_q;
                 site1_q.TraceRayInline(scene0, 128u, 213u, site1_ray);
                 while (site1_q.Proceed())

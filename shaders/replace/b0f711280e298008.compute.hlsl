@@ -75,6 +75,8 @@
 // Not established: the meaning of v33 (which lanes cull non-opaque triangles) and of the light-record tests before
 // site 3; how often the console's cap is reached for these rays.
 
+#include "ray_tmin.hlsli"
+
 static uint _743;
 static bool _16628;
 
@@ -1573,7 +1575,7 @@ void comp_main()
                         // (_2205, _2200, _2210).
                         float3 site1_origin = float3(_485, _483, _487);
                         float3 site1_direction = float3(_2205, _2200, _2210);
-                        float site1_tmin = _2712;
+                        float site1_tmin = RQ_TMIN(_2712); // ray_tmin.hlsli (LarpCity PR 4871): a negative t min (from the title's data) is undefined in TraceRayInline; it is clamped to +0, as the translator does since amd-4.7.4.
                         float site1_tmax = _2730;
                         bool site1_hit = false;
                         uint site1_contribution = 0u;
@@ -1701,7 +1703,7 @@ void comp_main()
                                 // (_2205, _2200, _2210).
                                 float3 site2_origin = float3(_485, _483, _487);
                                 float3 site2_direction = float3(_2205, _2200, _2210);
-                                float site2_tmin = _2772;
+                                float site2_tmin = RQ_TMIN(_2772); // ray_tmin.hlsli (LarpCity PR 4871): a negative t min (from the title's data) is undefined in TraceRayInline; it is clamped to +0, as the translator does since amd-4.7.4.
                                 float site2_tmax = _2773;
                                 bool site2_hit = false;
                                 uint site2_contribution = 0u;
@@ -2170,7 +2172,7 @@ void comp_main()
                                     // (_8974, _8969, _8979).
                                     float3 site3_origin = float3(_485, _483, _487);
                                     float3 site3_direction = float3(_8974, _8969, _8979);
-                                    float site3_tmin = _2712;
+                                    float site3_tmin = RQ_TMIN(_2712); // ray_tmin.hlsli (LarpCity PR 4871): a negative t min (from the title's data) is undefined in TraceRayInline; it is clamped to +0, as the translator does since amd-4.7.4.
                                     float site3_tmax = _9430;
                                     bool site3_hit = false;
                                     uint site3_contribution = 0u;
@@ -2266,7 +2268,7 @@ void comp_main()
                                             // (_8974, _8969, _8979).
                                             float3 site4_origin = float3(_485, _483, _487);
                                             float3 site4_direction = float3(_8974, _8969, _8979);
-                                            float site4_tmin = _9435;
+                                            float site4_tmin = RQ_TMIN(_9435); // ray_tmin.hlsli (LarpCity PR 4871): a negative t min (from the title's data) is undefined in TraceRayInline; it is clamped to +0, as the translator does since amd-4.7.4.
                                             float site4_tmax = _9436;
                                             bool site4_hit = false;
                                             uint site4_contribution = 0u;

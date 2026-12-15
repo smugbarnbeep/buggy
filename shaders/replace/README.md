@@ -226,6 +226,14 @@ and bottom level the dispatch is bound to were built.
 A container that reads them but whose `.views` does not declare `positions` is refused at its program's first
 use: it binds `u254`, which the host does not declare.
 
+### A t min from the title's data
+
+D3D12 leaves a negative t min undefined in `TraceRayInline`. A replacement whose t min is not a constant of at least 0
+(nor clamped already) includes `ray_tmin.hlsli` and passes it through `RQ_TMIN(t)`: a t min below +0 (and -0)
+becomes +0, and NaN is kept. That is what the translator does since amd-4.7.4 (`clamp_tmin`), so a replacement
+traces the same interval as the translation it stands in for (LarpCity PR 4871; the translator's side, LarpCity
+PR 3586).
+
 ## A program that does not translate
 
 `<hash>.<stage>.interface` beside the source (copied by the build) is used only when the program does not

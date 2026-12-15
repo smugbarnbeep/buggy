@@ -65,6 +65,8 @@
 // The committed pointer only: `v_and_b32 4, vP` and `!= 0` into 0 none / 1 triangle / 2 other, tested against 0
 // (site 1's also `v_cmpx_eq_u32 0, v14` at 0x121c). No instance, t, barycentric or field read.
 
+#include "ray_tmin.hlsli"
+
 static uint _1431;
 
 ByteAddressBuffer table_lists : register(t252, space1);
@@ -407,7 +409,8 @@ void comp_main()
                 uint _1131 = min(_1130, 999999u);
                 uint _1140 = asuint(asfloat(view_shifts.Load<uint>((min((min(_1130, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
                 precise float _1141 = 0.00999999977648258209228515625f * _879;
-                float _1144 = (_879 == 0.0f) ? 0.0f : _1141;
+                // ray_tmin.hlsli (LarpCity PR 4871): a negative t min (from the title's data) is undefined in TraceRayInline; it is clamped to +0, as the translator does since amd-4.7.4.
+                float _1144 = RQ_TMIN(_1141); // (as LarpCity PR 4871: _1141 is 0.01 _879, so _879 == 0 gives +0 here too)
                 float _1145 = float(_113.x);
                 uint _1146 = 272u + _1140;
                 uint _1155 = 276u + _1140;

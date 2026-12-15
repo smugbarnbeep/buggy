@@ -26,6 +26,8 @@
 //   stack are not declared.
 // The rest is the translation as it came: every name is a number of the decompile.
 
+#include "ray_tmin.hlsli"
+
 static bool _16615;
 static uint _16702;
 
@@ -779,7 +781,7 @@ void comp_main()
                             // t min v20 (0x2358), t max v21 = 4096 - v20 (0x191C, 0x2360). Mask, culling, accept-first and
                             // opacity as site 1. Outputs at X: v25 (triangle) committed ? 1 : 0; v21 the committed t,
                             // else its value at E.
-                            float rq_tmin = _1101;
+                            float rq_tmin = RQ_TMIN(_1101); // ray_tmin.hlsli (LarpCity PR 4871): a negative t min (from the title's data) is undefined in TraceRayInline; it is clamped to +0, as the translator does since amd-4.7.4.
                             precise float rq_tmax = asfloat(_4549);
                             float3 rq_origin = float3(_1090, _1100, _1098);
                             float3 rq_direction = float3(_932, _927, _939);
@@ -1361,7 +1363,7 @@ void comp_main()
                                             // of structure view 1. The ray: site 3's origin and direction, t min v21 (0x4768), t max
                                             // v22 = 4096 - v21 (0x3D28, 0x4770). Outputs at X: v26 (triangle) committed ? 1 : 0; v22 the
                                             // committed t, else its value at E.
-                                            float rq_tmin = _8294;
+                                            float rq_tmin = RQ_TMIN(_8294); // ray_tmin.hlsli (LarpCity PR 4871): a negative t min (from the title's data) is undefined in TraceRayInline; it is clamped to +0, as the translator does since amd-4.7.4.
                                             precise float rq_tmax = asfloat(_11690);
                                             float3 rq_origin = float3(_8293, _8291, _8289);
                                             float3 rq_direction = float3(_932, _927, _939);
