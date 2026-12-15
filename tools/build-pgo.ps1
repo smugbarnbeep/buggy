@@ -29,12 +29,13 @@ if (-not $LlvmProfdata) {
 }
 
 # Each build has its own target folder: neither evicts the plain release build.
-function Invoke-Build([string] $TargetDir, [string] $RustFlags) {
+# The flags go to cargo one by one (RUSTFLAGS would split a path at its spaces).
+function Invoke-Build([string] $TargetDir, [string[]] $RustFlags) {
     $saved = @{ T = $env:CARGO_TARGET_DIR; F = $env:CARGO_ENCODED_RUSTFLAGS; R = $env:RUSTFLAGS }
     try {
         $env:CARGO_TARGET_DIR = $TargetDir
-        $env:CARGO_ENCODED_RUSTFLAGS = $null
-        $env:RUSTFLAGS = $RustFlags.Trim()
+        $env:CARGO_ENCODED_RUSTFLAGS = $RustFlags -join [char]0x1f
+        $env:RUSTFLAGS = $null
         Push-Location $root
         & cargo build --release -p larp
         if ($LASTEXITCODE) { throw "cargo build failed ($LASTEXITCODE)" }
@@ -46,11 +47,12 @@ function Invoke-Build([string] $TargetDir, [string] $RustFlags) {
 
 $genTarget = Join-Path $root 'target-pgo-gen'
 $useTarget = Join-Path $root 'target-pgo'
+$extra = @($ExtraRustFlags -split '\s+' | Where-Object { $_ })
 New-Item -ItemType Directory -Force $ProfileDir | Out-Null
 
 if (-not $SkipInstrumented) {
     Get-ChildItem -LiteralPath $ProfileDir -Filter '*.profraw' | Remove-Item
-    Invoke-Build $genTarget "$ExtraRustFlags -C profile-generate=$ProfileDir --cfg larp_pgo"
+    Invoke-Build $genTarget ($extra + @('-C', "profile-generate=$ProfileDir", '--cfg', 'larp_pgo'))
 }
 $genExe = Join-Path $genTarget 'release\larp.exe'
 
@@ -70,6 +72,6 @@ if (-not $raw) { throw "No larp-*.profraw in ${ProfileDir}: was LLVM_PROFILE_FIL
 & $LlvmProfdata merge -o $merged ($raw.FullName)
 if ($LASTEXITCODE) { throw "llvm-profdata merge failed ($LASTEXITCODE)" }
 
-Invoke-Build $useTarget "$ExtraRustFlags -C profile-use=$merged"
+Invoke-Build $useTarget ($extra + @('-C', "profile-use=$merged"))
 Write-Host ''
 Write-Host "Done: $(Join-Path $useTarget 'release\larp.exe')"
