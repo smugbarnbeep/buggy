@@ -16,6 +16,12 @@
 //! (native D3D12 refuses a container without one outside developer mode);
 //! `-Qstrip_reflect` drops the reflection part, which no runtime reads.
 //!
+//! A source that includes `ray_guard.hlsli` is compiled a second time with
+//! `-DLARP_RQ_GUARDS=1`, into `rq-guards/` beside the others: its ray
+//! queries leave out a ray with an infinite component or a zero direction,
+//! which the layer takes with the switch `LARP_RQ_GUARDS=1` (`larp-gpu`
+//! `shader_replace`).
+//!
 //! The script runs again when anything under `shaders/` changes, and when
 //! the output folder does: a compiled file taken out of it (to see a fault
 //! go with a replacement) is put back by the next build. A build that
@@ -123,11 +129,11 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, position_counts: bool) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, define: Option<&str>) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
-    if position_counts {
-        command.arg("-DLARP_RT_POSITION_COUNTERS=1");
+    if let Some(define) = define {
+        command.arg(format!("-D{define}"));
     }
     let run = command
         .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
@@ -158,6 +164,8 @@ fn replacements() {
     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
     let diagnostics = out.join("diagnostics");
     std::fs::create_dir_all(&diagnostics).unwrap_or_else(|e| panic!("{}: {e}", diagnostics.display()));
+    let rq_guards = out.join("rq-guards");
+    std::fs::create_dir_all(&rq_guards).unwrap_or_else(|e| panic!("{}: {e}", rq_guards.display()));
     let mut include = None;
     newest_include(&shaders, &mut include);
     let mut compiler: Option<PathBuf> = None;
@@ -185,16 +193,16 @@ fn replacements() {
             }
             continue;
         }
-        let mut build = |dir: &Path, position_counts| {
+        let mut build = |dir: &Path, define: Option<&str>, failed: &mut Vec<String>| {
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 return;
             }
-            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, position_counts) {
+            if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, define) {
                 failed.push(e);
             }
         };
-        build(&out, false);
+        build(&out, None, &mut failed);
         // Keep both forms in the distribution. A normal and a diagnostics
         // player can then share one replacement folder, in either build order.
         if std::fs::read_to_string(path.with_extension("views"))
@@ -203,11 +211,23 @@ fn replacements() {
                 fields.split_whitespace().last() == Some("positions")
             }))
         {
-            build(&diagnostics, true);
+            build(&diagnostics, Some("LARP_RT_POSITION_COUNTERS=1"), &mut failed);
         } else {
             // An incremental build can lose its positions declaration. Remove
             // the old variant before a diagnostics player can select it.
             let stale = diagnostics.join(format!("{name}.dxil"));
+            if let Err(e) = std::fs::remove_file(&stale)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                failed.push(format!("{}: {e}", stale.display()));
+            }
+        }
+        // The variant with the rays' guards (`ray_guard.hlsli`), for a source that includes it; an
+        // old one of a source that no longer does is removed, as above.
+        if std::fs::read_to_string(path).is_ok_and(|text| text.contains("\"ray_guard.hlsli\"")) {
+            build(&rq_guards, Some("LARP_RQ_GUARDS=1"), &mut failed);
+        } else {
+            let stale = rq_guards.join(format!("{name}.dxil"));
             if let Err(e) = std::fs::remove_file(&stale)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
