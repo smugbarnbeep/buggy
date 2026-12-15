@@ -665,7 +665,6 @@ fn live_classes(
     let slots = [abc.qname(b"", b"larpLook0"), abc.qname(b"", b"larpLook1"), abc.qname(b"", b"larpLook2")];
     let frame = abc.qname(b"", b"larpFrame");
     let add_child = abc.qname(b"", b"addChild");
-    let remove_children = abc.qname(b"", b"removeChildren");
     let add_listener = abc.qname(b"", b"addEventListener");
     let enter_frame = abc.string(b"enterFrame");
     let domain = abc.qname(b"flash.system", b"ApplicationDomain");
@@ -683,6 +682,7 @@ fn live_classes(
         // pictures. Keep those pictures as a fallback for consumers that
         // do not execute AS3, but replace them before adding live children.
         // Without aliases (`LARP_PROMPTS_LIVE` off) the code is as before.
+        let remove_children = abc.qname(b"", b"removeChildren");
         code = code.getlocal(0).callpropvoid(remove_children, 0);
     }
     for (index, &slot) in slots.iter().enumerate() {
