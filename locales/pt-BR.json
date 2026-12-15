@@ -392,6 +392,7 @@
         "menu.when.reset": "agora(reinicia)",
         "menu.when.start": "próx. início",
         "overlay.compiling_pipelines": "Compilando pipelines",
+        "overlay.credit": "Tradução by Hitmau",
         "overlay.loading_pipelines": "Carregando cache de pipelines",
         "overlay.pipelines_hint.cache": "Do cache: rápido, nada é compilado.",
         "overlay.pipelines_hint.compile": "Compilado uma vez; depois de uma atualização, 15+ minutos.",
