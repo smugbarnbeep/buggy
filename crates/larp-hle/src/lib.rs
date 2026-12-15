@@ -34,6 +34,7 @@ pub mod joinwake;
 pub mod modules;
 pub mod mousehook;
 pub mod natives;
+pub mod pauseprobe;
 pub mod inputnames;
 pub mod population;
 mod registry;

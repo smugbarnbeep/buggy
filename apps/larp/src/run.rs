@@ -258,6 +258,10 @@ options: {}
     // Sleeping workers woken for queued jobs when the main thread waits (`LARP_JOIN_WAKE`).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::joinwake::install(&hash, image.base()) };
+    // The pager's question whether the title is on the map or a menu, to lend past a lowered stream
+    // budget there (larp-amd issue 376); for build 1.0.2.1, with or without a mouse hook.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::pauseprobe::install(&hash, image.base()) };
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };

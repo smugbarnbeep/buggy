@@ -100,7 +100,7 @@ fn now_us() -> u64 {
     START.elapsed().as_micros() as u64 + 1
 }
 
-fn ptr_ok(at: u64) -> bool {
+pub(crate) fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
 
@@ -250,7 +250,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
 
 /// Whether the HUD component `hash` is shown, from the HUD manager's sorted
 /// table (`count` entries at `entries`).
-unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
+pub(crate) unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
     let (mut lo, mut hi) = (0usize, count);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -289,7 +289,7 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
 }
 
 /// The HUD table, when it is there: `(entries, count)`.
-unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
+pub(crate) unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
     // SAFETY: `base + UI_HUD_MGR` lies in the known build's `.data`; the
     // manager is checked before it is read through.
     unsafe {
