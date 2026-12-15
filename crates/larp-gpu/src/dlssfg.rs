@@ -569,6 +569,8 @@ static FAILED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
+/// Presents of the title after a stall or hitch ([`crate::fgcadence`]).
+static UNSTEADY: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -1074,6 +1076,9 @@ struct Presenting {
     anew: bool,
     /// The time between the title's last two presents.
     step: Duration,
+    /// The title's present cadence, which sets `interval` with
+    /// `LARP_FG_STALL_GUARD` ([`crate::fgcadence`]).
+    cadence: crate::fgcadence::Cadence,
     failures: u32,
     /// The player's car's marks for FSR frame generation ([`crate::fgcar`]).
     car: Option<crate::fgcar::mask::Mask>,
@@ -1126,9 +1131,16 @@ impl Presenting {
             earlier: None,
             anew: true,
             step: Duration::from_micros(33_333),
+            cadence: crate::fgcadence::Cadence::default(),
             failures: 0,
             car: None,
         })
+    }
+
+    /// The cadence is learned again from the title's next presents
+    /// (`LARP_FG_STALL_GUARD`; without it the cadence is not used).
+    fn learn_cadence_again(&mut self) {
+        self.cadence = crate::fgcadence::Cadence::default();
     }
 
     /// Records with `record` into a list of ours whose last run has
@@ -1658,6 +1670,7 @@ fn switch(
             p.anew = true;
             p.earlier = None;
             p.failures = 0;
+            p.learn_cadence_again();
         }
         None => {
             // Of frames before it was on, and maybe of one long before.
@@ -1803,12 +1816,20 @@ fn queue_shown(
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
+    // With `LARP_FG_STALL_GUARD`, where the layer paces (not under AMD's swap
+    // chain): a stall or a hitch is not generated to ([`crate::fgcadence`]).
+    let guarded = crate::fgcadence::guard() && !(generator == Generator::Fsr && crate::fsrfg::proxy());
+    let mut steady = true;
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
-        let step = p.step.clamp(Duration::from_millis(4), Duration::from_millis(100));
-        p.interval = (p.interval + step) / 2;
+        if guarded {
+            match p.cadence.observe(p.step) {
+                Some(interval) => p.interval = interval,
+                None => steady = false,
+            }
+        } else {
+            p.interval = crate::fgcadence::mean_pace(p.interval, p.step);
+        }
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
@@ -1822,6 +1843,18 @@ fn queue_shown(
     };
     if plain {
         return aside(p, &STEPPED_ASIDE);
+    }
+    if !steady {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                step_ms = p.step.as_secs_f64() * 1000.0,
+                paced_ms = p.interval.as_secs_f64() * 1000.0,
+                "frame generation: a stall or hitch in the title's presents; such frames are presented as they are \
+                 and the generation starts anew after (LARP_FG_STALL_GUARD; said once; counted)"
+            );
+        }
+        return aside(p, &UNSTEADY);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
@@ -1893,7 +1926,7 @@ fn queue_shown(
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
-    let frame_ms = p.step.as_secs_f32() * 1000.0;
+    let frame_ms = if guarded { crate::fgcadence::clamp_step(p.step) } else { p.step }.as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
@@ -2134,6 +2167,7 @@ pub(crate) fn before_resize() {
     p.drop_waiting();
     p.anew = true;
     p.earlier = None;
+    p.learn_cadence_again();
     p.wait();
 }
 
@@ -2279,7 +2313,8 @@ pub(crate) fn line() {
         let presented = take(&PRESENTED);
         let generated: u64 = GENERATED.iter().map(take).sum();
         let (dropped, late) = (take(&DROPPED), take(&LATE));
-        let aside = take(&NO_INPUTS) + take(&NO_CAMERA) + take(&STEPPED_ASIDE) + FAILED.iter().map(take).sum::<u64>();
+        let unsteady = take(&UNSTEADY);
+        let aside = take(&NO_INPUTS) + take(&NO_CAMERA) + take(&STEPPED_ASIDE) + unsteady + FAILED.iter().map(take).sum::<u64>();
         let waits: [u64; 4] = std::array::from_fn(|i| take(&WAITS_US[i]));
         let stamped: [[u64; 3]; 2] = std::array::from_fn(|k| std::array::from_fn(|i| take(&STAMPED[k][i])));
         if generated_each() == 0 && title == 0 {
@@ -2313,6 +2348,12 @@ pub(crate) fn line() {
             stamped[1][2] as f64 / 1000.0,
             stamped[1][0],
         );
+        if unsteady != 0 {
+            tracing::info!(
+                "frame generation: {unsteady} of the title's frames presented as they are for a stall or hitch \
+                 (LARP_FG_STALL_GUARD) in these {seconds:.0} s"
+            );
+        }
     }
 }
 
@@ -2332,7 +2373,8 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  frame generation {}: per second {:.1} frames generated by DLSS and {:.1} by FSR, {:.1} presented by \
          it, {:.1} of the title's frames; per frame of the title {:.2} input copies, {:.2} presented as they are \
-         for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
+         for no submitted dispatch, {:.2} for no camera, {:.2} for a stall or hitch, {:.2} read back at once, \
+         {:.2} failed with DLSS and \
          {:.2} with FSR (generation, feature or list), {:.2} resets, {:.2} of its own pictures shown late (the \
          next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted; since the \
          start {} DLSS features and {} FSR contexts made, {} input copy pairs",
@@ -2347,6 +2389,7 @@ pub(crate) fn report(frames: f64) {
         take(&COPIED) / frames,
         take(&NO_INPUTS) / frames,
         take(&NO_CAMERA) / frames,
+        take(&UNSTEADY) / frames,
         take(&STEPPED_ASIDE) / frames,
         take(&FAILED[dlss]) / frames,
         take(&FAILED[fsr]) / frames,
