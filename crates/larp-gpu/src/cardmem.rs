@@ -569,6 +569,18 @@ fn upscaler_on() -> bool {
     crate::rr::ready() || crate::dlssfg::generated_each() > 0
 }
 
+/// Start checking for stranded texture memory once sampled use passes the
+/// copy placement cap, or sooner if the card is within 256 MiB of its target.
+/// A copy can still spill earlier because [`may_place`] also counts the
+/// request and placements since the sample. Adapted from Arkenoz's VODKA #1008.
+pub(crate) fn compaction_threshold(f: Figures) -> u64 {
+    compaction_threshold_for(f, upscaler_on())
+}
+
+pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
+    f.target().saturating_sub(256 << 20).min(placement_cap(f.budget, upscaler))
+}
+
 fn placement_room() -> u64 {
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
@@ -753,6 +765,23 @@ mod tests {
         // (LarpCity PR #5691: the margin is a thirty-second now.)
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 32);
+    }
+
+    #[test]
+    fn compaction_threshold_aligns_with_placement_cap() {
+        let card = |budget| Figures { budget, system: budget, used: 0 };
+        let f = card(EIGHT_GB_BUDGET);
+        let plain = compaction_threshold_for(f, false);
+        assert_eq!(plain, placement_cap(f.budget, false));
+        assert!(plain < f.target() - (256 << 20));
+        assert_eq!(compaction_threshold_for(f, true), plain - UPSCALER_ROOM);
+        for budget in [SHARE_UNDER, 16 * GIB] {
+            assert_eq!(compaction_threshold_for(card(budget), true), placement_cap(budget, false));
+        }
+        // On a small budget the existing target margin can be tighter.
+        let tiny = card(2 * GIB);
+        assert_eq!(compaction_threshold_for(tiny, false), tiny.target() - (256 << 20));
+        assert_eq!(compaction_threshold_for(card(256 << 20), false), 0);
     }
 
     // LarpCity PR #5691: the streaming pressure.
