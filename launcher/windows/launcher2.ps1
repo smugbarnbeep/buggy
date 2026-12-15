@@ -219,6 +219,11 @@ try {
     }
 } catch { }
 $memoryShort = $pageFixed -and $commitGb -gt 0 -and $commitGb -lt 56
+# A page file Windows sizes itself still cannot grow past the free room of its drive: with the system drive
+# nearly full the limit stays low too, and the game's allocations fail a few seconds into the world ("the
+# paging file is too small", os error 1455; seen at 38 GB on a 32 GB PC whose C: had 7 GB free). The game
+# commits about 40 GB with everything else that runs.
+$memoryLow = -not $memoryShort -and $commitGb -gt 0 -and $commitGb -lt 48
 $vendor = if ($gpu -match 'NVIDIA|GeForce|RTX|GTX') { 'nvidia' } elseif ($gpu -match 'AMD|Radeon') { 'amd' } elseif ($gpu -match 'Intel|Arc') { 'intel' } else { 'other' }
 function For-Card($r) { -not $r.soon -and (-not $r.card -or $r.card -eq $vendor) -and ($r.src -ne 'launcher' -or $launchKnows) }
 
@@ -844,6 +849,59 @@ $timer.Add_Tick({
         Queue-Render
     }
 })
+# --- picture presets: several options set at once, from the benchmark runs of docs/perf (RX 6700 XT, 1080p) ---
+# FSR 3.1 in place of FSR 4 on AMD cards: FSR 4 costs some 2 ms a frame on a card without its hardware (29.1
+# against 27.8 fps on balanced). The internal size then matters again: native 26.2, quality 27.5, balanced 29.1.
+# Thin lines far away (wires, fences) stay whole only with more pixels rendered, so Smooth lines renders native
+# and lets FSR do the anti-aliasing alone. The game's own TAA stays on under the upscaler in all of them.
+$presets = [ordered]@{
+    performance = @{ mode = 'balanced'; sharpen = '0.2'; fsr = '3.1'; aniso = '8' }
+    balanced    = @{ mode = 'quality'; sharpen = 'off'; fsr = '3.1'; aniso = '16' }
+    quality     = @{ mode = 'quality'; sharpen = 'off'; fsr = ''; aniso = '16' }
+    smooth      = @{ mode = 'native'; sharpen = 'off'; fsr = '3.1'; aniso = '16' }
+}
+# the launcher's advanced switches with NAME set to v, or taken out when v is empty; other switches are kept
+function Set-Switch([string]$all, [string]$name, [string]$v) {
+    $parts = @(($all -split ';') | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne 'none' -and $_ -notmatch "^(?i)(LARP_)?$name\s*=" })
+    if ($v) { $parts += "$name=$v" }
+    if ($parts.Count) { $parts -join ';' } else { 'none' }
+}
+function Get-Switch([string]$all, [string]$name) {
+    foreach ($p in ($all -split ';')) { if ($p -match "^\s*(?i)(LARP_)?$name\s*=\s*(.*?)\s*$") { return $Matches[2] } }
+    ''
+}
+function Preset-Wants([string]$name) {
+    $p = $presets[$name]; $w = [ordered]@{}
+    $w['settings:upscaler'] = $(if ($vendor -eq 'amd') { 'fsr' } elseif ($vendor -eq 'nvidia') { 'dlss' } else { 'default' })
+    $w['settings:upscaler_mode'] = $p.mode
+    $w['settings:upscaler_sharpening'] = $p.sharpen
+    $w['options:game_taa'] = 'keep'
+    if ($values.ContainsKey('launcher:advanced')) {
+        $adv = [string]$values['launcher:advanced']
+        if ($vendor -eq 'amd') { $adv = Set-Switch $adv 'FSR_VERSION' $p.fsr }
+        $w['launcher:advanced'] = Set-Switch $adv 'ANISOTROPY' $p.aniso
+    }
+    $w
+}
+# the preset the options match now, or '' when they were set by hand
+function Preset-Now {
+    foreach ($name in $presets.Keys) {
+        $w = Preset-Wants $name; $same = $true
+        foreach ($id in $w.Keys) {
+            if ($id -eq 'launcher:advanced') {
+                $adv = [string]$values[$id]
+                if ((Get-Switch $adv 'ANISOTROPY') -ne $presets[$name].aniso -or ($vendor -eq 'amd' -and (Get-Switch $adv 'FSR_VERSION') -ne $presets[$name].fsr)) { $same = $false }
+            } elseif ($values.ContainsKey($id) -and (Real $id) -ne $w[$id]) { $same = $false }
+        }
+        if ($same) { return $name }
+    }
+    ''
+}
+function Take-Preset([string]$name) {
+    $w = Preset-Wants $name
+    foreach ($id in $w.Keys) { if ($values.ContainsKey($id)) { $values[$id] = $w[$id] } }
+    Update-Status; Queue-Render
+}
 function Show-Play {
     $c = $ui.Content
     $found = Game-Found
@@ -886,6 +944,12 @@ function Show-Play {
         $h = Text 'The game needs about 25 GB beside everything else that runs. When Windows runs out, the game crashes after some minutes or loads its textures late. Let Windows size the page file: in the window the button opens, Advanced, Virtual memory, Change, tick "Automatically manage paging file size for all drives", then restart Windows.' 13 $muted
         $h.Margin = '0,6,0,0'; $h.MaxWidth = 600; $h.HorizontalAlignment = 'Left'; [void]$ms.Children.Add($h)
         [void]$c.Children.Add((Info-Row 'Windows memory' $ms (Btn 'Open the setting' $null { try { Start-Process 'SystemPropertiesPerformance.exe' } catch { } })))
+    } elseif ($memoryLow) {
+        $ms = New-Object Windows.Controls.StackPanel
+        [void]$ms.Children.Add((Text "RAM plus page file: $commitGb GB. The game needs about 40 GB with everything else that runs." 14 (Brush '#E0A040')))
+        $h = Text 'Windows sizes the page file, but its drive has little room left, so the limit stays low and the game can crash a few seconds into the world. Add a page file on another drive (Maintenance, Windows memory), or close programs that hold memory.' 13 $muted
+        $h.Margin = '0,6,0,0'; $h.MaxWidth = 600; $h.HorizontalAlignment = 'Left'; [void]$ms.Children.Add($h)
+        [void]$c.Children.Add((Info-Row 'Windows memory' $ms (Btn 'Add a page file' $null { Run-Tool 'pagefile' })))
     }
     $gs = New-Object Windows.Controls.StackPanel
     [void]$gs.Children.Add((Text $(if ($found) { 'Found' } else { 'Not chosen yet: pick the folder with game_scarlett_master.exe' })))
@@ -903,6 +967,21 @@ function Show-Play {
     $h = Text 'Which console larp acts as. Series X: best picture, cards with 12 GB or more. Series S: lower detail, cards with 8 to 10 GB.' 13 $muted
     $h.Margin = '0,8,0,0'; $h.MaxWidth = 600; $h.HorizontalAlignment = 'Left'; [void]$cw.Children.Add($h)
     [void]$c.Children.Add((Info-Row 'Console profile' $cw))
+    # the picture presets: several options at once, saved with the others (Save or Play)
+    $pw = New-Object Windows.Controls.StackPanel
+    $pseg = Segs @(@('performance', 'Performance'), @('balanced', 'Balanced'), @('quality', 'Quality'), @('smooth', 'Smooth lines')) (Preset-Now) { param($s, $e) if ($s.Tag -ne (Preset-Now)) { Take-Preset $s.Tag } }
+    $pseg.Margin = '-4,0,0,0'; [void]$pw.Children.Add($pseg)
+    $pnow = Preset-Now
+    $pabout = switch ($pnow) {
+        'performance' { 'Most frames: FSR balanced, a little sharpening, 8x texture filtering. Thin lines far away flicker the most.' }
+        'balanced' { 'FSR quality with FSR 3.1 and 16x texture filtering: the frame rate of FSR 4 balanced with a steadier picture.' }
+        'quality' { 'FSR 4 on quality and 16x texture filtering: the best reconstruction of fine detail, some 2 ms a frame more on cards without FSR 4 hardware.' }
+        'smooth' { 'Renders at full size and lets FSR 3.1 only smooth the edges: wires and fences stay whole far away. About 10 % fewer frames than Balanced.' }
+        default { 'Set by hand. A preset sets the upscaler, its mode and sharpening, the game''s anti-aliasing and texture filtering at once.' }
+    }
+    $h = Text $pabout 13 $muted
+    $h.Margin = '0,8,0,0'; $h.MaxWidth = 600; $h.HorizontalAlignment = 'Left'; [void]$pw.Children.Add($h)
+    [void]$c.Children.Add((Info-Row 'Picture preset' $pw))
     # the shaders
     $st = Prepare-State; $running = [bool]$script:preparing
     $sw = New-Object Windows.Controls.StackPanel
@@ -1217,8 +1296,79 @@ function System-Info {
     $l += "options not at their default: $(if ($set.Count) { $set -join ' ' } else { 'none' })"
     $l -join "`r`n"
 }
+# --- Windows memory (Maintenance): a page file on a second drive, and programs closed to free memory ---
+$memoryKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management'
+# The page files Windows is set to make, as its registry lists them ("C:\pagefile.sys 0 0": sized by Windows;
+# "?:\pagefile.sys": "Automatically manage paging file size for all drives").
+function Page-Files { @((Get-ItemProperty $memoryKey -Name PagingFiles -ErrorAction SilentlyContinue).PagingFiles | Where-Object { $_ }) }
+# The local fixed drives other than Windows' own, the one with the most free room first.
+function Page-Drives {
+    $sys = $env:SystemDrive.TrimEnd('\').ToUpperInvariant()
+    @(Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3' -ErrorAction SilentlyContinue | Where-Object { $_.DeviceID.ToUpperInvariant() -ne $sys } | Sort-Object FreeSpace -Descending)
+}
+# Adds a page file sized by Windows on the drive with the most free room (20 GB at least) and keeps the system
+# drive's, sized by Windows as well. The registry is written by a second PowerShell that Windows asks
+# administrator rights for (UAC); the new limit counts after a restart, which is offered and never forced.
+function Add-PageFile {
+    $drive = @(Page-Drives | Where-Object { $_.FreeSpace -ge 20GB }) | Select-Object -First 1
+    if (-not $drive) { Say 'No drive other than the system drive has 20 GB free for a page file.'; return }
+    $d = $drive.DeviceID.ToUpperInvariant(); $now = Page-Files
+    if (@($now | Where-Object { $_ -like "$d\pagefile.sys*" }).Count) { Say "Drive $d has a page file already. If Windows was not restarted since it was added, restart it now."; return }
+    $free = [math]::Round($drive.FreeSpace / 1GB)
+    if (-not (Ask "Add a page file sized by Windows on drive $d ($free GB free)?`nThe one of $($env:SystemDrive) stays. Windows asks for administrator rights, and the new limit counts after a restart.")) { return }
+    $sys = $env:SystemDrive.ToUpperInvariant()
+    $keep = @($now | Where-Object { $_ -notlike '?:\*' })
+    if (-not @($keep | Where-Object { $_.ToUpperInvariant().StartsWith("$sys\") }).Count) { $keep = @("$sys\pagefile.sys 0 0") + $keep }
+    $list = @($keep) + "$d\pagefile.sys 0 0"
+    $quoted = (@($list | ForEach-Object { "'" + $_.Replace("'", "''") + "'" })) -join ','
+    $helper = Join-Path $env:TEMP 'larp-pagefile.ps1'
+    [IO.File]::WriteAllText($helper, "Set-ItemProperty -Path '$memoryKey' -Name PagingFiles -Type MultiString -Value @($quoted)`r`n", $utf8)
+    try { [void](Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$helper`"") }
+    catch { Say 'Windows did not give administrator rights: nothing was changed.'; return }
+    finally { Remove-Item -LiteralPath $helper -ErrorAction SilentlyContinue }
+    if (-not @(Page-Files | Where-Object { $_ -like "$d\pagefile.sys*" }).Count) { Say 'The page file could not be set: nothing was changed.'; return }
+    if (Ask 'The page file is set. Restart Windows now? Save your work in other programs first.') { Start-Process shutdown.exe -ArgumentList '/r', '/t', '30' }
+    else { Say 'Restart Windows before the game''s next start: the new limit counts only then.' }
+}
+# Windows' own processes, its shell, security and drivers' helpers, the larp processes, this launcher and the
+# remote tools someone may be using this PC through: never offered for closing.
+$keepRunning = @('System', 'Idle', 'Registry', 'Memory Compression', 'smss', 'csrss', 'wininit', 'winlogon', 'services', 'lsass', 'LsaIso',
+    'svchost', 'dwm', 'explorer', 'fontdrvhost', 'sihost', 'ctfmon', 'taskhostw', 'RuntimeBroker', 'SearchHost', 'SearchIndexer',
+    'StartMenuExperienceHost', 'ShellExperienceHost', 'ShellHost', 'TextInputHost', 'ApplicationFrameHost', 'LockApp', 'SystemSettings',
+    'SecurityHealthSystray', 'SecurityHealthService', 'MsMpEng', 'NisSrv', 'smartscreen', 'audiodg', 'conhost', 'dllhost', 'spoolsv',
+    'WmiPrvSE', 'WUDFHost', 'powershell', 'pwsh', 'larp', 'game_scarlett_master', 'claude', 'rustdesk', 'AnyDesk', 'TeamViewer',
+    'msedgewebview2', 'RadeonSoftware', 'AMDRSServ', 'AMDRSSrcExt', 'amdfendrsr', 'atieclxx', 'atiesrxx', 'cncmd')
+# The programs of this user that hold the most memory (300 MB or more, their processes added up), asked about one
+# at a time: a program is asked to close as its X would, and only when it is still there 5 s later is ending it
+# offered.
+function Free-Memory {
+    if (Get-Process larp -ErrorAction SilentlyContinue) { Say 'The game is running: close it first.'; return }
+    $session = (Get-Process -Id $PID).SessionId
+    $groups = @(Get-Process | Where-Object { $_.SessionId -eq $session -and $_.Id -ne $PID -and $keepRunning -notcontains $_.ProcessName } |
+        Group-Object ProcessName | ForEach-Object { [pscustomobject]@{ name = $_.Name; procs = @($_.Group); mb = [math]::Round((($_.Group | Measure-Object PrivateMemorySize64 -Sum).Sum) / 1MB) } } |
+        Where-Object { $_.mb -ge 300 } | Sort-Object mb -Descending | Select-Object -First 12)
+    if (-not $groups.Count) { Say 'No program of yours holds much memory.'; return }
+    $freed = 0; $closed = 0
+    foreach ($g in $groups) {
+        $about = ''; try { $about = [string]$g.procs[0].Description } catch { }
+        $who = if ($about -and $about -ne $g.name) { "$about ($($g.name))" } else { $g.name }
+        if (-not (Ask "Close $($who)? It holds $($g.mb) MB of memory.`nWork not saved in it can be lost.")) { continue }
+        foreach ($p in $g.procs) { try { [void]$p.CloseMainWindow() } catch { } }
+        $left = @()
+        for ($i = 0; $i -lt 10; $i++) { Start-Sleep -Milliseconds 500; $left = @($g.procs | Where-Object { try { $_.Refresh(); -not $_.HasExited } catch { $false } }); if (-not $left.Count) { break } }
+        if ($left.Count -and (Ask "$who did not close by itself (it may sit in the notification area). End it?")) {
+            foreach ($p in $left) { try { $p.Kill() } catch { } }
+            Start-Sleep -Milliseconds 500
+            $left = @($left | Where-Object { try { $_.Refresh(); -not $_.HasExited } catch { $false } })
+        }
+        if (-not $left.Count) { $freed += $g.mb; $closed++ }
+    }
+    if ($closed) { Say "Closed $closed program(s), about $freed MB of memory freed." }
+}
 function Run-Tool([string]$what) {
     switch ($what) {
+        'pagefile' { Add-PageFile }
+        'freemem' { Free-Memory }
         'repair' {
             if (Get-Process larp -ErrorAction SilentlyContinue) { Say 'The game is running: close it first.'; return }
             if (-not (Ask "Move the shader cache aside? The next start builds every shader again (about 20 minutes).`nThe old cache stays in the cache folder under a name ending in .aside-<time>, to delete when all is well.")) { return }
@@ -1300,6 +1450,9 @@ function Show-Tools {
     $c = $ui.Content
     $cache = Cache-Dir
     $groups = @(
+        @('Windows memory', @(
+            @('Page file on another drive', "RAM plus page file now: $commitGb GB; the game needs about 40 GB with everything else that runs. With the system drive nearly full Windows cannot grow its page file, and the game crashes a few seconds into the world. This adds one sized by Windows on the drive with the most free room: Windows asks for administrator rights, and it counts after a restart.", 'Add', 'pagefile'),
+            @('Free memory', 'Lists the programs of yours that hold the most memory and asks, one at a time, whether to close each. Windows itself, its services and remote-access tools are left alone. Save your work in them first.', 'Free', 'freemem'))),
         @('Shaders', @(
             @('Repair the shaders', 'For a picture that looks broken or a crash while loading: moves the shader cache aside. The next start builds everything again.', 'Repair', 'repair'),
             @('Shader cache folder', "Where the built shaders are kept$(if ($script:sizeText) { " ($($script:sizeText) now)" }): $cache. Pick an empty folder on another drive and the cache moves there; nothing is built again.", 'Move', 'movecache'))),
