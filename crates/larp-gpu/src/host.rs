@@ -16616,14 +16616,54 @@ impl Host {
 /// commands each list of the failed submission noted (with
 /// `LARP_D3D12_DRED`).
 fn last_notes(runs: &[&HostList]) -> String {
+    let lists: Vec<(usize, Vec<String>)> = runs
+        .iter()
+        .map(|r| {
+            let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
+            (notes.len(), notes.iter().rev().take(6).rev().map(|(n, _)| n.clone()).collect())
+        })
+        .collect();
+    notes_text(&lists)
+}
+
+/// The heading of [`last_notes`]' part. The notes are the last commands each
+/// list recorded, whether the card ran them or not. The interface is drawn
+/// last in a frame, so its draws end almost every list, and reports read
+/// them as where the card stopped; the heading says what they are.
+const NOTES_HEADING: &str = "; the last commands each list recorded, run or not (not where the card stopped: \
+     that is the \"a list stopped at command\" entry, when there is one)";
+
+/// [`last_notes`]' text from each list's count of notes and its last ones:
+/// the heading first, when there is any note.
+fn notes_text(lists: &[(usize, Vec<String>)]) -> String {
     let mut text = String::new();
-    for (i, r) in runs.iter().enumerate() {
-        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-        for (n, _) in notes.iter().rev().take(6).rev() {
-            text.push_str(&format!("; list {i} of {}, of its {}: {n}", runs.len(), notes.len()));
+    for (i, (count, last)) in lists.iter().enumerate() {
+        for n in last {
+            text.push_str(&format!("; list {i} of {}, of its {count}: {n}", lists.len()));
         }
     }
-    text
+    if text.is_empty() { text } else { format!("{NOTES_HEADING}{text}") }
+}
+
+#[cfg(test)]
+mod notes_text_tests {
+    use super::*;
+
+    #[test]
+    fn the_notes_are_headed_as_recorded_not_as_where_the_card_stopped() {
+        let lists = vec![(2, vec!["dispatch [compute a]".to_owned()]), (92, vec!["indexed [vertex b]".to_owned()])];
+        let text = notes_text(&lists);
+        assert!(text.starts_with(NOTES_HEADING), "{text}");
+        assert!(text.contains("not where the card stopped"));
+        assert!(text.ends_with("; list 0 of 2, of its 2: dispatch [compute a]; list 1 of 2, of its 92: indexed [vertex b]"), "{text}");
+        assert_eq!(text.matches(NOTES_HEADING).count(), 1);
+    }
+
+    #[test]
+    fn no_notes_no_heading() {
+        assert_eq!(notes_text(&[]), "");
+        assert_eq!(notes_text(&[(0, Vec::new()), (0, Vec::new())]), "");
+    }
 }
 
 /// Where the faulting address `va` lies against a range `(start, bytes)` a
