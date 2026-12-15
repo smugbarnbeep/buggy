@@ -57,7 +57,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
 /// size from address 0.
-const SPAN: usize = 64 << 10;
+pub(super) const SPAN: usize = 64 << 10;
 
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
 /// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
@@ -172,6 +172,41 @@ impl Marks {
 
 static MARKS: OnceLock<Marks> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: this thread's own marks in place of the run's ([`marks`]), so
+    /// a test can follow them without the run's heap ([`test_marks`]).
+    static TEST_MARKS: std::cell::Cell<Option<&'static Marks>> = const { std::cell::Cell::new(None) };
+}
+
+/// The heap's marks: the run's, or in a test this thread's own.
+fn marks() -> Option<&'static Marks> {
+    #[cfg(test)]
+    if let Some(m) = TEST_MARKS.with(std::cell::Cell::get) {
+        return Some(m);
+    }
+    MARKS.get()
+}
+
+/// Tests: marks of this thread for a heap of `heap_len` bytes whose every
+/// stripe's copy was cut by submission `sent_by`, used by [`queued`],
+/// [`sent`], [`wrote`] and [`may`] on this thread from here on.
+#[cfg(test)]
+pub(super) fn test_marks(heap_len: usize, sent_by: u64) {
+    let m: &'static Marks = Box::leak(Box::new(Marks::new(heap_len)));
+    m.sent(std::iter::once((0, heap_len as u64)), sent_by);
+    TEST_MARKS.with(|t| t.set(Some(m)));
+}
+
+/// Tests: whether this thread's marks ([`test_marks`]) let heap offsets
+/// `[from, to)` be written in place with submissions up to `cut` cut and up
+/// to `finished` done.
+#[cfg(test)]
+pub(super) fn test_in_place(from: usize, to: usize, finished: u64, cut: u64) -> bool {
+    let m = TEST_MARKS.with(std::cell::Cell::get).expect("test_marks first");
+    m.check(from, to, finished, cut) == Verdict::InPlace
+}
+
 /// The newest host submission past its cut ([`cut_locked`]). Set under the
 /// feed's lock.
 static CUT: AtomicU64 = AtomicU64::new(0);
@@ -223,7 +258,7 @@ pub(super) fn post_cut() -> bool {
 /// Heap offsets `[from, to)` (`from < to`): whether they may be written in
 /// place now. Under the feed's lock. Counted.
 pub(super) fn may(from: usize, to: usize) -> bool {
-    let Some(m) = MARKS.get() else { return false };
+    let Some(m) = marks() else { return false };
     // P0: decided after a cut but before its execute, a write stamped
     // `CUT + 1` would land ahead of that submission's GPU reads.
     if post_cut() {
@@ -252,14 +287,14 @@ pub(super) fn may(from: usize, to: usize) -> bool {
 pub(super) fn wrote(from: usize, to: usize) {
     COUNTS[0].fetch_add(1, Relaxed);
     COUNTS[1].fetch_add((to - from) as u64, Relaxed);
-    if let Some(m) = MARKS.get() {
+    if let Some(m) = marks() {
         m.wrote(from, to, CUT.load(Relaxed));
     }
 }
 
 /// Heap offsets `[from, to)` were queued for a copy. Under the feed's lock.
 pub(super) fn queued(from: usize, to: usize) {
-    if let Some(m) = MARKS.get() {
+    if let Some(m) = marks() {
         m.queued(from, to);
     }
 }
@@ -267,7 +302,7 @@ pub(super) fn queued(from: usize, to: usize) {
 /// Submission `number`'s take of the queued copies (heap-relative offsets).
 /// Under the feed's lock.
 pub(super) fn sent(ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
-    if let Some(m) = MARKS.get() {
+    if let Some(m) = marks() {
         m.sent(ranges, number);
     }
 }

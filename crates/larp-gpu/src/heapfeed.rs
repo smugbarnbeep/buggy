@@ -974,6 +974,14 @@ impl Feed {
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
     fn push_queued(&mut self, piece: Piece, at: u64, len: u64) {
+        // `LARP_HEAP_DIRECT`: `[at, at + len)` is owed to a queued copy whether
+        // it gets a copy of its own or is merged into the last one below. A
+        // merge reaches past what the last copy covered when it was queued,
+        // possibly into a stripe it did not touch: unmarked, a write in place
+        // there would land first and then be overwritten by this older copy.
+        if self.direct != 0 {
+            direct::queued(at as usize, (at + len) as usize);
+        }
         let Piece { buffer, offset, data, arena } = piece;
         let room = if arena.is_some() { len.next_multiple_of(16) } else { len };
         let seq = next_seq();
@@ -995,9 +1003,6 @@ impl Feed {
         }
         let was_empty = self.queued.is_empty();
         self.queued.push(Queued { seq, buffer, offset, arena, data: data as usize, at, len, pieces: 1, room });
-        if self.direct != 0 {
-            direct::queued(at as usize, (at + len) as usize);
-        }
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -1062,6 +1067,13 @@ impl Feed {
             Some((last.data + offset as usize) as *mut u8)
         });
         let data = if let Some(data) = extend {
+            // `LARP_HEAP_DIRECT`: the last copy now carries `[at, at + len)`
+            // too, which can reach past what it covered when it was queued
+            // (into its piece's padding, possibly a stripe of its own): owed
+            // to that copy as well (marking it again is harmless).
+            if self.direct != 0 {
+                direct::queued(at as usize, (at + len) as usize);
+            }
             data
         } else {
             let piece = self.staging.cut_from(len, made)?;
@@ -4390,5 +4402,140 @@ mod tests {
             actual[at as usize..at as usize + bytes.len()].copy_from_slice(&bytes);
         }
         assert_eq!(actual, expected);
+    }
+}
+
+#[cfg(test)]
+mod direct_mark_tests {
+    //! `LARP_HEAP_DIRECT`: every byte a queued copy will write is marked
+    //! pending (`direct::queued`) however the copy came to carry it, so no
+    //! write in place lands there before that older copy runs.
+
+    use super::*;
+    use direct::SPAN;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+    /// A small upload buffer on WARP, only to name in the `Piece`s below (the
+    /// test's bytes go to `upload` vectors; nothing is copied on the card).
+    fn a_buffer() -> Option<ID3D12Resource> {
+        // SAFETY: plain DXGI and D3D12 calls with pointers to live locals.
+        unsafe {
+            let adapter = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()).ok()?;
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 64 << 10,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut buffer: Option<ID3D12Resource> = None;
+            device?
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer)
+                .ok()?;
+            buffer
+        }
+    }
+
+    /// A feed apart from the run's, written in place at `direct` (never
+    /// dereferenced here).
+    fn a_feed(direct: usize) -> Feed {
+        Feed {
+            heap: None,
+            direct,
+            queued: Vec::new(),
+            pending_small: Vec::new(),
+            pending_min_at: u64::MAX,
+            pending_max_end: 0,
+            coalesced_blocks: Vec::new(),
+            scratch: Vec::new(),
+            block_buf: Vec::new(),
+            staging: Staging::new("upload memory of a test's fed heap", uploads_made),
+            cards_own: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        }
+    }
+
+    fn piece(buffer: &ID3D12Resource, upload: &mut [u8], offset: u64) -> Piece {
+        Piece { buffer: buffer.clone(), offset, data: upload[offset as usize..].as_mut_ptr(), arena: Some(0) }
+    }
+
+    #[test]
+    fn a_copy_merged_into_the_last_one_holds_its_own_stripe() {
+        let Some(buffer) = a_buffer() else {
+            eprintln!("no WARP device: skipped");
+            return;
+        };
+        let mut upload = vec![0u8; 1024];
+        // Two touching pieces of one arena, the second in stripe 1. Copy
+        // numbers are shared with every test running beside this one, which
+        // may take one between the two pushes and so prevent the merge: try
+        // again with fresh marks until they merge.
+        let mut merged = None;
+        for _ in 0..1000 {
+            // Every stripe's copy cut by submission 1, which has finished.
+            direct::test_marks(4 * SPAN, 1);
+            assert!(direct::test_in_place(SPAN, SPAN + 64, 1, 1));
+            let mut feed = a_feed(1);
+            feed.push_queued(piece(&buffer, &mut upload, 0), (SPAN - 256) as u64, 256);
+            feed.push_queued(piece(&buffer, &mut upload, 256), SPAN as u64, 256);
+            if feed.queued.len() == 1 {
+                merged = Some(feed);
+                break;
+            }
+        }
+        let feed = merged.expect("two touching pieces of one arena merge");
+        assert_eq!((feed.queued[0].at, feed.queued[0].len), ((SPAN - 256) as u64, 512));
+        // Stripe 1 waits for the merged copy: a write in place there now
+        // would be overwritten by its older bytes when the copy runs.
+        assert!(!direct::test_in_place(SPAN, SPAN + 64, 1, 1), "the merged piece's stripe left unmarked");
+        assert!(!direct::test_in_place(SPAN - 64, SPAN, 1, 1));
+        assert!(direct::test_in_place(2 * SPAN, 2 * SPAN + 64, 1, 1), "an untouched stripe stays free");
+        // Cut by submission 2: held until 2 has finished.
+        direct::sent(feed.queued.iter().map(|q| (q.at, q.len)), 2);
+        assert!(!direct::test_in_place(SPAN, SPAN + 64, 1, 2));
+        assert!(direct::test_in_place(SPAN, SPAN + 64, 2, 2));
+    }
+
+    #[test]
+    fn a_copy_grown_into_its_padding_holds_the_new_stripe() {
+        let Some(buffer) = a_buffer() else {
+            eprintln!("no WARP device: skipped");
+            return;
+        };
+        direct::test_marks(4 * SPAN, 1);
+        let title = vec![7u8; 2 * SPAN];
+        let start = title.as_ptr() as usize;
+        let mut upload = vec![0u8; 8192];
+        let mut feed = a_feed(1);
+        // A 4,100-byte copy ending at stripe 1 (its arena piece padded to
+        // 4,112 bytes), then a range 8 bytes on that fits the padding and is
+        // taken into the same copy, which now reaches 8 bytes into stripe 1.
+        let at = SPAN - 4100;
+        feed.push_queued(piece(&buffer, &mut upload, 0), at as u64, 4100);
+        assert!(direct::test_in_place(SPAN, SPAN + 8, 1, 1));
+        let mut made = None;
+        assert!(feed.queue(start, start + at + 8, start + SPAN + 8, &mut made).is_ok());
+        assert_eq!(feed.queued.len(), 1, "taken into the last copy");
+        assert_eq!((feed.queued[0].at, feed.queued[0].len), (at as u64, 4108));
+        assert_eq!(upload[8..4108], title[at + 8..SPAN + 8]);
+        assert!(!direct::test_in_place(SPAN, SPAN + 8, 1, 1), "the grown copy's new stripe left unmarked");
+        assert!(direct::test_in_place(2 * SPAN, 2 * SPAN + 8, 1, 1));
+        direct::sent(feed.queued.iter().map(|q| (q.at, q.len)), 2);
+        assert!(!direct::test_in_place(SPAN, SPAN + 8, 1, 2));
+        assert!(direct::test_in_place(SPAN, SPAN + 8, 2, 2));
     }
 }
