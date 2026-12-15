@@ -94,27 +94,71 @@ impl Fields {
                 bias = (bias + offset).clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX);
             }
         }
+        // A level that is no number is the lowest one (0 for the first); an
+        // infinite one the largest finite; the highest no lower than the
+        // lowest. Without a mip filter the console samples mip 0 only.
+        let min_lod = finite_lod(self.min_lod, 0.0);
+        let max_lod = if self.mip == 0 {
+            min_lod
+        } else {
+            finite_lod(self.max_lod, min_lod).max(min_lod)
+        };
         D3D12_SAMPLER_DESC {
             Filter: D3D12_FILTER((reduction << 7 | filter) as i32),
-            AddressU: D3D12_TEXTURE_ADDRESS_MODE(self.address[0] as i32),
-            AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.address[1] as i32),
-            AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
+            AddressU: address_mode(self.address[0]),
+            AddressV: address_mode(self.address[1]),
+            AddressW: address_mode(self.address[2]),
             MipLODBias: bias,
             MaxAnisotropy: if aniso {
                 raised(self.anisotropy.clamp(1, 16), true, anisotropy_floor())
             } else {
                 1
             },
-            ComparisonFunc: D3D12_COMPARISON_FUNC(self.compare.max(1) as i32),
-            BorderColor: self.border,
-            MinLOD: self.min_lod,
-            // Without a mip filter the console samples mip 0 only.
-            MaxLOD: if self.mip == 0 {
-                self.min_lod
-            } else {
-                self.max_lod
-            },
+            ComparisonFunc: comparison_func(self.compare),
+            BorderColor: self.border.map(border_component),
+            MinLOD: min_lod,
+            MaxLOD: max_lod,
         }
+    }
+}
+
+// The fields of a description the host takes as they are where they are
+// valid; others become the nearest valid ones, so that no title sampler
+// makes an invalid host one. From LarpCity PR 6531.
+
+/// A host address mode (wrap 1 ... mirror once 5); any other clamps.
+fn address_mode(mode: u32) -> D3D12_TEXTURE_ADDRESS_MODE {
+    match mode {
+        1..=5 => D3D12_TEXTURE_ADDRESS_MODE(mode as i32),
+        _ => D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+    }
+}
+
+/// A host comparison function (never 1 ... always 8); 0 and any other are
+/// never.
+fn comparison_func(func: u32) -> D3D12_COMPARISON_FUNC {
+    match func {
+        1..=8 => D3D12_COMPARISON_FUNC(func as i32),
+        _ => D3D12_COMPARISON_FUNC_NEVER,
+    }
+}
+
+/// A level the host takes: `fallback` for one that is no number, an
+/// infinite one the largest finite.
+fn finite_lod(value: f32, fallback: f32) -> f32 {
+    if value.is_nan() {
+        fallback
+    } else {
+        value.clamp(-D3D12_FLOAT32_MAX, D3D12_FLOAT32_MAX)
+    }
+}
+
+/// A border color component within [0, 1]; one that is no number is 0.
+fn border_component(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(D3D12_MIN_BORDER_COLOR_COMPONENT, D3D12_MAX_BORDER_COLOR_COMPONENT)
     }
 }
 
@@ -266,6 +310,166 @@ mod tests {
         // A word that is no number is none.
         assert_eq!(level_bias(f32::NAN, -2.0), -2.0);
         assert_eq!(level_bias(0.5, f32::INFINITY), 0.5);
+    }
+}
+
+#[cfg(test)]
+mod description_tests {
+    use super::{Fields, anisotropy_floor, raised};
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// A bilinear sampler with linear mips that wraps.
+    fn plain() -> Fields {
+        Fields {
+            mag: 1,
+            min: 1,
+            mip: 2,
+            mode: 0,
+            address: [1; 3],
+            anisotropy: 8,
+            compare: 1,
+            min_lod: 0.0,
+            max_lod: 8.0,
+            bias: 0.5,
+            border: [0.0; 4],
+        }
+    }
+
+    /// Fields a title may rightly give reach the host as they are: address
+    /// modes 1 to 5, comparisons 0 (as never) to 8, finite levels in order,
+    /// border colors in [0, 1], levels of anisotropy 1 to 16.
+    #[test]
+    fn valid_fields_reach_the_host_as_they_are() {
+        let none = || 0.0;
+        for address in 1..=5u32 {
+            for compare in 0..=8u32 {
+                for (min_lod, max_lod) in [(0.0, 0.0), (0.0, 8.0), (-2.5, 13.0), (1.0, f32::MAX), (-f32::MAX, f32::MAX)] {
+                    for border in [[0.0; 4], [1.0; 4], [0.25, 0.5, 0.75, 1.0], [-0.0, 0.0, 1.0, 0.0]] {
+                        for mip in 0..=2 {
+                            let other = address % 5 + 1;
+                            let f = Fields { address: [address, other, 3], compare, min_lod, max_lod, border, mip, ..plain() };
+                            let d = f.host(none);
+                            let at = format!("{f:?}");
+                            assert_eq!([d.AddressU.0, d.AddressV.0, d.AddressW.0], [address as i32, other as i32, 3], "{at}");
+                            assert_eq!(d.ComparisonFunc.0, compare.max(1) as i32, "{at}");
+                            assert_eq!(d.BorderColor.map(f32::to_bits), border.map(f32::to_bits), "{at}");
+                            assert_eq!(d.MinLOD, min_lod, "{at}");
+                            assert_eq!(d.MaxLOD, if mip == 0 { min_lod } else { max_lod }, "{at}");
+                            assert_eq!(d.MipLODBias, 0.5, "{at}");
+                        }
+                    }
+                }
+            }
+        }
+        for anisotropy in 1..=16 {
+            let d = Fields { mag: 3, min: 3, anisotropy, ..plain() }.host(none);
+            assert_eq!(d.MaxAnisotropy, raised(anisotropy, true, anisotropy_floor()));
+            assert_eq!(d.Filter.0, 0x55);
+            assert_eq!(Fields { anisotropy, ..plain() }.host(none).MaxAnisotropy, 1);
+        }
+    }
+
+    /// Fields no host sampler takes become ones it does: other address
+    /// modes clamp, other comparisons are never, a level that is no number
+    /// is the lowest one (0 for the first), infinite levels the largest
+    /// finite ones, the highest level no lower than the lowest, border
+    /// colors within [0, 1] (no number: 0), anisotropy within 1 to 16.
+    #[test]
+    fn invalid_fields_become_ones_the_host_takes() {
+        let none = || 0.0;
+        let d = Fields { address: [0, 6, u32::MAX], ..plain() }.host(none);
+        assert_eq!([d.AddressU, d.AddressV, d.AddressW], [D3D12_TEXTURE_ADDRESS_MODE_CLAMP; 3]);
+        for compare in [9, 10, 99, u32::MAX] {
+            let d = Fields { compare, ..plain() }.host(none);
+            assert_eq!(d.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER, "{compare}");
+            assert_eq!(d.Filter.0 >> 7, 0, "{compare}: no comparison sampler");
+        }
+        let max = D3D12_FLOAT32_MAX;
+        for (mip, min_lod, max_lod, want) in [
+            (2, f32::NAN, 8.0, (0.0, 8.0)),
+            (2, f32::INFINITY, 8.0, (max, max)),
+            (2, 4.0, 1.0, (4.0, 4.0)),
+            (2, f32::NAN, f32::INFINITY, (0.0, max)),
+            (2, 2.5, f32::NAN, (2.5, 2.5)),
+            (2, f32::NEG_INFINITY, f32::NEG_INFINITY, (-max, -max)),
+            (1, 3.0, f32::NAN, (3.0, 3.0)),
+            (0, f32::NAN, 8.0, (0.0, 0.0)),
+            (0, f32::INFINITY, 8.0, (max, max)),
+        ] {
+            let d = Fields { mip, min_lod, max_lod, ..plain() }.host(none);
+            assert_eq!((d.MinLOD, d.MaxLOD), want, "mip {mip}, levels {min_lod} to {max_lod}");
+        }
+        let d = Fields { border: [f32::NAN, f32::NEG_INFINITY, f32::INFINITY, 2.5], ..plain() }.host(none);
+        assert_eq!(d.BorderColor, [0.0, 0.0, 1.0, 1.0]);
+        let d = Fields { border: [-0.25, 0.0, 0.5, 1.0], ..plain() }.host(none);
+        assert_eq!(d.BorderColor, [0.0, 0.0, 0.5, 1.0]);
+        for (anisotropy, want) in [(0, 1), (17, 16), (u32::MAX, 16)] {
+            assert_eq!(Fields { mag: 3, min: 3, anisotropy, ..plain() }.host(none).MaxAnisotropy, want, "{anisotropy}");
+        }
+    }
+
+    /// Samplers of fields no host sampler takes, made with the debug layer
+    /// on: it says nothing of any, and the device stays.
+    #[test]
+    #[ignore = "requires D3D12 with the debug layer (Graphics Tools)"]
+    fn the_host_takes_samplers_of_invalid_fields() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::core::Interface;
+        let none = || 0.0;
+        let nan = f32::NAN;
+        let inf = f32::INFINITY;
+        let invalid = [
+            Fields { address: [0, 6, u32::MAX], ..plain() },
+            Fields { compare: 9, ..plain() },
+            Fields { compare: u32::MAX, mode: 1, ..plain() },
+            Fields { min_lod: nan, max_lod: nan, ..plain() },
+            Fields { min_lod: inf, max_lod: 1.0, ..plain() },
+            Fields { min_lod: 4.0, max_lod: 1.0, ..plain() },
+            Fields { min_lod: -inf, max_lod: inf, ..plain() },
+            Fields { mip: 0, min_lod: nan, ..plain() },
+            Fields { address: [4; 3], border: [nan, -inf, inf, 2.5], ..plain() },
+            Fields { mag: 3, min: 3, anisotropy: 0, ..plain() },
+            Fields { mag: 3, min: 3, anisotropy: u32::MAX, ..plain() },
+        ];
+        // SAFETY: plain D3D12 calls on objects made here; slot 0 of the heap.
+        unsafe {
+            let mut debug: Option<ID3D12Debug> = None;
+            D3D12GetDebugInterface(&mut debug).expect("the debug layer");
+            debug.expect("the debug layer").EnableDebugLayer();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+            let device = device.expect("a device");
+            let queue: ID3D12InfoQueue = device.cast().expect("the debug layer's messages");
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+                .expect("a sampler heap");
+            let at = heap.GetCPUDescriptorHandleForHeapStart();
+            queue.ClearStoredMessages();
+            for fields in invalid {
+                device.CreateSampler(&fields.host(none), at);
+                let n = queue.GetNumStoredMessages();
+                let mut said = Vec::new();
+                for i in 0..n {
+                    let mut size = 0;
+                    if queue.GetMessage(i, None, &mut size).is_err() || size == 0 {
+                        continue;
+                    }
+                    let mut buffer = vec![0u64; size.div_ceil(8)];
+                    let message = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    if queue.GetMessage(i, Some(message), &mut size).is_ok() {
+                        let m = &*message;
+                        let text = std::slice::from_raw_parts(m.pDescription, m.DescriptionByteLength);
+                        said.push(String::from_utf8_lossy(text).trim_end_matches('\0').to_owned());
+                    }
+                }
+                queue.ClearStoredMessages();
+                assert!(n == 0 && device.GetDeviceRemovedReason().is_ok(), "{fields:?}: {said:?}");
+            }
+        }
     }
 }
 
