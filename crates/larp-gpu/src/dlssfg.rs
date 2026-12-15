@@ -897,6 +897,110 @@ impl View {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
     }
+
+    /// Whether this camera is a cut from `earlier`'s ([`camera_cut`]).
+    fn discontinuity_from(&self, earlier: &View) -> bool {
+        camera_cut(self.axes(), self.fov, earlier.axes(), earlier.fov)
+    }
+}
+
+/// Whether a camera of `axes` (right, up, forward, position) and vertical
+/// field of view `fov` is a cut from one of `earlier` and `earlier_fov`:
+/// an axis turned by more than 0.35 of the field of view (0.15 to 0.45
+/// rad), moved more than 5 units or zoomed by more than 15%. The limits are
+/// from one frame of the title's to the next, not per second.
+/// Adapted from larp-nomesh-patch (`View::discontinuity_from`), GPL-3.0.
+fn camera_cut(axes: [[f32; 3]; 4], fov: f32, earlier: [[f32; 3]; 4], earlier_fov: f32) -> bool {
+    let angle = (fov.min(earlier_fov) * 0.35).clamp(0.15, 0.45);
+    let min_dot = angle.cos();
+    let turned = (0..3).any(|i| (0..3).map(|j| axes[i][j] * earlier[i][j]).sum::<f32>() < min_dot);
+    let moved = (0..3).map(|j| (axes[3][j] - earlier[3][j]).powi(2)).sum::<f32>() > 25.0;
+    let zoomed = (fov / earlier_fov - 1.0).abs() > 0.15;
+    turned || moved || zoomed
+}
+
+/// `LARP_FG_CAMERA_CUT=1`: a camera cut the title does not mark as a reset
+/// ([`camera_cut`]) starts the generation anew, so the first frame after it
+/// is not generated from across the cut. Off by default: the limits are per
+/// frame, so at a low frame rate a fast turn or a fast vehicle can pass for
+/// a cut and the generation starts anew where it need not.
+fn camera_cut_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FG_CAMERA_CUT").as_deref() == Ok("1");
+        if on {
+            tracing::info!(
+                "frame generation: a camera cut the title does not mark starts the generation anew \
+                 (LARP_FG_CAMERA_CUT)"
+            );
+        }
+        on
+    })
+}
+
+/// Since the start: camera cuts the title did not mark that started the
+/// generation anew ([`camera_cut_on`]).
+static CUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts a frame's cut ([`camera_cut_on`]) and, at most every 5 s, logs
+/// the cuts since the last such line, so a player sees how often it fires.
+fn count_cut(cut: bool) {
+    static LOGGED: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let cuts = if cut { CUTS.fetch_add(1, Relaxed) + 1 } else { CUTS.load(Relaxed) };
+    let now = Instant::now();
+    let mut logged = held(&LOGGED);
+    let (at, before) = *logged.get_or_insert((now, 0));
+    if cuts == before || now.duration_since(at) < Duration::from_secs(5) {
+        return;
+    }
+    *logged = Some((now, cuts));
+    drop(logged);
+    tracing::info!(
+        "frame generation: {} camera cuts the title did not mark started the generation anew in the last {:.0} s, \
+         {cuts} since the start (LARP_FG_CAMERA_CUT)",
+        cuts - before,
+        now.duration_since(at).as_secs_f64(),
+    );
+}
+
+#[cfg(test)]
+mod camera_cut_tests {
+    use super::camera_cut;
+
+    /// A camera at `at`, turned by `yaw` about its up axis.
+    fn camera(at: [f32; 3], yaw: f32) -> [[f32; 3]; 4] {
+        let (s, c) = yaw.sin_cos();
+        [[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c], at]
+    }
+
+    /// Adapted from larp-nomesh-patch (`View::discontinuity_from`'s test).
+    #[test]
+    fn a_camera_jump_is_a_cut_and_a_step_is_not() {
+        let fov = 60f32.to_radians();
+        let old = camera([0.0; 3], 0.0);
+        assert!(!camera_cut(camera([0.1, 0.0, 0.0], 0.05), fov, old, fov));
+        assert!(camera_cut(camera([0.0; 3], 0.6), fov, old, fov));
+        assert!(camera_cut(camera([6.0, 0.0, 0.0], 0.0), fov, old, fov));
+        assert!(camera_cut(old, fov * 1.2, old, fov));
+        assert!(!camera_cut(old, fov * 1.05, old, fov));
+    }
+
+    #[test]
+    fn the_turn_that_counts_as_a_cut_follows_the_field_of_view_within_its_bounds() {
+        let old = camera([0.0; 3], 0.0);
+        // 60 degrees: 0.35 of it is 0.367 rad.
+        let fov = 60f32.to_radians();
+        assert!(!camera_cut(camera([0.0; 3], 0.35), fov, old, fov));
+        assert!(camera_cut(camera([0.0; 3], 0.38), fov, old, fov));
+        // A narrow one (20 degrees) is held at 0.15 rad, a wide one (90) at 0.45.
+        let (narrow, wide) = (20f32.to_radians(), 90f32.to_radians());
+        assert!(!camera_cut(camera([0.0; 3], 0.14), narrow, old, narrow));
+        assert!(camera_cut(camera([0.0; 3], 0.16), narrow, old, narrow));
+        assert!(!camera_cut(camera([0.0; 3], 0.44), wide, old, wide));
+        assert!(camera_cut(camera([0.0; 3], 0.46), wide, old, wide));
+        // 4.9 units moved is a step.
+        assert!(!camera_cut(camera([4.9, 0.0, 0.0], 0.0), fov, old, fov));
+    }
 }
 
 /// A list of ours and its allocator, and our fence's value behind its
@@ -1070,7 +1174,7 @@ struct Presenting {
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
     /// The next evaluation starts anew: the frame before it was not given
-    /// to the feature.
+    /// to the feature, or the camera cut away from it ([`camera_cut_on`]).
     anew: bool,
     /// The time between the title's last two presents.
     step: Duration,
@@ -1853,6 +1957,13 @@ fn queue_shown(
                 "frame generation: the first frame with inputs"
             );
         }
+    }
+    // A cut the title does not mark as one (`LARP_FG_CAMERA_CUT`) starts
+    // the generation anew too; counted only where nothing else already does.
+    if camera_cut_on() {
+        let cut = !(p.anew || inputs.reset) && p.earlier.as_ref().is_some_and(|earlier| view.discontinuity_from(earlier));
+        count_cut(cut);
+        p.anew |= cut;
     }
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
