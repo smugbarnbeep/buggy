@@ -85,10 +85,54 @@ pub(crate) fn on() -> bool {
             tracing::warn!(asked = asked.as_deref(), "LARP_DEFER_LISTS asked for before the host device was made: off for this run");
             return false;
         }
+        let ids = crate::host::host().and_then(|h| h.adapter_ids());
+        match on_rx6000(ids, || larp_core::switch::on("LARP_RDNA2_NO_DEFER")) {
+            OnRx6000::NotRx6000 => {}
+            OnRx6000::Warn => tracing::warn!(
+                asked = asked.as_deref(),
+                "RX 6000 (RDNA 2) card with deferred lists on (LARP_DEFER_LISTS): on these cards, device-removed crashes and textures or models that load late or break over time were reported with them and stopped with them off (larp-amd issues 1209, 1234, 1244, 1378). If you see that, put `defer_lists = off` in launcher.ini, on the line below the console, or set LARP_RDNA2_NO_DEFER=1"
+            ),
+            OnRx6000::Direct => {
+                tracing::info!(
+                    asked = asked.as_deref(),
+                    "RX 6000 (RDNA 2) card: list calls are translated where the title makes them, not written down, although LARP_DEFER_LISTS asks for that (LARP_RDNA2_NO_DEFER=1)"
+                );
+                return false;
+            }
+        }
         let _ = AUTO.set(auto);
         start();
         true
     })
+}
+
+/// What deferred lists, asked for, do on the host card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnRx6000 {
+    /// Not an RX 6000 card: as asked.
+    NotRx6000,
+    /// An RX 6000 card: as asked, with a warning.
+    Warn,
+    /// An RX 6000 card with `LARP_RDNA2_NO_DEFER` on: not written down.
+    Direct,
+}
+
+/// [`OnRx6000`] for the host adapter's vendor and PCI device ids: an RX 6000
+/// card is an AMD one whose device id [`crate::amdgen`] takes for RDNA 2 (not
+/// the driver rule of `amdgen::rdna2_workarounds`), as the RX 7000 defaults of
+/// `pipeline::make` go by the id. On those cards device-removed crashes and
+/// textures that break over time stopped with deferred lists off (larp-amd
+/// #1209, #1234, #1244, #1378). `no_defer` reads `LARP_RDNA2_NO_DEFER`, only
+/// on such a card.
+fn on_rx6000(ids: Option<(u32, u32)>, no_defer: impl FnOnce() -> bool) -> OnRx6000 {
+    let rx6000 = matches!(ids, Some((0x1002, device)) if crate::amdgen::generation(device) == Some(crate::amdgen::AmdGen::Rdna2));
+    if !rx6000 {
+        OnRx6000::NotRx6000
+    } else if no_defer() {
+        OnRx6000::Direct
+    } else {
+        OnRx6000::Warn
+    }
 }
 
 mod adapt;
@@ -1696,6 +1740,35 @@ const MINE: [(usize, *const ()); 56] = [
     (73, super::ignored_state as *const ()),
     (124, super::ignored_state as *const ()),
 ];
+
+#[cfg(test)]
+mod rx6000_tests {
+    use super::*;
+
+    #[test]
+    fn an_rx6000_card_warns_or_records_directly_by_the_switch() {
+        // Cards of the reports: RX 6600 (#1209), RX 6750 GRE and XT (#1234, #1378), RX 6950 XT
+        // (#1244), RX 6800 and 6900 XT (#1302, #1185); and an RX 6500 XT.
+        for device in [0x73ff, 0x73df, 0x73a5, 0x73bf, 0x743f] {
+            assert_eq!(on_rx6000(Some((0x1002, device)), || false), OnRx6000::Warn, "{device:04x}");
+            assert_eq!(on_rx6000(Some((0x1002, device)), || true), OnRx6000::Direct, "{device:04x}");
+        }
+    }
+
+    #[test]
+    fn other_cards_keep_deferred_lists_as_asked_and_do_not_read_the_switch() {
+        let unread = || -> bool { panic!("LARP_RDNA2_NO_DEFER read on a card that is not an RX 6000") };
+        // RX 7900 XTX, RX 9070 XT, RX 5700 XT, a Radeon 780M (not in the table).
+        for device in [0x744c, 0x7550, 0x731f, 0x15bf] {
+            assert_eq!(on_rx6000(Some((0x1002, device)), unread), OnRx6000::NotRx6000, "{device:04x}");
+        }
+        // An NVIDIA or Intel card whose device id falls in AMD's RX 6000 range.
+        assert_eq!(on_rx6000(Some((0x10de, 0x73bf)), unread), OnRx6000::NotRx6000);
+        assert_eq!(on_rx6000(Some((0x8086, 0x73bf)), unread), OnRx6000::NotRx6000);
+        // No adapter to ask.
+        assert_eq!(on_rx6000(None, unread), OnRx6000::NotRx6000);
+    }
+}
 
 #[cfg(test)]
 mod pool_tests {
