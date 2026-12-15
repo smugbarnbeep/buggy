@@ -1509,6 +1509,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         });
         return None;
     };
+    list.tops_in_place();
     list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title
@@ -2212,6 +2213,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         count(hash, P_DROPPED);
         return false;
     }
+    list.tops_in_place();
     list.note_rt_read();
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // A slot the title wrote with another view since is let go of here.
@@ -2787,6 +2789,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let pre_barriers = pre_targets.map(pool_uav_barrier);
         // SAFETY: an open list; both structures (and the process-lifetime positions pool)
         // live while the list holds them.
+        l.tops_in_place();
         l.note_rt_write();
         unsafe {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
@@ -4021,6 +4024,43 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         return passes;
     }
+    if !rehydrate && let Some(scratch) = tops_scratch(l, &jobs, &descs, &build_memory) {
+        // Top levels alone: their builds are left for the list's submission
+        // (`crate::host::topside`), their inputs ready here.
+        if !instances_prepared.arrays.is_empty() {
+            // SAFETY: an open list.
+            // Scoped to the instance dispatch's shared writes: the pool and counts.
+            unsafe { l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, &ready.counts])) };
+        }
+        l.note_rt_write();
+        l.keep(&scratch);
+        // SAFETY: live buffers.
+        let mut at = unsafe { scratch.GetGPUVirtualAddress() };
+        let sizes = post.as_ref().map_or(0, |p| unsafe { p.resource.GetGPUVirtualAddress() });
+        let mut builds = Vec::with_capacity(descs.len());
+        for ((mut desc, _, slot), (_, need, _)) in descs.into_iter().zip(build_memory) {
+            desc.ScratchAccelerationStructureData = at;
+            at += scratch_stride(need);
+            builds.push((desc, slot.map_or(0, |s| sizes + 8 * u64::from(s))));
+        }
+        let mut held: Vec<Box<dyn std::any::Any + Send>> = Vec::new();
+        for (dest, resource, gpu, span, holds) in &tops {
+            shown_built(l, *dest, resource, *gpu, span, holds);
+            held.extend(span.clone().map(|s| Box::new(s) as Box<dyn std::any::Any + Send>));
+            held.extend(holds.clone().map(|h| Box::new(Held(h)) as Box<dyn std::any::Any + Send>));
+        }
+        if let Some(post) = &post {
+            l.keep(&post.resource);
+            held.push(Box::new(post.clone()));
+        }
+        let mut buffers = build_resources;
+        buffers.append(&mut written);
+        buffers.push(scratch);
+        l.leave_tops(crate::host::topside::Tops { builds, buffers, held });
+        return passes;
+    }
+    // (builds of before that read what these write, or the other way round)
+    l.tops_in_place();
     // The layer's scratch, for a rehydrate call's builds.
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
     let scratch = if scratch_len == 0 {
@@ -4114,6 +4154,41 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     drop(jobs);
     passes
+}
+
+/// A build's bytes in a scratch buffer of ours: whole multiples of 256.
+fn scratch_stride(need: u64) -> u64 {
+    need.max(1).next_multiple_of(256)
+}
+
+/// Whether the builds `descs` recorded on `l` may be left for its submission
+/// (`LARP_RT_TOPS_ASYNC`, `crate::host::topside`): a graphics list that has
+/// traced nothing so far (a structure bound before would be traced behind the
+/// call without a look-up), top levels alone, in the title's blocks, at
+/// addresses apart, no size of theirs asked for by the title. Their scratch
+/// then: the title's is its own again behind the list.
+#[allow(clippy::type_complexity)]
+fn tops_scratch(
+    l: &HostList,
+    jobs: &[Job],
+    descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
+    memory: &[(Result<u64, u64>, u64, u64)],
+) -> Option<ID3D12Resource> {
+    if !crate::host::topside::on() || l.compute || l.traces() {
+        return None;
+    }
+    let mut apart = BuildBatch::default();
+    let (mut at, mut fit) = (0u64, true);
+    for ((desc, k, _), &(_, need, size)) in descs.iter().zip(memory) {
+        let job = &jobs[*k];
+        let meets = apart.push(true, desc.DestAccelerationStructureData, size, at, need);
+        fit &= job.top && job.block.is_some() && job.posts.is_empty() && !meets;
+        at += scratch_stride(need);
+    }
+    if !fit {
+        return None;
+    }
+    brief_buffer(at, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch")
 }
 
 /// Instance dispatches share a pipeline and can overlap when they write
