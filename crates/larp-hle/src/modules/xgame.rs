@@ -140,20 +140,24 @@ extern "system" fn unregister(_: This, _token: u64, _wait: bool) -> bool {
     true
 }
 
-/// Accepted and dropped; the name goes to the debug log.
+/// Accepted and dropped, after the achievements have seen it (an event may report an
+/// achievement's progress); the name goes to the debug log.
 extern "system" fn write_event(
     _: This,
     _user: *const c_void,
     _service_config: *const c_char,
     _session: *const c_char,
     name: *const c_char,
-    _dimensions: *const c_char,
-    _measurements: *const c_char,
+    dimensions: *const c_char,
+    measurements: *const c_char,
 ) -> HRESULT {
     if !name.is_null() {
         // SAFETY: a non-null name is a NUL-terminated string.
         let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
         tracing::trace!(%name, "game event: dropped");
+        let dimensions = text(dimensions).unwrap_or_default();
+        let measurements = text(measurements).unwrap_or_default();
+        crate::achievements::game_event(&name, &dimensions, &measurements);
     }
     S_OK
 }

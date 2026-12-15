@@ -667,6 +667,28 @@
         "FSR quality with FSR 3.1 and 16x texture filtering: the frame rate of FSR 4 balanced with a steadier picture.": "FSR qualidade com FSR 3.1 e filtragem de texturas 16x: o FPS do FSR 4 equilibrado, com a imagem mais estável.",
         "FSR 4 on quality and 16x texture filtering: the best reconstruction of fine detail, some 2 ms a frame more on cards without FSR 4 hardware.": "FSR 4 em qualidade e filtragem de texturas 16x: a melhor reconstrução de detalhes finos, cerca de 2 ms a mais por quadro em placas sem hardware para o FSR 4.",
         "Renders at full size and lets FSR 3.1 only smooth the edges: wires and fences stay whole far away. About 10 % fewer frames than Balanced.": "Renderiza no tamanho cheio e deixa o FSR 3.1 só suavizar as bordas: fios e grades ficam inteiros ao longe. Cerca de 10 % menos quadros que o Equilibrado.",
-        "Set by hand. A preset sets the upscaler, its mode and sharpening, the game's anti-aliasing and texture filtering at once.": "Ajustado à mão. Uma predefinição muda de uma vez o upscaler, o modo e a nitidez dele, o anti-aliasing do jogo e a filtragem de texturas."
+        "Set by hand. A preset sets the upscaler, its mode and sharpening, the game's anti-aliasing and texture filtering at once.": "Ajustado à mão. Uma predefinição muda de uma vez o upscaler, o modo e a nitidez dele, o anti-aliasing do jogo e a filtragem de texturas.",
+
+        "Achievements": "Conquistas",
+        "unlocked": "desbloqueadas",
+        "{0} in progress": "{0} em andamento",
+        "The game tells the Xbox service when you earn an achievement. larp keeps that offline, here, and shows a popup in the game. Steam does not see these: they are not Steam achievements.": "O jogo avisa o serviço do Xbox quando você ganha uma conquista. O larp guarda isso offline, aqui, e mostra um popup no jogo. A Steam não vê essas conquistas: elas não são conquistas da Steam.",
+        "Popup": "Popup",
+        "Popup in the game": "Popup no jogo",
+        "A popup at the bottom of the picture when an achievement is unlocked.": "Um popup na parte de baixo da tela quando uma conquista é desbloqueada.",
+        "Test the popup": "Testar o popup",
+        "At the next start a sample popup shows about 40 seconds in.": "Na próxima vez que o jogo abrir, um popup de exemplo aparece depois de uns 40 segundos.",
+        "Shows a sample popup about 40 seconds into the next start, to see how it looks.": "Mostra um popup de exemplo uns 40 segundos depois que o jogo abrir da próxima vez, para ver como fica.",
+        "None yet. Play with this version of larp and every achievement the game reports shows here, with the date.": "Nenhuma ainda. Jogue com esta versão do larp e cada conquista que o jogo informar aparece aqui, com a data.",
+        "Name": "Nome",
+        "Give a name": "Dar nome",
+        "Description": "Descrição",
+        "Achievement {0}": "Conquista {0}",
+        "Unlocked on {0}": "Desbloqueada em {0}",
+        "{0}% done": "{0}% concluída",
+        "Check": "Verificação",
+        "What the game sent": "O que o jogo enviou",
+        "Nothing yet. After you play, the online calls and game events the game made show here: an achievement shows as a call ending in /update.": "Nada ainda. Depois que você jogar, as chamadas online e os eventos que o jogo fez aparecem aqui: uma conquista aparece como uma chamada terminando em /update.",
+        "Open folder": "Abrir pasta"
     }
 }

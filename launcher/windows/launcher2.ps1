@@ -1486,6 +1486,100 @@ function Show-Tools {
     }
 }
 
+# --- achievements: what the game reported (larp.exe writes it beside settings.ini), names the player gives them, the popup ---
+$achDir = Join-Path $Root 'data\7952987A'
+$script:achEditing = ''
+function Read-Achievements {
+    # achievements.log: time (seconds since 1970, UTC) <tab> id <tab> percent <tab> source; the highest percent of each id, and when it got there
+    $all = @{}
+    $file = Join-Path $achDir 'achievements.log'
+    if (-not (Test-Path $file)) { return @() }
+    foreach ($entry in [IO.File]::ReadAllLines($file)) {
+        $p = $entry -split "`t"
+        if ($p.Count -lt 3) { continue }
+        $t = 0L; $pc = 0
+        if (-not [long]::TryParse($p[0], [ref]$t) -or -not [int]::TryParse($p[2], [ref]$pc) -or -not $p[1].Trim()) { continue }
+        $id = $p[1].Trim(); $o = $all[$id]
+        if (-not $o) { $o = [pscustomobject]@{ id = $id; percent = -1; at = 0L; first = $t }; $all[$id] = $o }
+        if ($pc -gt $o.percent) { $o.percent = $pc; $o.at = $t }
+    }
+    $names = Read-Ini (Join-Path $achDir 'achievement-names.ini') '^\s*[;#]'
+    foreach ($o in $all.Values) {
+        $n = [string]$names[$o.id.ToLowerInvariant()]; $name, $about = $n -split '\|', 2
+        $o | Add-Member name ([string]$name).Trim(); $o | Add-Member about ([string]$about).Trim()
+    }
+    @($all.Values | Sort-Object @{ e = { $_.percent -ge 100 }; Descending = $true }, @{ e = { $_.at }; Descending = $true })
+}
+function Name-Achievement([string]$id, [string]$name, [string]$about) {
+    $clean = { param($s) ($s -replace '[\r\n|=]', ' ').Trim() }
+    $name = & $clean $name; $about = & $clean $about
+    Write-Ini (Join-Path $achDir 'achievement-names.ini') @{ $id = $(if ($about) { "$name | $about" } else { $name }) }
+}
+function Achievement-Popup { -not ((Read-Ini (Join-Path $achDir 'achievements.ini'))['popup'] -in 'off', '0', 'false', 'no') }
+function Plain([string]$s, $size = 14, $color = $null, $weight = 'Normal') { $t = Text '' $size $color $weight; $t.Text = $s; $t }
+function Show-Achievements {
+    $c = $ui.Content; $list = Read-Achievements
+    $done = @($list | Where-Object { $_.percent -ge 100 })
+    $big = New-Object Windows.Controls.StackPanel; $big.Orientation = 'Horizontal'; $big.Margin = '0,6,0,4'
+    $n = Plain "$($done.Count)" 40 $ink 'SemiBold'; [void]$big.Children.Add($n)
+    $l = Text 'unlocked' 15 $muted; $l.VerticalAlignment = 'Bottom'; $l.Margin = '10,0,0,9'; [void]$big.Children.Add($l)
+    $going = @($list | Where-Object { $_.percent -lt 100 }).Count
+    if ($going) { $g = Text "$going in progress" 15 $muted; $g.VerticalAlignment = 'Bottom'; $g.Margin = '24,0,0,9'; [void]$big.Children.Add($g) }
+    [void]$c.Children.Add($big)
+    $a = Text 'The game tells the Xbox service when you earn an achievement. larp keeps that offline, here, and shows a popup in the game. Steam does not see these: they are not Steam achievements.' 13 $muted; $a.MaxWidth = 640; $a.HorizontalAlignment = 'Left'; [void]$c.Children.Add($a)
+    [void]$c.Children.Add((Heading 'Popup'))
+    [void]$c.Children.Add((Plain-Row 'Popup in the game' 'A popup at the bottom of the picture when an achievement is unlocked.' (Segs @(@('on', 'on'), @('off', 'off')) $(if (Achievement-Popup) { 'on' } else { 'off' }) { param($s, $e) Write-Ini (Join-Path $achDir 'achievements.ini') @{ popup = $s.Tag } })))
+    $test = Btn 'Test the popup' $null {
+        New-Item -ItemType Directory -Force $achDir | Out-Null; [IO.File]::WriteAllText((Join-Path $achDir 'achievement-test'), '', $utf8)
+        Say 'At the next start a sample popup shows about 40 seconds in.'
+    }
+    [void]$c.Children.Add((Plain-Row 'Test the popup' 'Shows a sample popup about 40 seconds into the next start, to see how it looks.' $test))
+    [void]$c.Children.Add((Heading 'Achievements'))
+    if (-not $list.Count) {
+        $t = Text 'None yet. Play with this version of larp and every achievement the game reports shows here, with the date.' 14 $muted; $t.Margin = '0,8,0,0'; [void]$c.Children.Add($t)
+    }
+    foreach ($o in $list) {
+        $left = New-Object Windows.Controls.StackPanel
+        if ($script:achEditing -eq $o.id) {
+            $box = New-Object Windows.Controls.TextBox; $box.Style = $win.Resources['Box']; $box.Width = 320; $box.HorizontalAlignment = 'Left'; $box.Text = $o.name; $box.MaxLength = 60
+            $box2 = New-Object Windows.Controls.TextBox; $box2.Style = $win.Resources['Box']; $box2.Width = 420; $box2.HorizontalAlignment = 'Left'; $box2.Text = $o.about; $box2.MaxLength = 140; $box2.Margin = '0,6,0,0'
+            $box.Tag = @($o.id, $box, $box2); $box2.Tag = $box.Tag
+            $keys = { param($s, $e) if ($e.Key -eq 'Return') { Name-Achievement $s.Tag[0] $s.Tag[1].Text $s.Tag[2].Text; $script:achEditing = ''; Queue-Render } elseif ($e.Key -eq 'Escape') { $script:achEditing = ''; Queue-Render } }
+            $box.Add_KeyDown($keys); $box2.Add_KeyDown($keys)
+            $box.Add_Loaded({ param($s, $e) [void]$s.Focus(); $s.SelectAll() })
+            [void]$left.Children.Add((Text 'Name' 12 $dim)); [void]$left.Children.Add($box)
+            $d = Text 'Description' 12 $dim; $d.Margin = '0,8,0,0'; [void]$left.Children.Add($d); [void]$left.Children.Add($box2)
+            $right = Btn 'Save' $box.Tag { param($s, $e) Name-Achievement $s.Tag[0] $s.Tag[1].Text $s.Tag[2].Text; $script:achEditing = ''; Queue-Render } -Light
+        } else {
+            $title = $(if ($o.name) { Plain $o.name 15 $null 'Medium' } else { Text "Achievement $($o.id)" 15 $null 'Medium' })
+            [void]$left.Children.Add($title)
+            if ($o.about) { $t = Plain $o.about 13 $muted; $t.Margin = '0,2,0,0'; [void]$left.Children.Add($t) }
+            $when = [DateTimeOffset]::FromUnixTimeSeconds($o.at).LocalDateTime.ToString('g')
+            $state = $(if ($o.percent -ge 100) { Tr "Unlocked on {0}" } else { Tr "{0}% done" }) -replace '\{0\}', $(if ($o.percent -ge 100) { $when } else { "$($o.percent)" })
+            $meta = Plain "$state$($dot)ID $($o.id)" 12 $(if ($o.percent -ge 100) { $accent } else { $dim }); $meta.Margin = '0,3,0,0'; [void]$left.Children.Add($meta)
+            if ($o.percent -lt 100) {
+                $bar = New-Object Windows.Controls.ProgressBar; $bar.Value = $o.percent; $bar.Height = 4; $bar.Width = 240; $bar.HorizontalAlignment = 'Left'; $bar.Margin = '0,6,0,0'; $bar.Foreground = $accent; $bar.Background = $line; $bar.BorderThickness = '0'
+                [void]$left.Children.Add($bar)
+            }
+            $right = Btn 'Give a name' $o.id { param($s, $e) $script:achEditing = [string]$s.Tag; Queue-Render } -Small
+        }
+        [void]$c.Children.Add((Frame-Row $left $right '0,12'))
+    }
+    [void]$c.Children.Add((Heading 'Check'))
+    $calls = Join-Path $achDir 'achievement-calls.log'
+    $tail = @(); if (Test-Path $calls) { $tail = @([IO.File]::ReadAllLines($calls) | Select-Object -Last 12) }
+    $box = New-Object Windows.Controls.StackPanel
+    if ($tail.Count) {
+        foreach ($entry in $tail) {
+            $p = $entry -split "`t", 2; $t = 0L
+            $at = $(if ($p.Count -eq 2 -and [long]::TryParse($p[0], [ref]$t)) { [DateTimeOffset]::FromUnixTimeSeconds($t).LocalDateTime.ToString('T') + '  ' } else { '' })
+            $text = $at + $p[-1]; if ($text.Length -gt 160) { $text = $text.Substring(0, 160) + '...' }
+            $m = Mono '' 11; $m.Text = $text; $m.TextWrapping = 'NoWrap'; [void]$box.Children.Add($m)
+        }
+    } else { [void]$box.Children.Add((Text 'Nothing yet. After you play, the online calls and game events the game made show here: an achievement shows as a call ending in /update.' 13 $muted)) }
+    [void]$c.Children.Add((Info-Row 'What the game sent' $box (Btn 'Open folder' $null { New-Item -ItemType Directory -Force $achDir | Out-Null; Start-Process explorer.exe $achDir } -Small)))
+}
+
 # --- the pages ---
 function Show-Rows($sections, [string]$q = '') {
     $c = $ui.Content
@@ -1515,6 +1609,7 @@ function Render([bool]$keep = $false) {
         Show-Rows $hits $q
     } elseif ($script:tab -eq 'Play') { Show-Play }
     elseif ($script:tab -eq 'Benchmark') { Show-Bench }
+    elseif ($script:tab -eq 'Achievements') { Show-Achievements }
     else {
         if ($script:tab -eq 'Maintenance') { Show-Tools }
         $t = $data.tabs | Where-Object { $_.name -eq $script:tab -and -not $_.hidden } | Select-Object -First 1
@@ -1565,7 +1660,7 @@ Add-Key 'F9' 'Performance panel' 'Shows the performance panel: fps, frame times,
 Add-Key 'F10' 'Settings' 'Opens the settings menu in the game: picture, upscaling, frame rate and controls, changed live.'
 Add-Key 'F11' 'Stop benchmark' 'Ends a route recording, or stops a benchmark run (Esc stops a run too).'
 foreach ($c in $script:keyCells) { [void]$ui.Keys.Children.Add($c) }
-Add-Nav 'Play' $true; Add-Nav 'Benchmark'
+Add-Nav 'Play' $true; Add-Nav 'Benchmark'; Add-Nav 'Achievements'
 $group = ''
 foreach ($t in $data.tabs) {
     if ($t.hidden) { continue }

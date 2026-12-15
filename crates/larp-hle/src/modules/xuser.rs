@@ -219,18 +219,24 @@ extern "system" fn token_async(
     _: This,
     _: Handle,
     _options: u32,
-    _method: *const c_char,
+    method: *const c_char,
     url: *const c_char,
     _header_count: usize,
     _headers: *const c_void,
-    _body_size: usize,
-    _body: *const c_void,
+    body_size: usize,
+    body: *const c_void,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        url = text(url).unwrap_or_default(),
-        "token and signature: offline"
-    );
+    let url = text(url).unwrap_or_default();
+    tracing::debug!(url, "token and signature: offline");
+    // The request goes nowhere, but what it says is kept: an achievement's progress is one.
+    let body = if body.is_null() || body_size == 0 || body_size > 1 << 20 {
+        &[][..]
+    } else {
+        // SAFETY: the title passes `body_size` readable bytes at `body`.
+        unsafe { std::slice::from_raw_parts(body.cast::<u8>(), body_size) }
+    };
+    crate::achievements::service_call(&text(method).unwrap_or_default(), &url, body);
     xasync::finished(block, (&raw const TOKEN).cast(), FAILED_TO_GET_TOKEN)
 }
 extern "system" fn token_size(_: This, block: *mut AsyncBlock, out: *mut usize) -> HRESULT {

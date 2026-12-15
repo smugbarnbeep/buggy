@@ -6,6 +6,7 @@
 mod canvas;
 mod paint;
 mod small;
+pub(super) mod toast;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};

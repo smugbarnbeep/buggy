@@ -6,6 +6,10 @@
         "en-GB"
     ],
     "messages": {
+        "achievement.test.detail": "This is how an achievement shows while you play.",
+        "achievement.test.name": "Popup test",
+        "achievement.unlocked": "Achievement unlocked",
+        "achievement.unnamed": "Achievement {0}",
         "advisor.nv_heap_fix": "[advisor] Fix once from an Administrator PowerShell: larp.exe nv-profile --mb 2048",
         "advisor.nv_heap_warn": "[advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).",
         "advisor.ram_below_rated": "[advisor] Desktop RAM is running at {0} MT/s (rated {1} MT/s — XMP/EXPO appears off in BIOS).",
