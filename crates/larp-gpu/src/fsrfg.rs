@@ -257,6 +257,76 @@ fn transfer_and_luminance(picture: DXGI_FORMAT) -> (u32, [f32; 2]) {
     }
 }
 
+/// Why the host device is not given to the runtime, if it is not: it is
+/// removed. Frame generation then makes objects of a device that makes
+/// none and calls them through the null it got (an access violation in
+/// `amd_fidelityfx_framegeneration_dx12.dll` after a GPU reset).
+fn device_gone() -> Option<String> {
+    crate::descriptor::host::device_removed().map(|why| format!("the host device is removed ({why})"))
+}
+
+/// Why a context for pictures of `size` in the runtime's surface format
+/// `format`, from inputs of `render` at most, is not asked of the runtime,
+/// if it is not: a size of nothing, inputs larger than the pictures or a
+/// format the runtime has no name for (0, [`ffx::surface_format`]). What it
+/// would make of such a description it does not always return as an error.
+fn unfit_context(size: [u32; 2], render: [u32; 2], format: u32) -> Option<String> {
+    let [w, h] = size;
+    let [rw, rh] = render;
+    if w == 0 || h == 0 || rw == 0 || rh == 0 {
+        return Some(format!("a size of nothing (pictures {w}x{h}, inputs {rw}x{rh})"));
+    }
+    if rw > w || rh > h {
+        return Some(format!("inputs of {rw}x{rh}, larger than the pictures of {w}x{h}"));
+    }
+    if format == 0 {
+        return Some("a picture format the runtime has no name for".to_owned());
+    }
+    None
+}
+
+/// Why a frame is not given to a context `made` for pictures of a size and
+/// inputs of a size at most, if it is not: its pictures (`size`, and the
+/// title's picture and the generated one's texture, `ours`) are not of the
+/// context's size, its inputs `render` are of nothing or past the most, or
+/// its depth or motion vector texture (`inputs`) is smaller than the part
+/// of it the frame uses (the runtime would read outside it).
+fn unfit_frame(made: [[u32; 2]; 2], size: [u32; 2], render: [u32; 2], inputs: [[u32; 2]; 2], ours: [[u32; 2]; 2]) -> Option<String> {
+    let [made_size, max_render] = made;
+    let [depth, vectors] = inputs;
+    let [picture, output] = ours;
+    let fits = |inner: [u32; 2], outer: [u32; 2]| inner[0] <= outer[0] && inner[1] <= outer[1];
+    let text = |s: [u32; 2]| format!("{}x{}", s[0], s[1]);
+    if size != made_size || picture != made_size || output != made_size {
+        return Some(format!(
+            "pictures of {} (ours {} and {}) given to a context made for {}",
+            text(size),
+            text(picture),
+            text(output),
+            text(made_size)
+        ));
+    }
+    if render[0] == 0 || render[1] == 0 || !fits(render, max_render) {
+        return Some(format!("inputs of {} given to a context made for {} at most", text(render), text(max_render)));
+    }
+    if !fits(render, depth) || !fits(render, vectors) {
+        return Some(format!(
+            "inputs of {} in a depth texture of {} and a motion vector texture of {}",
+            text(render),
+            text(depth),
+            text(vectors)
+        ));
+    }
+    None
+}
+
+/// The width and height of a texture.
+fn dims(texture: &ID3D12Resource) -> [u32; 2] {
+    // SAFETY: a live resource.
+    let desc = unsafe { texture.GetDesc() };
+    [u32::try_from(desc.Width).unwrap_or(u32::MAX), desc.Height]
+}
+
 /// `ffxCreateContextDescFrameGenerationSwapChainWrapDX12`.
 #[repr(C)]
 struct WrapDx12 {
@@ -396,6 +466,10 @@ pub(crate) fn fits() -> bool {
 /// context, whose handle is the user context.
 unsafe extern "C" fn generation_callback(params: *mut Header, context: *mut c_void) -> u32 {
     let Some(api) = ffx::api() else { return ffx::ERROR };
+    // As [`Context::generate`]: not on a removed device.
+    if device_gone().is_some() {
+        return ffx::ERROR;
+    }
     let mut handle: ffx::Context = context;
     // SAFETY: the runtime's description and a live context of ours (the
     // swap chain is told to stop calling before it is destroyed).
@@ -642,6 +716,9 @@ unsafe extern "C" fn present_callback(params: *mut PresentParams, _context: *mut
 /// A frame generation context of the runtime's.
 pub(crate) struct Context {
     handle: ffx::Context,
+    /// The pictures' size and the largest inputs it was made for.
+    size: [u32; 2],
+    max_render: [u32; 2],
     /// The swap chain it was configured onto under AMD's swap chain (0: none).
     configured_onto: AtomicUsize,
     /// The number of the next frame given to it.
@@ -775,6 +852,12 @@ impl Context {
         pinned: Option<u64>,
     ) -> Result<Context, String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
+        if let Some(why) = device_gone() {
+            return Err(why);
+        }
+        if let Some(why) = unfit_context(size, render, ffx::surface_format(format)) {
+            return Err(format!("the context is not asked for: {why}"));
+        }
         // One creation, with the chain made anew for it: the version of the headers, the
         // pinned version if any, the backend.
         let create = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
@@ -830,13 +913,40 @@ impl Context {
                 tracing::warn!(provider, ?wanted, ?swapped, "FSR frame generation fixes: AMD's passes not found; off");
             }
         }
-        Ok(Context { handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), paused: Default::default(), provider, memory, patched: swapped })
+        Ok(Context {
+            handle,
+            size,
+            max_render: render,
+            configured_onto: AtomicUsize::new(0),
+            next: AtomicU64::new(0),
+            paused: Default::default(),
+            provider,
+            memory,
+            patched: swapped,
+        })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;
     /// Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
+        // Before the frame's number is taken and anything is configured: a frame not given
+        // leaves the context as it was.
+        if let Some(why) = device_gone() {
+            return Err(why);
+        }
+        let unfit = unfit_frame(
+            [self.size, self.max_render],
+            f.size,
+            f.render,
+            [dims(f.depth), dims(f.vectors)],
+            [dims(f.picture), dims(f.output)],
+        );
+        if let Some(why) = unfit {
+            // Under AMD's swap chain: nothing generated before this picture either.
+            self.pause();
+            return Err(format!("the frame is not given to the context: {why}"));
+        }
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
@@ -945,6 +1055,46 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_context_is_asked_only_for_sizes_and_a_format_it_can_take() {
+        // The run that crashed (vodka-rdna): 2560x1440 pictures
+        // (R8G8B8A8_UNORM, 10 to the runtime) from FSR Quality's 1712x960.
+        assert_eq!(unfit_context([2560, 1440], [1712, 960], 10), None);
+        assert_eq!(unfit_context([2560, 1440], [2560, 1440], 10), None);
+        // One of larp-amd's: 3440x1440 from 2000x832.
+        assert_eq!(unfit_context([3440, 1440], [2000, 832], 10), None);
+        assert!(unfit_context([0, 1440], [1712, 960], 10).is_some());
+        assert!(unfit_context([2560, 1440], [1712, 0], 10).is_some());
+        assert!(unfit_context([1712, 960], [2560, 1440], 10).is_some());
+        assert!(unfit_context([2560, 1440], [1712, 960], 0).is_some());
+        // The formats the layer's pictures come in have names.
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+        for format in [DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT] {
+            assert_eq!(unfit_context([2560, 1440], [1712, 960], ffx::surface_format(format)), None, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn a_frame_is_given_only_as_the_context_was_made() {
+        let (size, render) = ([2560, 1440], [1712, 960]);
+        let made = [size, render];
+        // Inputs in textures of the render size or larger (the part the
+        // frame uses at their top left), motion vectors at either size.
+        assert_eq!(unfit_frame(made, size, render, [render, render], [size, size]), None);
+        assert_eq!(unfit_frame(made, size, render, [size, size], [size, size]), None);
+        assert_eq!(unfit_frame(made, size, [1280, 720], [render, render], [size, size]), None);
+        // Pictures of another size than the context's, or ours not of it.
+        assert!(unfit_frame(made, [3840, 2160], render, [render, render], [size, size]).is_some());
+        assert!(unfit_frame(made, size, render, [render, render], [[3840, 2160], size]).is_some());
+        assert!(unfit_frame(made, size, render, [render, render], [size, render]).is_some());
+        // Inputs past the most the context was made for, or of nothing.
+        assert!(unfit_frame(made, size, [1968, 1104], [size, size], [size, size]).is_some());
+        assert!(unfit_frame(made, size, [0, 960], [render, render], [size, size]).is_some());
+        // A depth or motion vector texture smaller than the part used.
+        assert!(unfit_frame(made, size, render, [[1280, 720], render], [size, size]).is_some());
+        assert!(unfit_frame(made, size, render, [render, [1712, 720]], [size, size]).is_some());
+    }
 
     #[test]
     fn a_picture_gets_its_own_frames_interface() {

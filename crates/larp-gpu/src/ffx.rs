@@ -284,6 +284,10 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
 /// newest first as the runtime lists them: (id, name).
 pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
     let (Some(api), Some(host)) = (api(), crate::host::host()) else { return Vec::new() };
+    // Not on a removed device: the query enters the provider on it, twice.
+    if crate::descriptor::host::device_removed().is_some() {
+        return Vec::new();
+    }
     let mut count = 0u64;
     let mut q = GetVersions {
         header: Header::new(QUERY_GET_VERSIONS),
