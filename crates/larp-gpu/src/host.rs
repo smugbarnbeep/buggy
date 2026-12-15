@@ -6547,17 +6547,6 @@ impl Drop for MmcssGuard {
     }
 }
 
-/// Only the audio decoder joins the audio scheduling class. Keep the
-/// registration on its original thread and leave the system policy alone.
-pub fn audio_mmcss() -> Option<impl Drop> {
-    if on_wine() { return None; }
-    let fns = avrt_fns()?;
-    let mut index = 0u32;
-    // SAFETY: the task name is nul terminated and the index is writable.
-    let handle = unsafe { (fns.set)(w!("Audio").as_ptr(), &mut index) };
-    (!handle.is_null()).then(|| MmcssGuard { task_handle: Some(handle) })
-}
-
 /// Elevates the current worker thread (`larp-relay` / `larp-land`): defaults
 /// to `THREAD_PRIORITY_ABOVE_NORMAL` on all CPUs to avoid Windows MMCSS
 /// real-time priority inversions (especially on hybrid P+E CPUs; credit:
