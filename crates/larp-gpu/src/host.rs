@@ -2096,6 +2096,9 @@ fn create() -> windows::core::Result<Host> {
             Type: D3D12_COMMAND_LIST_TYPE_COPY,
             ..Default::default()
         })?;
+        name(&queue, || "host graphics queue".into());
+        name(&compute, || "host compute queue".into());
+        name(&copy_queue, || "host copy queue".into());
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
@@ -3251,8 +3254,10 @@ pub(crate) fn heap_kind(resource: &ID3D12Resource) -> String {
 /// Whether host objects are named: with device-removed data on, whose
 /// report names the allocations a page fault hit; with NVIDIA's Aftermath
 /// on (`crate::aftermath`, a build with the `aftermath` feature), whose dump names the resource a faulting
-/// address lay in, alive or destroyed; or with `LARP_NAME_OBJECTS` set
-/// (in every build), for a report taken outside the program: the same dump
+/// address lay in, alive or destroyed; with `LARP_D3D12_DEBUG` set (not to
+/// `0`), so that the debug layer's messages say which object they mean; or
+/// with `LARP_NAME_OBJECTS` set (in every build), for a report taken
+/// outside the program: the same dump
 /// through Nsight's crash-dump monitor (under vkd3d-proton the names reach
 /// the driver only with `debug_utils` in `VKD3D_CONFIG`).
 /// `crate::aftermath::wanted`, in a build with the `aftermath` feature.
@@ -3266,7 +3271,11 @@ fn aftermath_wanted() -> bool {
 pub(crate) fn names_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        dred_hw_on() || aftermath_wanted() || std::env::var_os("LARP_NAME_OBJECTS").is_some()
+        dred_hw_on()
+            || aftermath_wanted()
+            || std::env::var_os("LARP_NAME_OBJECTS").is_some()
+            // The debug layer's messages name the queues and a resource by address.
+            || std::env::var_os("LARP_D3D12_DEBUG").is_some_and(|v| v.to_str().is_none_or(|v| v.trim() != "0"))
     })
 }
 
@@ -16527,6 +16536,7 @@ impl Host {
         if data.is_null() {
             return None;
         }
+        name(&buffer, || "the fed graphics heap, mapped in the card's memory".into());
         note_buffer("the fed graphics heap, mapped in the card's memory", &buffer, size);
         Some((buffer, heap, data.cast()))
     }
