@@ -347,17 +347,20 @@ pub fn row_texts(row: Row) -> (String, String, String) {
                 None => "The route's file is no longer there.".to_owned(),
             },
         ),
-        Row::Record => {
-            let next = routes().last().map_or(1, |last| last + 2);
-            (
-                "Record a new route".to_owned(),
-                "Record".to_owned(),
-                format!(
-                    "Records the camera's ride while you play, from when this menu closes until F11 (on foot or in a car, as you are). It is kept as route {next}; the routes there are stay as they are."
-                ),
-            )
-        }
+        // The texts of the new menu's row; the file the recording is kept in
+        // (its number, as `start_record` picks it) after them, in no language.
+        Row::Record => (
+            t("look.bench.record.label"),
+            t("look.bench.record.value"),
+            record_about(&t("look.bench.record.about"), routes().last().map_or(0, |last| last + 1)),
+        ),
     }
+}
+
+/// The record row's text: `about` (translated) and the file the recording
+/// will be kept in, `route-<n>.txt` of the next free route.
+fn record_about(about: &str, route: usize) -> String {
+    format!("{about} ({})", route_name(route))
 }
 
 /// What the row does. `Ok(true)`: the menu closes (the game is played, or shows the ride,
@@ -1384,5 +1387,16 @@ mod tests {
     fn the_stamp_is_the_date() {
         assert_eq!(stamp(0), "1970-01-01 00:00:00");
         assert_eq!(stamp(1_796_915_123), "2026-12-10 15:05:23");
+    }
+
+    #[test]
+    fn the_record_row_says_its_text_and_the_next_routes_file() {
+        // No route yet: route-1.txt; after routes 1 and 2 (numbers 0 and 1): route-3.txt.
+        assert_eq!(record_about("Records the ride.", 0), "Records the ride. (route-1.txt)");
+        assert_eq!(record_about("Nimmt die Fahrt auf.", 2), "Nimmt die Fahrt auf. (route-3.txt)");
+        // The row's texts are the new menu's keys, which every language has.
+        for key in ["look.bench.record.label", "look.bench.record.value", "look.bench.record.about"] {
+            assert!(larp_core::i18n::lookup(key).is_some(), "{key}");
+        }
     }
 }
