@@ -49,6 +49,8 @@ const SCRATCH_BYTES: u64 = 8 * 1024 * 1024;
 struct Scratch<T> {
     buffer: T,
     used: AtomicU64,
+    /// `LARP_DETILE_FRAME_ARENAS`: the frame of the latest reservation.
+    frame: AtomicU64,
 }
 // A burst of high-detail textures used to allocate an unlimited number of
 // default-heap buffers on storage workers, then release them on the next
@@ -73,16 +75,34 @@ impl<T> ScratchPool<T> {
 
 static SCRATCH: Mutex<ScratchPool<ID3D12Resource>> = Mutex::new(ScratchPool::new());
 
+/// `LARP_DETILE_FRAME_ARENAS=1`: reservations pick their arena by frame
+/// (port of vodka 0.7.3). Off: the first arena with room, as before.
+fn frame_arenas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_DETILE_FRAME_ARENAS").is_some_and(|v| v == "1"))
+}
+
 fn output_buffer(
     bytes: u64,
     make: impl FnOnce(u64) -> Option<ID3D12Resource>,
 ) -> Option<(ID3D12Resource, u64, Arc<Scratch<ID3D12Resource>>)> {
-    output_buffer_in(&SCRATCH, bytes, make)
+    let frame = frame_arenas().then(crate::frame::current);
+    output_buffer_in(&SCRATCH, bytes, frame, make)
 }
 
+/// `frame`: the current frame with `LARP_DETILE_FRAME_ARENAS`, `None`
+/// without. By the first arena with room, an arena still in flight from an
+/// earlier frame takes the next frames' small reservations too, so it stays
+/// in flight while streaming goes on and its `used` only grows: larger mips
+/// then find no room in either arena and are detiled on the CPU. By frame, a
+/// reservation packs into an arena of its own frame, else takes a retired
+/// arena, else makes one; only at the limit does it share an earlier
+/// frame's arena, and only one under half full, so a nearly full arena
+/// retires at its fence.
 fn output_buffer_in<T: Clone>(
     scratch: &Mutex<ScratchPool<T>>,
     bytes: u64,
+    frame: Option<u64>,
     make: impl FnOnce(u64) -> Option<T>,
 ) -> Option<(T, u64, Arc<Scratch<T>>)> {
     let len = bytes.checked_next_multiple_of(512)?;
@@ -90,20 +110,51 @@ fn output_buffer_in<T: Clone>(
         return None;
     }
     let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
-    for arena in &pool.arenas {
-        // The pool is the only owner once all submitted work has retired.
-        // Only this lock can hand out a new reservation on an idle arena.
-        let at = if Arc::strong_count(arena) == 1 {
-            0
-        } else {
-            arena.used.load(Ordering::Relaxed)
-        };
-        if at + len <= SCRATCH_BYTES {
-            arena.used.store(at + len, Ordering::Relaxed);
-            return Some((arena.buffer.clone(), at, arena.clone()));
+    if let Some(frame) = frame {
+        // An arena in flight with this frame's reservations: they share one hold.
+        for arena in &pool.arenas {
+            if Arc::strong_count(arena) > 1 && arena.frame.load(Ordering::Relaxed) == frame {
+                let at = arena.used.load(Ordering::Relaxed);
+                if at + len <= SCRATCH_BYTES {
+                    arena.used.store(at + len, Ordering::Relaxed);
+                    return Some((arena.buffer.clone(), at, arena.clone()));
+                }
+            }
+        }
+        // A retired arena before one an earlier frame still holds.
+        for arena in &pool.arenas {
+            if Arc::strong_count(arena) == 1 {
+                arena.used.store(len, Ordering::Relaxed);
+                arena.frame.store(frame, Ordering::Relaxed);
+                return Some((arena.buffer.clone(), 0, arena.clone()));
+            }
+        }
+    } else {
+        for arena in &pool.arenas {
+            // The pool is the only owner once all submitted work has retired.
+            // Only this lock can hand out a new reservation on an idle arena.
+            let at = if Arc::strong_count(arena) == 1 {
+                0
+            } else {
+                arena.used.load(Ordering::Relaxed)
+            };
+            if at + len <= SCRATCH_BYTES {
+                arena.used.store(at + len, Ordering::Relaxed);
+                return Some((arena.buffer.clone(), at, arena.clone()));
+            }
         }
     }
     if pool.creating || pool.arenas.len() >= SCRATCH_ARENAS {
+        let frame = frame?;
+        // At the limit: an earlier frame's arena while it is under half full.
+        for arena in &pool.arenas {
+            let at = arena.used.load(Ordering::Relaxed);
+            if Arc::strong_count(arena) > 1 && at < SCRATCH_BYTES / 2 && at + len <= SCRATCH_BYTES {
+                arena.used.store(at + len, Ordering::Relaxed);
+                arena.frame.store(frame, Ordering::Relaxed);
+                return Some((arena.buffer.clone(), at, arena.clone()));
+            }
+        }
         return None;
     }
     pool.creating = true;
@@ -114,6 +165,7 @@ fn output_buffer_in<T: Clone>(
     let arena = Arc::new(Scratch {
         buffer: buffer?,
         used: AtomicU64::new(len),
+        frame: AtomicU64::new(frame.unwrap_or(0)),
     });
     pool.arenas.push(arena.clone());
     Some((arena.buffer.clone(), 0, arena))
@@ -317,33 +369,94 @@ mod tests {
 
     #[test]
     fn scratch_pool_bounds_bursts_and_reuses_only_retired_space() {
-        let pool = Mutex::new(ScratchPool::new());
-        let make = |size| pool.try_lock().ok().map(|_| size);
-        let reserve = |size| output_buffer_in(&pool, size, make);
-        let first = reserve(1).unwrap();
-        let rest = reserve(SCRATCH_BYTES - 512).unwrap();
-        assert_eq!(rest.1, 512);
-        assert!(Arc::ptr_eq(&first.2, &rest.2));
-        let second = reserve(SCRATCH_BYTES).unwrap();
-        assert!(!Arc::ptr_eq(&first.2, &second.2));
-        drop(first);
-        assert!(reserve(512).is_none());
-        drop(rest);
-        let reused = output_buffer_in(&pool, 512, |_| panic!("should reuse")).unwrap();
-        assert_eq!(reused.1, 0);
-        assert!(!Arc::ptr_eq(&second.2, &reused.2));
-        assert!(reserve(SCRATCH_BYTES + 1).is_none());
-        assert!(reserve(u64::MAX).is_none());
+        // The same within one frame, whether reservations pick by frame or not.
+        for frame in [None, Some(1)] {
+            let pool = Mutex::new(ScratchPool::new());
+            let make = |size| pool.try_lock().ok().map(|_| size);
+            let reserve = |size| output_buffer_in(&pool, size, frame, make);
+            let first = reserve(1).unwrap();
+            let rest = reserve(SCRATCH_BYTES - 512).unwrap();
+            assert_eq!(rest.1, 512);
+            assert!(Arc::ptr_eq(&first.2, &rest.2));
+            let second = reserve(SCRATCH_BYTES).unwrap();
+            assert!(!Arc::ptr_eq(&first.2, &second.2));
+            drop(first);
+            assert!(reserve(512).is_none());
+            drop(rest);
+            let reused = output_buffer_in(&pool, 512, frame, |_| panic!("should reuse")).unwrap();
+            assert_eq!(reused.1, 0);
+            assert!(!Arc::ptr_eq(&second.2, &reused.2));
+            assert!(reserve(SCRATCH_BYTES + 1).is_none());
+            assert!(reserve(u64::MAX).is_none());
+        }
     }
 
     #[test]
     fn scratch_allocation_is_unlocked_and_failure_allows_retry() {
-        let pool = Mutex::new(ScratchPool::<u64>::new());
-        assert!(output_buffer_in(&pool, 512, |_| {
-            assert!(output_buffer_in(&pool, 512, |_| panic!("concurrent allocation")).is_none());
-            None
-        }).is_none());
-        assert!(output_buffer_in(&pool, 512, Some).is_some());
+        for frame in [None, Some(1)] {
+            let pool = Mutex::new(ScratchPool::<u64>::new());
+            assert!(output_buffer_in(&pool, 512, frame, |_| {
+                assert!(output_buffer_in(&pool, 512, frame, |_| panic!("concurrent allocation")).is_none());
+                None
+            }).is_none());
+            assert!(output_buffer_in(&pool, 512, frame, Some).is_some());
+        }
+    }
+
+    // Port of vodka 0.7.3's test, scaled to 8 MiB arenas.
+    #[test]
+    fn scratch_pool_avoids_repinning_nearly_full_older_frame_arenas() {
+        const SMALL: u64 = 256 << 10;
+        let pool = Mutex::new(ScratchPool::new());
+        let make = |size| Some(size);
+        // Frame 1 fills arena 0 past half (6 of 8 MiB).
+        let frame1 = output_buffer_in(&pool, SCRATCH_BYTES * 3 / 4, Some(1), make).unwrap();
+        assert_eq!(frame1.1, 0);
+        // Frame 2 while frame 1 is in flight: a small mip does not pin arena 0
+        // again, so arena 0 retires once frame 1 is done.
+        let frame2 = output_buffer_in(&pool, SMALL, Some(2), make).unwrap();
+        assert!(!Arc::ptr_eq(&frame1.2, &frame2.2));
+        assert_eq!(frame2.1, 0);
+        // The same frame's mips pack into frame 2's arena.
+        let frame2_b = output_buffer_in(&pool, SMALL, Some(2), |_| panic!("pack same frame")).unwrap();
+        assert!(Arc::ptr_eq(&frame2.2, &frame2_b.2));
+        assert_eq!(frame2_b.1, SMALL);
+        // Frame 3 with both in flight at the limit: arena 0 is over half full
+        // and is passed over; arena 1 is under half and is shared.
+        let frame3 = output_buffer_in(&pool, 2 * SMALL, Some(3), |_| panic!("at limit")).unwrap();
+        assert!(Arc::ptr_eq(&frame2.2, &frame3.2));
+        assert_eq!(frame3.1, 2 * SMALL);
+        // Once frame 1 retires, arena 0 starts over at 0.
+        drop(frame1);
+        let reused = output_buffer_in(&pool, 1 << 20, Some(4), |_| panic!("reuse idle")).unwrap();
+        assert_eq!(reused.1, 0);
+        assert!(!Arc::ptr_eq(&frame2.2, &reused.2));
+    }
+
+    #[test]
+    fn scratch_pool_without_frames_keeps_the_first_arena_with_room() {
+        const SMALL: u64 = 256 << 10;
+        let pool = Mutex::new(ScratchPool::new());
+        let frame1 = output_buffer_in(&pool, SCRATCH_BYTES * 3 / 4, None, Some).unwrap();
+        // Off (the default): the next frame's small mip pins arena 0 again.
+        let frame2 = output_buffer_in(&pool, SMALL, None, |_| panic!("arena 0 has room")).unwrap();
+        assert!(Arc::ptr_eq(&frame1.2, &frame2.2));
+        assert_eq!(frame2.1, SCRATCH_BYTES * 3 / 4);
+    }
+
+    #[test]
+    fn scratch_pool_by_frame_leaves_two_older_arenas_over_half_full() {
+        // The cost by frame with two 8 MiB arenas: both in flight from earlier
+        // frames and over half full, a mip that fits goes to the CPU instead.
+        let half = SCRATCH_BYTES / 2;
+        for (frame, shared) in [(None, true), (Some(3), false)] {
+            let pool = Mutex::new(ScratchPool::new());
+            let a = output_buffer_in(&pool, half + 512, Some(1), Some).unwrap();
+            let b = output_buffer_in(&pool, half + 512, Some(2), Some).unwrap();
+            assert!(!Arc::ptr_eq(&a.2, &b.2));
+            let late = output_buffer_in(&pool, 1 << 20, frame, |_| panic!("at limit"));
+            assert_eq!(late.is_some(), shared);
+        }
     }
 
     fn layout(
