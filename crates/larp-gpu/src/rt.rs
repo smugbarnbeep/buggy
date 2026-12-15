@@ -227,6 +227,42 @@ fn off() -> bool {
     })
 }
 
+/// `LARP_RT_UAV_BARRIER=1`: the UAV barriers [`record_jobs`] puts before its input passes
+/// (decoders, instance arrays) and around its structure builds are the one global UAV barrier,
+/// not the ones scoped to the layer's own buffers ([`title_ordered`]). The passes and builds
+/// read the title's vertex, index and instance data, which the title's compute (skinning, its
+/// instance descriptions) may have written just before; a barrier scoped to the layer's buffers
+/// does not order those writes. vodka 0.7.2 made these barriers global again for an RX 7900 XTX
+/// that hung at its first structure builds (its issue 1568). Off by default. Read once.
+fn title_uav_order() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = switch_on(std::env::var("LARP_RT_UAV_BARRIER").ok().as_deref());
+        if on {
+            tracing::info!(
+                "host ray tracing: LARP_RT_UAV_BARRIER=1, a global UAV barrier orders the title's writes before the input passes and structure builds"
+            );
+        }
+        on
+    })
+}
+
+/// Whether a switch's value turns it on: `1`, `on`, `true` or `yes`.
+fn switch_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// The UAV barriers of [`record_jobs`] that must also order the title's writes: `scoped` as it is,
+/// or with [`title_uav_order`] the one global UAV barrier in its place.
+fn title_ordered(scoped: Vec<D3D12_RESOURCE_BARRIER>) -> Vec<D3D12_RESOURCE_BARRIER> {
+    title_ordered_if(title_uav_order(), scoped)
+}
+
+/// [`title_ordered`] with the switch given.
+fn title_ordered_if(global: bool, scoped: Vec<D3D12_RESOURCE_BARRIER>) -> Vec<D3D12_RESOURCE_BARRIER> {
+    if global { vec![uav_barrier()] } else { scoped }
+}
+
 /// Minimum aligned size for the title's bookkeeping while BVH builds are off.
 const OFF_SIZE: u64 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64;
 static OFF_SLOTS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
@@ -333,6 +369,8 @@ fn make_ready() -> Option<Ready> {
     };
     if !off() {
         tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+        // (said once here when on)
+        title_uav_order();
     }
     let dwords = COUNTS_DWORDS;
     let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
@@ -3594,8 +3632,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // The decoders can read title shader writes, just like the builds.
         // SAFETY: an open list and a live buffer.
         let base = unsafe {
-            // Scoped to the decoded-inputs buffer the passes below write.
-            l.list.ResourceBarrier(&[resource_uav_barrier(&out)]);
+            // Scoped to the decoded-inputs buffer the passes below write; global with
+            // `LARP_RT_UAV_BARRIER=1`, for the title's writes to the inputs they read.
+            l.list.ResourceBarrier(&title_ordered(vec![resource_uav_barrier(&out)]));
             out.GetGPUVirtualAddress()
         };
         let mut at = 0u64;
@@ -3706,10 +3745,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             match synchronize {
                 InstanceWait::None => {}
                 // Scoped to this dispatch's writes: the pool instance array, the
-                // instances buffer, and (bound on the first dispatch) the counts.
-                InstanceWait::PriorWork => {
-                    l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, &out, &ready.counts]))
-                }
+                // instances buffer, and (bound on the first dispatch) the counts. Global
+                // with `LARP_RT_UAV_BARRIER=1`: the title may have written the instance
+                // descriptions read here by compute.
+                InstanceWait::PriorWork => l.list.ResourceBarrier(&title_ordered(scoped_uav_barriers([
+                    &ready.copies._pool,
+                    &out,
+                    &ready.counts,
+                ]))),
                 InstanceWait::SameArray => l.list.ResourceBarrier(&[pool_uav_barrier(&ready.copies._pool)]),
             }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
@@ -4016,8 +4059,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // A prepared instance array can still be visible to later title work.
         if !instances_prepared.arrays.is_empty() {
             // SAFETY: an open list.
-            // Scoped to the instance dispatch's shared writes: the pool and counts.
-            unsafe { l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, &ready.counts])) };
+            // Scoped to the instance dispatch's shared writes: the pool and counts
+            // (global with `LARP_RT_UAV_BARRIER=1`).
+            unsafe { l.list.ResourceBarrier(&title_ordered(scoped_uav_barriers([&ready.copies._pool, &ready.counts]))) };
         }
         return passes;
     }
@@ -4034,8 +4078,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             if !instances_prepared.arrays.is_empty() {
                 // SAFETY: an open list with instance array writes to finish.
-                // Scoped to the instance dispatch's shared writes: the pool and counts.
-                unsafe { l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, &ready.counts])) };
+                // Scoped to the instance dispatch's shared writes: the pool and counts
+                // (global with `LARP_RT_UAV_BARRIER=1`).
+                unsafe {
+                    l.list.ResourceBarrier(&title_ordered(scoped_uav_barriers([&ready.copies._pool, &ready.counts])))
+                };
             }
             return passes;
         };
@@ -4048,8 +4095,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut before = Vec::new();
     if !passes {
         // Scoped to the destination resources the builds write (and to the
-        // layer's scratch, when it is ours); global only if none is known.
-        before.extend(uav_barriers_or_global(build_resources.iter().chain(scratch.iter())));
+        // layer's scratch, when it is ours); global only if none is known, or with
+        // `LARP_RT_UAV_BARRIER=1` for the title's writes to the inputs the builds read.
+        before.extend(title_ordered(uav_barriers_or_global(build_resources.iter().chain(scratch.iter()))));
     }
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
@@ -4098,8 +4146,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
         // Scoped to the built structures (and the layer's scratch, when ours):
-        // their writes are what later ray tracing and copies read.
-        let mut after = uav_barriers_or_global(build_resources.iter().chain(scratch.iter()));
+        // their writes are what later ray tracing and copies read. Global with
+        // `LARP_RT_UAV_BARRIER=1`: it also orders the title's scratch, the shared pool and
+        // counts, and the title's later writes to the inputs the builds read.
+        let mut after = title_ordered(uav_barriers_or_global(build_resources.iter().chain(scratch.iter())));
         if let Some(p) = &post {
             after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }
@@ -4184,8 +4234,11 @@ impl BuildBatch {
 
 #[cfg(test)]
 mod uav_barrier_tests {
-    use super::{build_barriers, scoped_uav_barriers, uav_barrier, uav_barriers_or_global};
-    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV, ID3D12Resource};
+    use super::{build_barriers, scoped_uav_barriers, switch_on, title_ordered_if, uav_barrier, uav_barriers_or_global};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        D3D12_RESOURCE_BARRIER_TYPE_UAV, ID3D12Resource,
+    };
 
     /// Whether `barrier` is the global UAV barrier (`pResource` null).
     fn is_global(barrier: &D3D12_RESOURCE_BARRIER) -> bool {
@@ -4211,6 +4264,36 @@ mod uav_barrier_tests {
         let no_scratch = build_barriers(&[], None, false);
         assert_eq!(no_scratch.len(), 1);
         assert!(is_global(&no_scratch[0]));
+    }
+
+    #[test]
+    fn title_order_switch_is_off_unless_set_on() {
+        for on in ["1", "on", "true", "yes", " ON ", "Yes"] {
+            assert!(switch_on(Some(on)), "{on:?}");
+        }
+        for off in ["", "0", "off", "false", "no", "2"] {
+            assert!(!switch_on(Some(off)), "{off:?}");
+        }
+        assert!(!switch_on(None));
+    }
+
+    #[test]
+    fn title_order_puts_one_global_barrier_in_place_of_the_scoped_ones() {
+        // Stand-ins for two scoped barriers, told apart from the global one by their flag.
+        let scoped = || vec![D3D12_RESOURCE_BARRIER { Flags: D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY, ..uav_barrier() }; 2];
+        // Off: the scoped barriers as they are.
+        let kept = title_ordered_if(false, scoped());
+        assert_eq!(kept.len(), 2);
+        assert!(kept.iter().all(|b| b.Flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY));
+        assert!(title_ordered_if(false, Vec::new()).is_empty());
+        // On: exactly the one global UAV barrier, also where nothing was scoped.
+        for given in [scoped(), Vec::new()] {
+            let global = title_ordered_if(true, given);
+            assert_eq!(global.len(), 1);
+            assert_eq!(global[0].Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+            assert_eq!(global[0].Flags, D3D12_RESOURCE_BARRIER_FLAG_NONE);
+            assert!(is_global(&global[0]));
+        }
     }
 }
 
