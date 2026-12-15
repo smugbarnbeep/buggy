@@ -922,8 +922,10 @@ pub(crate) fn pipeline(
                         *refused.entry(e.code().0).or_default() += 1;
                         first
                     };
+                    // The first only, at info: after a driver update every blob is
+                    // refused and the start compiles them all, and this says why.
                     if first {
-                        tracing::debug!(
+                        tracing::info!(
                             error = %e,
                             "pipeline blobs: the host refused a cached blob (another driver, adapter or vkd3d-proton \
                              build, or a damaged blob), the pipeline is made without it and its entry replaced; the \
