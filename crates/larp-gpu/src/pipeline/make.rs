@@ -2627,6 +2627,16 @@ const AMD_MESH_RX7000: &str = "38ad582f523fd7cf";
 /// 7000 card with [`AMD_PIXEL_RX7000`] ([`amd_leave_out`]).
 const AMD_PIXEL_RX7000_DOCKS: &str = "a5650efaef2741c6";
 
+/// Mesh program (with pixel program `7fcfaebb1382fdc9`) that an RX 7000 card's
+/// driver hangs at: larp-amd #1208 (7900 XT, two device-hung records stopped at
+/// that draw, also with the pixel program in its learned safer form), #1321
+/// (7900 XT, a list stopped in a run of these draws) and #1333 (7900 XT, driving
+/// through a crop field; leaving it out ended the hang there). It draws the
+/// plant particles a vehicle throws up in a field: with it left out they are
+/// mostly gone (#1333). Left out by default on an RX 7000 card with
+/// [`AMD_PIXEL_RX7000`] ([`amd_leave_out`]).
+const AMD_MESH_RX7000_FIELD: &str = "b09233175cb86373";
+
 /// Whether an AMD card's PCI device id is an RX 9000 card (RDNA 4: Navi 48
 /// 0x7550, Navi 44 0x7590), by the id and not by its driver.
 fn amd_rx9000(device_id: u32) -> bool {
@@ -2635,8 +2645,8 @@ fn amd_rx9000(device_id: u32) -> bool {
 
 /// The programs `LARP_AMD_LEAVE_OUT` leaves out on an AMD card: unset or
 /// `default`, [`AMD_MESH_RX9000`] on an RX 9000 card, [`AMD_PIXEL_RX7000`],
-/// [`AMD_MESH_RX7000`] and [`AMD_PIXEL_RX7000_DOCKS`] on an RX 7000 card
-/// (`rdna3`) and none on others; `off` (or `0`, `none`), none; else
+/// [`AMD_MESH_RX7000`], [`AMD_PIXEL_RX7000_DOCKS`] and [`AMD_MESH_RX7000_FIELD`]
+/// on an RX 7000 card (`rdna3`) and none on others; `off` (or `0`, `none`), none; else
 /// a list of `default`, `on` (or `1`: [`AMD_MESH_RX9000`] on any AMD card) and
 /// 16-digit hashes, as `default,4cc64e0e379e2541`. A list without `default`
 /// replaces the defaults.
@@ -2649,7 +2659,12 @@ fn amd_leave_out_list(value: Option<&str>, rx9000: bool, rdna3: bool) -> Vec<Str
     for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
         let add: &[&str] = match token.as_str() {
             "default" if rx9000 => &[AMD_MESH_RX9000],
-            "default" if rdna3 => &[AMD_PIXEL_RX7000, AMD_MESH_RX7000, AMD_PIXEL_RX7000_DOCKS],
+            "default" if rdna3 => &[
+                AMD_PIXEL_RX7000,
+                AMD_MESH_RX7000,
+                AMD_PIXEL_RX7000_DOCKS,
+                AMD_MESH_RX7000_FIELD,
+            ],
             "default" => continue,
             "on" | "1" => &[AMD_MESH_RX9000],
             h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => &[h],
@@ -2694,6 +2709,9 @@ fn amd_leave_out_why(hash: &str) -> &'static str {
         }
         AMD_PIXEL_RX7000_DOCKS => {
             "AMD RX 7000: the driver loses the device at this program's indirect draw (Coquette D10 docks; issues 1224, 1178); LARP_AMD_LEAVE_OUT=off draws it"
+        }
+        AMD_MESH_RX7000_FIELD => {
+            "AMD RX 7000: the driver hangs at this mesh program's draws (plant particles thrown up in crop fields; issues 1208, 1321, 1333); LARP_AMD_LEAVE_OUT=off draws it"
         }
         AMD_MESH_ASKED => "AMD: named in LARP_AMD_LEAVE_OUT (mesh program of a second crash record)",
         _ => "AMD: named in LARP_AMD_LEAVE_OUT",
@@ -2834,7 +2852,8 @@ mod tests {
         assert!(other(None).is_empty());
         assert!(other(Some("default")).is_empty());
         // An RX 7000 card: the stadium pixel program and the RX 7000 mesh program, not the RX 9000 one.
-        let rx7000_defaults = vec![AMD_PIXEL_RX7000, AMD_MESH_RX7000, AMD_PIXEL_RX7000_DOCKS];
+        let rx7000_defaults =
+            vec![AMD_PIXEL_RX7000, AMD_MESH_RX7000, AMD_PIXEL_RX7000_DOCKS, AMD_MESH_RX7000_FIELD];
         assert_eq!(rx7000(None), rx7000_defaults);
         assert_eq!(rx7000(Some("default")), rx7000_defaults);
         assert!(rx7000(Some("off")).is_empty());
@@ -2843,13 +2862,21 @@ mod tests {
         assert_eq!(rx7000(Some("4cc64e0e379e2541")), vec![AMD_MESH_ASKED]);
         assert_eq!(
             rx7000(Some("default,4cc64e0e379e2541")),
-            vec![AMD_PIXEL_RX7000, AMD_MESH_RX7000, AMD_PIXEL_RX7000_DOCKS, AMD_MESH_ASKED]
+            vec![
+                AMD_PIXEL_RX7000,
+                AMD_MESH_RX7000,
+                AMD_PIXEL_RX7000_DOCKS,
+                AMD_MESH_RX7000_FIELD,
+                AMD_MESH_ASKED
+            ]
         );
         // Named again beside default, a program is left out once.
         assert_eq!(rx7000(Some("default,38ad582f523fd7cf")), rx7000_defaults);
         assert_eq!(rx7000(Some("default,a5650efaef2741c6")), rx7000_defaults);
+        assert_eq!(rx7000(Some("default,B09233175CB86373")), rx7000_defaults);
         // One of the two alone: only that one.
         assert_eq!(rx7000(Some("b5640b1075483a54")), vec![AMD_PIXEL_RX7000]);
+        assert_eq!(rx7000(Some("b09233175cb86373")), vec![AMD_MESH_RX7000_FIELD]);
         // on keeps its meaning (the RX 9000 mesh program), also on an RX 7000 card.
         assert_eq!(rx7000(Some("on")), vec![AMD_MESH_RX9000]);
         // The hash can still be named on any card.
@@ -2857,6 +2884,7 @@ mod tests {
         assert!(other(None).iter().all(|h| h != AMD_MESH_RX7000));
         assert!(rx9000(None).iter().all(|h| h != AMD_MESH_RX7000));
         assert!(other(None).iter().chain(rx9000(None).iter()).all(|h| h != AMD_PIXEL_RX7000_DOCKS));
+        assert!(other(None).iter().chain(rx9000(None).iter()).all(|h| h != AMD_MESH_RX7000_FIELD));
         // off draws it.
         assert!(rx9000(Some("off")).is_empty());
         assert!(rx9000(Some(" 0 ")).is_empty());
