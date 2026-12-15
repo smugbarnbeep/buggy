@@ -176,6 +176,21 @@ pub(crate) fn geometry_whole() -> bool {
     env_bool(&ON, "LARP_GEOMETRY_WHOLE", "streamed geometry's pieces committed whole, not mapped tile by tile")
 }
 
+/// `LARP_STEADY_PLACED=1` (off by default): a staged view of a texture of the
+/// registry (`crate::texevents`) needs nothing at a later use in the same
+/// list, and is not asked again at every bind (`crate::draw`'s `readable`);
+/// and a table's entry whose record no load answers for is made readable
+/// through the staged view its list names (`crate::draw`'s `read_entry`).
+#[inline]
+pub(crate) fn steady_placed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_STEADY_PLACED")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        tracing::info!(on, "perf: staged views of registry textures asked once a list (LARP_STEADY_PLACED)");
+        on
+    })
+}
 
 /// The card memory, in bytes, from which [`geometry_whole`] is worth it: 16 GiB.
 pub(crate) const GEOMETRY_WHOLE_VRAM: u64 = 16 << 30;

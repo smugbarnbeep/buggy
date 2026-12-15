@@ -3857,6 +3857,11 @@ pub(crate) struct TextureSide {
 }
 
 impl TextureSide {
+    /// Whether there is nothing on the host side for a use to do.
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.cast && self.copy.is_none() && self.twin.is_none() && self.alias.is_none()
+    }
+
     /// Of `view`, a view as [`placed_texture`] leaves it (`placed`: one it
     /// gave), found as a use finds it: the host copy is made if it is not
     /// yet. Empty for a view of neither kind.

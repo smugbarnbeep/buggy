@@ -7136,6 +7136,25 @@ impl State {
                 };
             }
         }
+        // A record no load answers for (its registry entry was given out
+        // again, `stage::left`): its staged view is found by its words, as
+        // the build found it, not the view resolved anew at every bind.
+        if crate::perf_flags::steady_placed()
+            && let Some(DecodedRecord::Staged(r)) = record
+            && let Some(n) = stage::numbered(word)
+            && self.seen.named.test(n)
+            && stage::quick(&r).is_none()
+            && let Some(taken) = stage::find(&r, &self.live)
+            && taken.index() == word
+        {
+            let texture = taken.is_texture();
+            if let Some(lasts) = self.seen.ready(list, n, kind, texture) {
+                return Some(lasts);
+            }
+            let steady = readable(list, kind, taken.view(), Some(&taken))?;
+            self.seen.made_ready(list, n, steady);
+            return Some(steady.lasts());
+        }
         match decoded_view(record) {
             Some(View::Constant(..)) | None => Some(Lasts::List),
             Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
@@ -8653,6 +8672,7 @@ fn readable(
     #[cfg(feature = "diagnostics")]
     let mut found = drawstat::OTHER;
     const UNORDERED_ACCESS: u32 = 0x8;
+    const BUFFER: u32 = 1;
     // A view of nothing: nothing to make readable, now or later.
     if crate::descriptor::stage::of_nothing(view) {
         #[cfg(feature = "diagnostics")]
@@ -8836,6 +8856,18 @@ fn readable(
                     );
                 }
             }
+        }
+        // A staged view of a texture of the registry (`crate::texevents`):
+        // no object's, so its making kept an empty host side, and nothing
+        // above or here is done at a use of it. That is the staged view's
+        // own for as long as it answers (`TextureUse`), so it is asked once,
+        // as any texture the list does not write.
+        (View::Placed(false, resource, _), ResourceType::Srv)
+            if resource[0] != BUFFER
+                && kept.is_some_and(|k| k.placed.is_none() && k.side.is_empty())
+                && crate::perf_flags::steady_placed() =>
+        {
+            steady = Some(Steady::Texture);
         }
         (View::Unordered(resource, _, _), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
