@@ -276,7 +276,7 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// own jobs; its own priorities and prefetch by motion stay its own.
 ///
 /// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
-/// with refusals at the pool's budget or the card's use past its target;
+/// with refusals the elastic budget cannot absorb or the card's use past its target;
 /// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, the pool
 /// under nine tenths of its budget, the card under its target), the calm
 /// asked for doubling each time a lowering is undone soon after
@@ -299,7 +299,7 @@ pub(crate) struct Pressure {
 /// (LarpCity PR #5691.)
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Sample {
-    /// Hand-outs refused at the pool's budget or for room since the last step.
+    /// Refusals remaining after accounting for an increase in the pool budget.
     pub(crate) refused: u64,
     /// The pool's use in thousandths of its budget.
     pub(crate) pool_milli: u64,
@@ -372,8 +372,31 @@ impl Pressure {
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 /// The frame the pressure was last stepped in.
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-/// The pressure and the refusal count at its last step.
-static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
+/// The pressure and the cumulative refusal counts at its last step.
+static PRESSURE: Mutex<(Pressure, Refusals)> = Mutex::new((Pressure::NEW, Refusals { budget: 0, space: 0 }));
+
+#[derive(Default)]
+struct Refusals {
+    budget: u64,
+    space: u64,
+}
+
+impl Refusals {
+    // The same budget delta drives the elastic step and its pressure decision.
+    fn sample(&mut self, budget: u64, space: u64) -> Self {
+        let delta = Self { budget: budget.saturating_sub(self.budget), space: space.saturating_sub(self.space) };
+        *self = Self { budget, space };
+        delta
+    }
+}
+
+/// A budget refusal while the pool is growing can be retried with more room.
+/// An allocation that did not fit the arena still needs relief. Use the actual
+/// increase, including the last step to the ceiling (adapted from Ki4o112's
+/// VODKA #1174 and #1199 for VODKA #962).
+fn shortage(refused: u64, space: u64, budget: u64, next_budget: Option<u64>) -> u64 {
+    if next_budget.is_some_and(|next| next > budget) { space } else { refused }
+}
 
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
@@ -384,33 +407,33 @@ pub(crate) fn pressure_tick(frame: u64) {
     if last == frame || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
+    let card = figures();
+    // Only this function accesses PRESSURE, always by try_lock. Serialize
+    // the sample and elastic step so two ticks cannot consume the same event.
     let Ok(mut g) = PRESSURE.try_lock() else { return };
+    let Some((budget_total, space_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let (p, seen) = &mut *g;
-    let refused = refused_total.saturating_sub(*seen);
-    *seen = refused_total;
-    let card_over = figures().is_some_and(|f| f.used > f.target());
+    let delta = seen.sample(budget_total, space_total);
+    let refused = delta.budget.saturating_add(delta.space);
+    let next_budget = card.and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
+    let card_over = card.is_some_and(|f| f.used > f.target());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
     }
-    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
+    let shortage = shortage(refused, delta.space, budget, next_budget);
+    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
             pool_mb = used >> 20,
             budget_mb = budget >> 20,
             refused,
+            shortage,
             card_over,
             "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
              chooses); the nearest keep their detail longest"
         );
-    }
-    drop(g);
-    // The pool's budget follows a new scene's demand while the card has room
-    // (`crate::pager` "The elastic budget"), outside the pressure's lock.
-    if let Some(f) = figures() {
-        crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
     }
 }
 
@@ -763,6 +786,53 @@ mod tests {
         assert!(run(&mut p, CALM, 10_000).is_empty());
         assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false }, 10_000).is_empty());
         assert_eq!(p.level, 0);
+    }
+
+    #[test]
+    fn budget_growth_prevents_thinning_until_the_pool_stops_growing() {
+        let mut p = Pressure::default();
+        let mut budget = 3977 << 20;
+        for _ in 0..RAISE_FRAMES * MOST_PRESSURE {
+            let next = budget + (32 << 20);
+            let refused = shortage(102, 0, budget, Some(next));
+            assert_eq!(p.step(Sample { refused, ..PRESSED }), None);
+            budget = next;
+        }
+        assert_eq!(p.level, 0);
+        let refused = shortage(102, 0, budget, None);
+        assert_eq!(run(&mut p, Sample { refused, ..PRESSED }, RAISE_FRAMES), [1]);
+        assert_eq!(shortage(102, 0, budget, Some(budget)), 102);
+        assert_eq!(shortage(102, 0, budget, Some(budget - 1)), 102);
+    }
+
+    #[test]
+    fn a_space_refusal_is_counted_once_across_growing_and_steady_frames() {
+        for grows_first in [true, false] {
+            let mut seen = Refusals::default();
+            for delayed in [false, true] {
+                let mut charges = 0;
+                for i in 0..2 {
+                    let grows = grows_first == (i == 0);
+                    let budget = seen.budget + u64::from(grows);
+                    let space = seen.space + u64::from(delayed == (i == 1));
+                    let d = seen.sample(budget, space);
+                    let next = (d.budget > 0).then_some(2);
+                    charges += shortage(d.budget + d.space, d.space, 1, next);
+                }
+                assert_eq!(charges, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn pool_growth_does_not_hide_arena_or_card_pressure() {
+        let mut p = Pressure::default();
+        let mixed = shortage(102, 2, 4 * GIB, Some(4 * GIB + (32 << 20)));
+        assert_eq!(mixed, 2);
+        assert_eq!(run(&mut p, Sample { refused: mixed, ..PRESSED }, RAISE_FRAMES), [1]);
+        let covered = shortage(102, 0, 4 * GIB, Some(4 * GIB + (32 << 20)));
+        let over = Sample { refused: covered, card_over: true, ..PRESSED };
+        assert_eq!(run(&mut p, over, RAISE_FRAMES * MOST_PRESSURE), [CARD_OVER_MOST]);
     }
 
     #[test]
