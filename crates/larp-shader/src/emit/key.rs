@@ -51,6 +51,9 @@ pub const REVISIONS: &[(&str, u32)] = &[
     // AMD: a scalar descriptor joined after a per-lane skip made non-uniform, not widened
     // (`lower::Lower::split_join`).
     ("amd_split_joins", 1),
+    // AMD: the RT skinning program's repeated count test folded (`bitcode::opt`
+    // `Module::fold_ped_search`, dd24ff46af3ae6ee only).
+    ("amd_repeated_tests", 1),
     // AMD-native med3/arcp rcp lowering.
     ("amd_fast_math", 1),
     ("fast_legacy_mul", 1),
@@ -73,6 +76,7 @@ fn takes(name: &str) -> bool {
         "mesh_counts_exact" => lower::mesh_counts_exact(),
         "mesh_edge_flags" => super::mesh_edge_flags(),
         "amd_split_joins" => lower::host_is_amd(),
+        "amd_repeated_tests" => lower::host_is_amd(),
         "amd_fast_math" => lower::host_is_amd(),
         "fast_legacy_mul" => lower::fast_legacy_mul(),
         "native_half_ops" => super::half_convert::native_ops(),
