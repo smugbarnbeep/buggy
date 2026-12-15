@@ -1058,7 +1058,11 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
-        match effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa) {
+        let value = effective_block_value(o.def.key, o.written(), external_upscaler, keep_taa);
+        if o.def.key == "frame_rate" {
+            larp_gpu::frame::set_cap(value.map(|v| v.round() as u32));
+        }
+        match value {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -1188,6 +1192,7 @@ pub unsafe fn asking(manager: usize) {
         return;
     }
     if let Some(fps) = live_frame_rate {
+        larp_gpu::frame::set_cap(fps);
         larp_gpu::frame::apply_live_fps(fps);
     }
     // SAFETY: the manager's vtable and its set slot (the table); the set

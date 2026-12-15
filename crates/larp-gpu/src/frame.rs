@@ -111,6 +111,29 @@ pub fn apply_live_fps(fps: Option<u32>) {
     set_clock_interval(interval);
 }
 
+/// The interval of a frame-rate cap above 60 (`frame_rate`, `LARP_FRAME_RATE`),
+/// in microseconds; 0 without one ([`set_cap`]).
+static CAP_US: AtomicU64 = AtomicU64::new(0);
+
+/// The frame-rate cap put in the title's settings. With one above 60 the
+/// title still asks for frames a sixtieth apart (its settings held 240,
+/// `SetFrameIntervalX` got 16667), so the clock runs at the cap where the
+/// title asks for a sixtieth ([`capped_us`]). 60 and below are the title's.
+pub fn set_cap(fps: Option<u32>) {
+    let us = fps.filter(|&f| f > 60).map_or(0, |f| (1_000_000 + u64::from(f) / 2) / u64::from(f));
+    if CAP_US.swap(us, Ordering::Relaxed) != us {
+        tracing::info!(?fps, interval_us = us, "frame interval: the cap above 60 the clock runs at (0: the title's own)");
+    }
+}
+
+/// What the clock runs at where the title asked for `asked_us` (0: a
+/// sixtieth) and the cap above 60 is `cap_us` (0: none): the cap, unless the
+/// title asks for longer frames than a sixtieth.
+fn capped_us(asked_us: u32, cap_us: u64) -> u64 {
+    let asked = if asked_us == 0 { SIXTIETH.as_micros() as u64 } else { u64::from(asked_us) };
+    if cap_us != 0 && asked <= SIXTIETH.as_micros() as u64 { asked.min(cap_us) } else { asked }
+}
+
 fn set_clock_interval(interval: Duration) {
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
@@ -133,10 +156,7 @@ fn effective_interval_us(asked_us: u32) -> Duration {
     if override_us != 0 {
         LIVE_OVERRIDE_US.store(0, Ordering::Relaxed);
     }
-    match asked_us {
-        0 => SIXTIETH,
-        us => Duration::from_micros(u64::from(us)),
-    }
+    Duration::from_micros(capped_us(asked_us, CAP_US.load(Ordering::Relaxed)))
 }
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -354,6 +374,17 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(5));
 
         sleep_then_spin(Duration::MAX);
+    }
+
+    #[test]
+    fn a_cap_above_60_replaces_only_a_sixtieth() {
+        assert_eq!(capped_us(16_667, 0), 16_667);
+        assert_eq!(capped_us(0, 0), 16_667);
+        assert_eq!(capped_us(16_667, 4_167), 4_167);
+        assert_eq!(capped_us(0, 8_333), 8_333);
+        // The title asks for 30 or 40 a second itself: its own.
+        assert_eq!(capped_us(33_333, 4_167), 33_333);
+        assert_eq!(capped_us(25_000, 8_333), 25_000);
     }
 
     #[test]
