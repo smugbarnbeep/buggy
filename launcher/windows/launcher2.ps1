@@ -18,6 +18,77 @@
 #                   prints what "Check for updates" would offer and exits
 param([string]$Root = (Split-Path -Parent $PSScriptRoot), [switch]$NoStart, [string]$Shot = '', [string]$ShotTab = 'Play', [string]$ShotSearch = '', [string]$ShotDo = '', [string]$TestSet = '', [string]$UpdateFrom = '', [switch]$TestUpdate, [string]$OpenOn = '', [switch]$Start, [string]$StartArgs = '', [string]$BackTo = '')
 $ErrorActionPreference = 'Stop'
+# --- the display language: a table of English sentence -> translation, in bin\locales\<tag>.json ---
+# Which one: the game's own `language` of data\7952987A\settings.ini (the Language option of the Display
+# page), where it names one; else the language of Windows. A file is matched by its "tag" or one of its
+# "aliases" (pt-BR, then pt); no file, or English: the launcher stays as written. An entry with {0}, {1} ...
+# stands for a sentence with something put in at those places (a number, a name, a path). Saved values,
+# options.ini and settings.ini keep their English words; only what is shown is translated.
+Add-Type -Namespace LarpLauncher3 -Name Lang -UsingNamespace System.Collections.Generic, System.Text, System.Text.RegularExpressions -MemberDefinition @'
+private sealed class Pattern { public Regex Re; public int[] Order; public string To; public int Literal; }
+private static readonly Dictionary<string, string> exact = new Dictionary<string, string>(System.StringComparer.Ordinal);
+private static readonly List<Pattern> patterns = new List<Pattern>();
+private static readonly Dictionary<string, string> memo = new Dictionary<string, string>(System.StringComparer.Ordinal);
+public static string Tag = "en";
+public static int Count { get { return exact.Count + patterns.Count; } }
+public static void Add(string from, string to) {
+    if (string.IsNullOrEmpty(from) || string.IsNullOrEmpty(to)) return;
+    if (!Regex.IsMatch(from, @"\{\d+\}")) { exact[from] = to; return; }
+    var re = new StringBuilder("^"); var order = new List<int>(); int literal = 0;
+    foreach (string part in Regex.Split(from, @"(\{\d+\})")) {
+        Match m = Regex.Match(part, @"^\{(\d+)\}$");
+        if (m.Success) { re.Append("(.+?)"); order.Add(int.Parse(m.Groups[1].Value)); }
+        else { re.Append(Regex.Escape(part)); literal += part.Length; }
+    }
+    re.Append("$");
+    patterns.Add(new Pattern { Re = new Regex(re.ToString(), RegexOptions.Singleline), Order = order.ToArray(), To = to, Literal = literal });
+    patterns.Sort((a, b) => b.Literal.CompareTo(a.Literal));
+    memo.Clear();
+}
+public static string T(string s) {
+    if (string.IsNullOrEmpty(s) || (exact.Count == 0 && patterns.Count == 0)) return s;
+    string r;
+    if (exact.TryGetValue(s, out r)) return r;
+    if (memo.TryGetValue(s, out r)) return r;
+    r = s;
+    foreach (Pattern p in patterns) {
+        Match m = p.Re.Match(s);
+        if (!m.Success) continue;
+        var got = new Dictionary<int, string>();
+        for (int i = 0; i < p.Order.Length; i++) got[p.Order[i]] = m.Groups[i + 1].Value;
+        r = Regex.Replace(p.To, @"\{(\d+)\}", x => { string v; return got.TryGetValue(int.Parse(x.Groups[1].Value), out v) ? v : x.Value; });
+        break;
+    }
+    memo[s] = r;
+    return r;
+}
+'@
+function Tr([string]$s) { [LarpLauncher3.Lang]::T($s) }
+function Load-Language {
+    $want = ''
+    $set = Join-Path $Root 'data\7952987A\settings.ini'
+    if (Test-Path $set) {
+        foreach ($line in [IO.File]::ReadAllLines($set)) { if ($line -match '^\s*language\s*=\s*([A-Za-z_-]+)') { $want = $Matches[1] } }
+    }
+    if (-not $want -or $want -in 'auto', 'system', 'default') { $want = [Globalization.CultureInfo]::CurrentUICulture.Name }
+    $dir = Join-Path $PSScriptRoot 'locales'
+    if (-not $want -or -not (Test-Path $dir)) { return }
+    # read with .NET's own reader: ConvertFrom-Json of Windows PowerShell takes "Start" and "start" for one key
+    Add-Type -AssemblyName System.Web.Extensions
+    $json = New-Object Web.Script.Serialization.JavaScriptSerializer; $json.MaxJsonLength = 64MB
+    $tables = @(Get-ChildItem $dir -Filter '*.json' | ForEach-Object { try { $json.DeserializeObject([IO.File]::ReadAllText($_.FullName, [Text.Encoding]::UTF8)) } catch { } } | Where-Object { $_ -is [Collections.IDictionary] -and $_['tag'] -and $_['messages'] -is [Collections.IDictionary] })
+    $tag = $want.Replace('_', '-')
+    while ($tag) {
+        $hit = @($tables | Where-Object { $_['tag'] -eq $tag -or @($_['aliases']) -contains $tag }) | Select-Object -First 1
+        if ($hit) {
+            [LarpLauncher3.Lang]::Tag = [string]$hit['tag']
+            foreach ($p in $hit['messages'].GetEnumerator()) { [LarpLauncher3.Lang]::Add([string]$p.Key, [string]$p.Value) }
+            return
+        }
+        $tag = if ($tag.Contains('-')) { $tag.Substring(0, $tag.LastIndexOf('-')) } else { '' }
+    }
+}
+try { Load-Language } catch { }
 if ($Start) {
     $logDir = Join-Path $Root 'logs'; if (-not (Test-Path $logDir)) { [void](New-Item -ItemType Directory -Path $logDir) }
     $said = Join-Path $logDir 'launch.log'
@@ -30,7 +101,7 @@ if ($Start) {
     if (-not ($lines -match '^exit -?\d+')) {
         Add-Type -AssemblyName PresentationFramework
         $last = (@($lines | Where-Object { "$_".Trim() } | Select-Object -Last 6) -join "`n")
-        [void][Windows.MessageBox]::Show("The start did not get as far as the game.`n`n$last`n`nAll of it: $said", 'larp-amd', 'OK', 'Warning')
+        [void][Windows.MessageBox]::Show((Tr 'The start did not get as far as the game.') + "`n`n$last`n`n" + (Tr 'All of it: {0}').Replace('{0}', $said), 'larp-amd', 'OK', 'Warning')
     }
     if ($BackTo) { Start-Process powershell -WindowStyle Hidden -ArgumentList "-NoProfile -ExecutionPolicy Bypass -STA -File `"$PSCommandPath`" -Root `"$($Root.TrimEnd('\'))`" -OpenOn $BackTo" }
     return
@@ -184,11 +255,11 @@ foreach ($t in $data.tabs) { foreach ($s in $t.sections) { foreach ($r in $s.row
 } } }
 $values['state:console'] = $mineSet.console; $orig['state:console'] = $mineSet.console
 function Show-Name($r, [string]$v) {
-    if ($r.names -and $r.names.PSObject.Properties[$v]) { return [string]$r.names.$v }
-    if ($v -eq 'default' -and $r.src -eq 'settings') { if ($own.ContainsKey($r.k)) { return "game default: $($own[$r.k])" } else { return 'game default' } }
+    if ($r.names -and $r.names.PSObject.Properties[$v]) { return (Tr ([string]$r.names.$v)) }
+    if ($v -eq 'default' -and $r.src -eq 'settings') { if ($own.ContainsKey($r.k)) { return (Tr "game default: $($own[$r.k])") } else { return (Tr 'game default') } }
     $v
 }
-function Label-Of([string]$id) { if ($id -eq 'state:console') { 'Console profile' } else { [string]$rowsById[$id].l } }
+function Label-Of([string]$id) { if ($id -eq 'state:console') { Tr 'Console profile' } else { Tr ([string]$rowsById[$id].l) } }
 function Value-Text([string]$id, [string]$v) { if ($id -eq 'state:console') { if ($v -eq 's') { 'Series S' } else { 'Series X' } } else { Show-Name $rowsById[$id] $v } }
 # what an untouched option runs with: the game's own value where the game has written it
 function Real([string]$id) { $r = $rowsById[$id]; $v = $values[$id]; if ($v -eq 'default' -and $r -and $own.ContainsKey($r.k)) { [string]$own[$r.k] } else { $v } }
@@ -391,6 +462,14 @@ $win = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $x
 $ui = @{}
 foreach ($n in 'Logo', 'LogoSmall', 'Update', 'Frame', 'CapMin', 'CapMax', 'CapClose', 'Nav', 'Title', 'Search', 'SearchHint', 'Play', 'Scroll', 'Content', 'Status', 'Discard', 'Save', 'Version') { $ui[$n] = $win.FindName($n) }
 $muted = $win.Resources['Muted']; $line = $win.Resources['Line']
+# the window's own words, as the language has them
+$ui.CapMin.ToolTip = Tr 'Minimize'; $ui.CapMax.ToolTip = Tr 'Maximize'; $ui.CapClose.ToolTip = Tr 'Close'
+$ui.Update.Content = Tr 'Check for updates'; $ui.Update.ToolTip = Tr 'Looks for a newer release, and fetches and installs it when you say yes.'
+$ui.SearchHint.Text = Tr 'Search all options'; $ui.Play.Content = Tr 'Play'; $ui.Discard.Content = Tr 'Discard changes'; $ui.Save.Content = Tr 'Save'
+# dates as the language writes them (numbers stay as they are written in the files: 30.2, not 30,2)
+$shownCulture = try { [Globalization.CultureInfo]::GetCultureInfo([LarpLauncher3.Lang]::Tag) } catch { [Globalization.CultureInfo]::InvariantCulture }
+# a section's name without the note about keys the Controls page gives it, translated
+function Section-Name([string]$name) { Tr ($name -replace ' \(several keys.*\)$', '') }
 $brush = New-Object Windows.Media.BrushConverter
 function Brush([string]$hex) { $brush.ConvertFromString($hex) }
 $dim = Brush '#8B9097'; $accent = Brush '#36A3E0'; $ink = Brush '#E9E7E2'
@@ -429,9 +508,9 @@ function Find-Update {
 function Check-Update {
     # a folder with a file no-update.txt beside the launcher is never updated (a build under test)
     if (Test-Path (Join-Path $Root 'no-update.txt')) { Say 'Updates are off in this folder (no-update.txt): it holds a build under test.'; return }
-    $ui.Update.Content = 'Looking ...'; $win.Dispatcher.Invoke([action]{}, 'Render')
+    $ui.Update.Content = (Tr 'Looking ...'); $win.Dispatcher.Invoke([action]{}, 'Render')
     $u = Find-Update
-    $ui.Update.Content = 'Check for updates'
+    $ui.Update.Content = (Tr 'Check for updates')
     if ($u -is [string]) { if ($u -eq 'page') { Start-Process $releasesPage } else { Say $u }; return }
     if (Get-Process larp -ErrorAction SilentlyContinue) { Say "Release $($u.new) is out. The game is running: close it first, then press the button again."; return }
     $script = Join-Path $PSScriptRoot 'update.ps1'
@@ -462,15 +541,15 @@ $win.Add_StateChanged({ $ui.Frame.Margin = $(if ($win.WindowState -eq 'Maximized
 # --- small builders ---
 function Text([string]$s, $size = 14, $color = $null, $weight = 'Normal') {
     $t = New-Object Windows.Controls.TextBlock
-    $t.Text = $s; $t.FontSize = $size; $t.FontWeight = $weight; $t.TextWrapping = 'Wrap'
+    $t.Text = (Tr $s); $t.FontSize = $size; $t.FontWeight = $weight; $t.TextWrapping = 'Wrap'
     if ($color) { $t.Foreground = $color }
     $t
 }
 function Mono([string]$s, $size = 12, $color = $muted) { $t = Text $s $size $color; $t.FontFamily = $mono; $t }
-function Heading([string]$s) { $t = Text $s.ToUpperInvariant() 12 $dim 'Medium'; $t.Margin = '0,24,0,8'; $t }
+function Heading([string]$s) { $t = Text (Tr $s).ToUpperInvariant() 12 $dim 'Medium'; $t.Margin = '0,24,0,8'; $t }
 function Btn([string]$text, $tag, [scriptblock]$click, [switch]$Light, [switch]$Small) {
     $b = New-Object Windows.Controls.Button
-    $b.Style = $win.Resources['Btn']; $b.Content = $text; $b.Tag = $tag
+    $b.Style = $win.Resources['Btn']; $b.Content = (Tr $text); $b.Tag = $tag
     if ($Light) { $b.Background = $ink; $b.BorderBrush = $ink; $b.Foreground = Brush '#101214'; $b.FontWeight = 'Medium' }
     if ($Small) { $b.MinHeight = 28; $b.Padding = '10,0'; $b.FontSize = 12 }
     if ($click) { $b.Add_Click($click) }
@@ -480,7 +559,7 @@ function Segs($pairs, [string]$now, [scriptblock]$picked) {
     $p = New-Object Windows.Controls.StackPanel; $p.Orientation = 'Horizontal'; $g = [string][guid]::NewGuid()
     foreach ($pair in $pairs) {
         $rb = New-Object Windows.Controls.RadioButton
-        $rb.Style = $win.Resources['Seg']; $rb.Content = [string]$pair[1]; $rb.GroupName = $g; $rb.Tag = $pair[0]; $rb.IsChecked = ([string]$pair[0] -eq $now)
+        $rb.Style = $win.Resources['Seg']; $rb.Content = (Tr ([string]$pair[1])); $rb.GroupName = $g; $rb.Tag = $pair[0]; $rb.IsChecked = ([string]$pair[0] -eq $now)
         $rb.Add_Checked($picked); [void]$p.Children.Add($rb)
     }
     $p
@@ -513,15 +592,15 @@ function Info-Row([string]$name, $content, $right = $null) {
     if ($right) { $right.VerticalAlignment = 'Top'; $right.Margin = '16,0,0,0'; [Windows.Controls.Grid]::SetColumn($right, 2); [void]$grid.Children.Add($right) }
     $outer.Child = $grid; $outer
 }
-function Ask([string]$text) { [Windows.MessageBox]::Show($text, 'larp-amd', 'YesNo') -eq 'Yes' }
-function Say([string]$text) { [void][Windows.MessageBox]::Show($text, 'larp-amd') }
+function Ask([string]$text) { [Windows.MessageBox]::Show((Tr $text), 'larp-amd', 'YesNo') -eq 'Yes' }
+function Say([string]$text) { [void][Windows.MessageBox]::Show((Tr $text), 'larp-amd') }
 
 # --- what is changed, and the list of it over the footer ---
 $script:showChanges = $false
 function Changed-Ids { @($values.Keys | Where-Object { $values[$_] -ne $orig[$_] } | Sort-Object) }
 function Update-Status {
     $ids = Changed-Ids; $n = $ids.Count
-    $ui.Status.Content = if ($n -eq 0) { 'Nothing changed. Read from settings.ini and options.ini.' } else { "$n change$(if ($n -ne 1) { 's' }) not saved yet - $(if ($script:showChanges) { 'back to the options' } else { 'show' })" }
+    $ui.Status.Content = Tr $(if ($n -eq 0) { 'Nothing changed. Read from settings.ini and options.ini.' } else { "$n change$(if ($n -ne 1) { 's' }) not saved yet - $(if ($script:showChanges) { 'back to the options' } else { 'show' })" })
     $ui.Status.IsEnabled = $n -gt 0; $ui.Status.Foreground = $(if ($n) { $ink } else { $muted })
     $ui.Discard.IsEnabled = $n -gt 0; $ui.Save.IsEnabled = $n -gt 0
     if ($n -eq 0) { $script:showChanges = $false }
@@ -550,6 +629,7 @@ function Set-Value([string]$id, [string]$v, [bool]$quiet = $false) {
 
 # --- one option: its name, what it does, and a control of the kind its values ask for ---
 function Name-Block([string]$text, [string]$q) {
+    $text = Tr $text
     $t = Text '' 14 $null 'Medium'
     $i = if ($q) { $text.ToLowerInvariant().IndexOf($q) } else { -1 }
     if ($i -lt 0) { $t.Text = $text; return $t }
@@ -584,11 +664,11 @@ function New-Row($r, [string]$q = '', $section = $null) {
         $i = 0
         foreach ($k in @($keys) + @($(if ($keys.Count) { '+' } else { 'not set' }))) {
             $extra = $i -ge $keys.Count
-            $b = Btn $k @{ id = $id; at = $i } { param($s, $e) $script:capture = @{ id = $s.Tag.id; at = $s.Tag.at; button = $s }; $s.Content = 'Press a key'; $s.BorderBrush = $accent; $s.Foreground = $accent }
+            $b = Btn $k @{ id = $id; at = $i } { param($s, $e) $script:capture = @{ id = $s.Tag.id; at = $s.Tag.at; button = $s }; $s.Content = (Tr 'Press a key'); $s.BorderBrush = $accent; $s.Foreground = $accent }
             $b.MinWidth = 44; $b.Padding = '12,0'; $b.Margin = '4,0,0,0'; $b.FontSize = 13
             if ($extra) { $b.Foreground = $muted } else { $b.FontFamily = $mono; $b.Background = Brush '#16191C' }
-            $b.ToolTip = $(if ($extra) { 'Add a key: click, then press it.' } else { 'Click, then press the new key. Delete removes it.' })
-            [Windows.Automation.AutomationProperties]::SetName($b, "$($r.l): $(if ($extra) { 'add a key' } else { "$k, change" })")
+            $b.ToolTip = Tr $(if ($extra) { 'Add a key: click, then press it.' } else { 'Click, then press the new key. Delete removes it.' })
+            [Windows.Automation.AutomationProperties]::SetName($b, "$(Tr $r.l): $(if ($extra) { Tr 'add a key' } else { Tr "$k, change" })")
             [void]$right.Children.Add($b); $i++
         }
     } elseif ($r.free) {
@@ -599,7 +679,7 @@ function New-Row($r, [string]$q = '', $section = $null) {
         $hint = Text $(if ($r.ph) { [string]$r.ph } elseif ($own.ContainsKey($r.k)) { "game default: $($own[$r.k])" } else { 'game default' }) 13 $dim; $hint.Margin = '11,0,0,0'; $hint.VerticalAlignment = 'Center'; $hint.IsHitTestVisible = $false
         $hint.Visibility = if ($box.Text) { 'Collapsed' } else { 'Visible' }
         $box.Tag = @{ id = $id; hint = $hint; empty = $empty }
-        [Windows.Automation.AutomationProperties]::SetName($box, [string]$r.l)
+        [Windows.Automation.AutomationProperties]::SetName($box, (Tr ([string]$r.l)))
         # the value is taken as it is typed; the page is drawn anew when the box is left (it would lose the caret)
         $box.Add_TextChanged({ param($s, $e) $v = $s.Text.Trim(); $s.Tag.hint.Visibility = if ($v) { 'Collapsed' } else { 'Visible' }; Set-Value $s.Tag.id $(if ($v) { $v } else { $s.Tag.empty }) $true })
         $box.Add_LostFocus({ param($s, $e) Queue-Render })
@@ -614,7 +694,7 @@ function New-Row($r, [string]$q = '', $section = $null) {
         $sl = New-Object Windows.Controls.Slider
         $sl.Style = $win.Resources['Slide']; $sl.Minimum = 0; $sl.Maximum = $steps.Count - 1; $sl.Value = $at
         $sl.Tag = @{ id = $id; steps = $steps; back = $back; out = $out; row = $r }
-        [Windows.Automation.AutomationProperties]::SetName($sl, [string]$r.l)
+        [Windows.Automation.AutomationProperties]::SetName($sl, (Tr ([string]$r.l)))
         $sl.Add_ValueChanged({ param($s, $e) $v = [string]$s.Tag.steps[[int]$s.Value]; $s.Tag.out.Text = (Show-Name $s.Tag.row $v); Set-Value $s.Tag.id $(if ($s.Tag.back -and $v -eq $s.Tag.back) { 'default' } else { $v }) $true })
         [void]$right.Children.Add($sl); [void]$right.Children.Add($out)
     } else {
@@ -635,9 +715,9 @@ function New-Row($r, [string]$q = '', $section = $null) {
             if ($r.custom) { $list = @($r.c) }
             $pick = New-Object Windows.Controls.ComboBox
             $pick.Style = $win.Resources['Pick']; $pick.Tag = $id
-            [Windows.Automation.AutomationProperties]::SetName($pick, [string]$r.l)
+            [Windows.Automation.AutomationProperties]::SetName($pick, (Tr ([string]$r.l)))
             foreach ($v in $list) { $it = New-Object Windows.Controls.ComboBoxItem; $it.Content = (Show-Name $r $v); $it.Tag = $v; [void]$pick.Items.Add($it); if (-not $mine -and $v -eq $now) { $pick.SelectedItem = $it } }
-            if ($r.custom) { $it = New-Object Windows.Controls.ComboBoxItem; $it.Content = 'custom'; $it.Tag = [char]0; [void]$pick.Items.Add($it); if ($mine) { $pick.SelectedItem = $it } }
+            if ($r.custom) { $it = New-Object Windows.Controls.ComboBoxItem; $it.Content = (Tr 'custom'); $it.Tag = [char]0; [void]$pick.Items.Add($it); if ($mine) { $pick.SelectedItem = $it } }
             $pick.Add_SelectionChanged({ param($s, $e)
                 if (-not $s.SelectedItem) { return }
                 if ($s.SelectedItem.Tag -is [char]) { $script:customOpen[$s.Tag] = $true; Queue-Render } else { $script:customOpen[$s.Tag] = $false; Set-Value $s.Tag ([string]$s.SelectedItem.Tag) } })
@@ -645,9 +725,9 @@ function New-Row($r, [string]$q = '', $section = $null) {
             if ($mine) {
                 $box = New-Object Windows.Controls.TextBox
                 $box.Style = $win.Resources['Box']; $box.Width = 120; $box.Margin = '8,0,0,0'
-                $box.Text = $(if (@($r.c) -contains $now) { '' } else { $now }); $box.ToolTip = [string]$r.custom.ph
+                $box.Text = $(if (@($r.c) -contains $now) { '' } else { $now }); $box.ToolTip = (Tr ([string]$r.custom.ph))
                 $box.Tag = @{ id = $id; pattern = [string]$r.custom.pattern }
-                [Windows.Automation.AutomationProperties]::SetName($box, "$($r.l), your own value")
+                [Windows.Automation.AutomationProperties]::SetName($box, (Tr "$($r.l), your own value"))
                 $box.Add_TextChanged({ param($s, $e) $v = $s.Text.Trim(); if ($v -match $s.Tag.pattern) { Set-Value $s.Tag.id $v $true } })
                 $box.Add_LostFocus({ param($s, $e) Queue-Render })
                 [void]$right.Children.Add($box)
@@ -701,7 +781,7 @@ function Game-Found { $d = Game-Dir; [bool]($d -and (Test-Path (Join-Path $d 'ga
 function Cache-Dir { $c = [string]$values['launcher:cache_dir']; if ($c -and $c -ne 'default') { $c } else { Join-Path $Root 'cache' } }
 function Pick-GameDir {
     $pick = New-Object System.Windows.Forms.FolderBrowserDialog
-    $pick.Description = 'The folder with game_scarlett_master.exe'
+    $pick.Description = (Tr 'The folder with game_scarlett_master.exe')
     if ($pick.ShowDialog() -ne 'OK') { return }
     if (Test-Path (Join-Path $pick.SelectedPath 'game_scarlett_master.exe')) { Set-Content -Path $gameDirFile -Value $pick.SelectedPath -Encoding utf8; Render $true }
     else { Say 'There is no game_scarlett_master.exe in that folder.' }
@@ -760,9 +840,9 @@ function Show-Play {
     $c = $ui.Content
     $found = Game-Found
     # the head: what a start would run with
-    $up = if ((Real 'settings:upscaler') -eq 'off') { 'the game''s own upscaler' } else { ((Real 'settings:upscaler') -replace '^default$', 'auto').ToUpper() + ' ' + (Show-Name $rowsById['settings:upscaler_mode'] (Real 'settings:upscaler_mode')) }
-    $fg = if ((Real 'settings:frame_generation') -eq 'off') { 'no frame generation' } else { 'frame generation ' + (Real 'settings:frame_generation') }
-    $lineText = @($(if ($values['state:console'] -eq 's') { 'Series S' } else { 'Series X' }), (Show-Name $rowsById['settings:resolution'] (Real 'settings:resolution')), $up, "cap $(Real 'settings:frame_rate') fps", $fg) -join $dot
+    $up = if ((Real 'settings:upscaler') -eq 'off') { Tr 'the game''s own upscaler' } else { ((Real 'settings:upscaler') -replace '^default$', 'auto').ToUpper() + ' ' + (Show-Name $rowsById['settings:upscaler_mode'] (Real 'settings:upscaler_mode')) }
+    $fg = if ((Real 'settings:frame_generation') -eq 'off') { Tr 'no frame generation' } else { (Tr 'frame generation') + ' ' + (Real 'settings:frame_generation') }
+    $lineText = @($(if ($values['state:console'] -eq 's') { 'Series S' } else { 'Series X' }), (Show-Name $rowsById['settings:resolution'] (Real 'settings:resolution')), $up, (Tr "cap $(Real 'settings:frame_rate') fps"), $fg) -join $dot
     $left = New-Object Windows.Controls.StackPanel
     [void]$left.Children.Add((Text $(if ($found) { 'Ready' } else { 'Choose the game''s folder' }) 26 $null 'SemiBold'))
     [void]$left.Children.Add((Text $lineText 14 $muted))
@@ -805,9 +885,9 @@ function Show-Play {
     [void]$c.Children.Add((Info-Row 'Game files' $gs (Btn 'Browse' $null { Pick-GameDir })))
     $cs = New-Object Windows.Controls.StackPanel
     [void]$cs.Children.Add((Text $gpu))
-    $l1 = @(); if ($vram) { $l1 += "$vram GB video memory" }; if ($driver) { $l1 += "driver $driver" }
+    $l1 = @(); if ($vram) { $l1 += (Tr "$vram GB video memory") }; if ($driver) { $l1 += (Tr "driver $driver") }
     if ($l1.Count) { $d = Mono ($l1 -join $dot); $d.Margin = '0,2,0,0'; [void]$cs.Children.Add($d) }
-    if ($cpu) { $d = Mono ("$($cpu.Name.Trim())$($dot)$($cpu.NumberOfLogicalProcessors) threads$(if ($ram) { "$($dot)$ram GB memory" })"); $d.Margin = '0,2,0,0'; [void]$cs.Children.Add($d) }
+    if ($cpu) { $d = Mono ("$($cpu.Name.Trim())$($dot)$(Tr "$($cpu.NumberOfLogicalProcessors) threads")$(if ($ram) { "$($dot)$(Tr "$ram GB memory")" })"); $d.Margin = '0,2,0,0'; [void]$cs.Children.Add($d) }
     [void]$c.Children.Add((Info-Row 'Graphics card' $cs))
     $cw = New-Object Windows.Controls.StackPanel
     $seg = Segs @(@('x', 'Series X'), @('s', 'Series S')) $values['state:console'] { param($s, $e) Set-Value 'state:console' $s.Tag }
@@ -821,7 +901,7 @@ function Show-Play {
     $share = if ($st.total) { $st.done / $st.total } else { $st.read / 100 }
     $pct = [int][math]::Floor(100 * $share)
     $stateText = if ($running) { if ($st.total) { "Step 2 of 2, building: $pct % ($('{0:N0}' -f $st.done) of $('{0:N0}' -f $st.total) programs)" } else { "Step 1 of 2, reading the game's shaders: $pct %" } }
-                 elseif ($st.total -and $st.done -ge $st.total) { "Built ahead on $($st.when.ToString('d MMM, HH:mm'))" }
+                 elseif ($st.total -and $st.done -ge $st.total) { "Built ahead on $($st.when.ToString('d MMM, HH:mm', $shownCulture))" }
                  elseif ($st.total) { "Stopped at $('{0:N0}' -f $st.done) of $('{0:N0}' -f $st.total) programs" }
                  else { 'Built at the first start of each version' }
     [void]$sw.Children.Add((Text $stateText))
@@ -924,7 +1004,7 @@ function Draw-Chart($canvas) {
         [Windows.Controls.Canvas]::SetLeft($t, $(if ($anchor -eq 'end') { $px - $w } elseif ($anchor -eq 'middle') { $px - $w / 2 } else { $px })); [Windows.Controls.Canvas]::SetTop($t, $py); [void]$canvas.Children.Add($t) }
     for ($f = 0; $f -le $top; $f += $(if ($top -gt 60) { 20 } else { 10 })) { [void](& $addLine $mL (& $y $f) ($cw - $mR) (& $y $f) '#23262B' $false); & $addText $f ($mL - 8) ((& $y $f) - 8) 'end' $dim }
     for ($sec = 10; $sec -le $n; $sec += 10) { & $addText "$sec s" (& $x $sec) ($ch - 20) 'middle' $dim }
-    & $addText 'start' $mL ($ch - 20) 'start' $dim
+    & $addText (Tr 'start') $mL ($ch - 20) 'start' $dim
     $i = 0
     foreach ($r in $runs) {
         $pl = New-Object Windows.Shapes.Polyline; $pl.Stroke = (Brush $series[$i]); $pl.StrokeThickness = 2; $pl.StrokeLineJoin = 'Round'
@@ -946,7 +1026,7 @@ function Chart-Move($e) {
     $c.cross.X1 = $at; $c.cross.X2 = $at; $c.cross.Visibility = 'Visible'
     $sp = $c.tip.Child; $sp.Children.Clear(); [void]$sp.Children.Add((Text "second $sec" 12 $ink 'Medium'))
     $i = 0
-    foreach ($r in $c.runs) { if ($sec -le $r.curve.Count) { $t = Text "$($r.curve[$sec - 1]) fps$($dot)longest frame $([math]::Round($r.worst[$sec - 1])) ms" 12 (Brush $series[$i]); $t.TextWrapping = 'NoWrap'; [void]$sp.Children.Add($t) }; $i++ }
+    foreach ($r in $c.runs) { if ($sec -le $r.curve.Count) { $t = Text "$($r.curve[$sec - 1]) fps$($dot)$(Tr "longest frame $([math]::Round($r.worst[$sec - 1])) ms")" 12 (Brush $series[$i]); $t.TextWrapping = 'NoWrap'; [void]$sp.Children.Add($t) }; $i++ }
     $c.tip.Visibility = 'Visible'; $c.tip.Measure((New-Object Windows.Size 600, 200))
     [Windows.Controls.Canvas]::SetLeft($c.tip, $(if ($at -lt $c.W / 2) { $at + 12 } else { $at - 12 - $c.tip.DesiredSize.Width }))
 }
@@ -990,19 +1070,19 @@ function Show-Bench {
             $box.Add_Loaded({ param($s, $e) [void]$s.Focus(); $s.SelectAll() })
             [void]$left.Children.Add($box)
         } else { [void]$left.Children.Add((Text (Route-Name $r) 14 $null 'Medium')) }
-        $a = Text "$(if ($r.name) { "Route $($r.n)$($dot)" })$([math]::Round($r.sec)) seconds" 13 $muted; $a.Margin = '0,2,0,0'; [void]$left.Children.Add($a)
+        $a = Text "$(if ($r.name) { "$(Tr "Route $($r.n)")$($dot)" })$(Tr "$([math]::Round($r.sec)) seconds")" 13 $muted; $a.Margin = '0,2,0,0'; [void]$left.Children.Add($a)
         $bs = New-Object Windows.Controls.StackPanel; $bs.Orientation = 'Horizontal'
         [void]$bs.Children.Add((Btn 'Start' $r.n { param($s, $e) Start-Bench ([int]$s.Tag) } -Light))
         $b = Btn 'Rename' $r.n { param($s, $e) $script:renaming = [int]$s.Tag; Queue-Render }; $b.Margin = '4,0,0,0'; [void]$bs.Children.Add($b)
         $b = Btn 'Export' $r { param($s, $e)
-            $dlg = New-Object System.Windows.Forms.SaveFileDialog; $dlg.Filter = 'larp benchmark route (*.txt)|*.txt'
+            $dlg = New-Object System.Windows.Forms.SaveFileDialog; $dlg.Filter = (Tr 'larp benchmark route') + ' (*.txt)|*.txt'
             $dlg.FileName = (((Route-Name $s.Tag) -replace '[^A-Za-z0-9 _\-]', '').Trim() -replace ' +', '-').ToLowerInvariant() + '.txt'
             if ($dlg.ShowDialog() -eq 'OK') { Copy-Item -LiteralPath $s.Tag.file -Destination $dlg.FileName -Force } }
         $b.Margin = '4,0,0,0'; [void]$bs.Children.Add($b)
         [void]$c.Children.Add((Frame-Row $left $bs))
     }
     [void]$c.Children.Add((Plain-Row 'Add a route' 'Record your own in the game (F10, Benchmark, Record a new route; F11 ends it), or import a route file somebody gave you. There is no limit; a new route never replaces one that is there. A route''s name is kept in its file, so it goes along when you export it.' (Btn 'Import a route' $null {
-        $dlg = New-Object System.Windows.Forms.OpenFileDialog; $dlg.Filter = 'larp benchmark route (*.txt)|*.txt'
+        $dlg = New-Object System.Windows.Forms.OpenFileDialog; $dlg.Filter = (Tr 'larp benchmark route') + ' (*.txt)|*.txt'
         if ($dlg.ShowDialog() -ne 'OK') { return }
         $first = @(Get-Content -LiteralPath $dlg.FileName -TotalCount 1)
         if (-not ($first.Count -and $first[0] -match '^larp-benchmark-route \d+')) { Say 'That file is not a larp benchmark route.'; return }
@@ -1026,7 +1106,7 @@ function Show-Bench {
         $legend = New-Object Windows.Controls.WrapPanel; $legend.Margin = '0,0,0,8'; $i = 0
         foreach ($r in $shown) {
             $sw = New-Object Windows.Controls.Border; $sw.Width = 16; $sw.Height = 2; $sw.Background = Brush $series[$i]; $sw.VerticalAlignment = 'Center'; $sw.Margin = '0,0,8,0'
-            $t = Text ("$($r.t.Substring(5, 11)) UTC$($dot){0:N1} fps average$($dot)1 % low {1:N1}" -f $r.avg, $r.low1) 13 $muted; $t.Margin = '0,0,24,0'
+            $t = Text ("$($r.t.Substring(5, 11)) UTC$($dot)" + (Tr ('{0:N1} fps average' -f $r.avg)) + $dot + (Tr ('1 % low {0:N1}' -f $r.low1))) 13 $muted; $t.Margin = '0,0,24,0'
             [void]$legend.Children.Add($sw); [void]$legend.Children.Add($t); $i++
         }
         [void]$c.Children.Add($legend)
@@ -1041,7 +1121,7 @@ function Show-Bench {
         $cmp = ('The later run is {0:+0.0;-0.0} fps ({1:+0;-0} %) against the earlier one; 1 % low {2:N1} -> {3:N1}.' -f $d, (100 * $d / $a.avg), $a.low1, $b.low1)
         if ($a.set -and $b.set) {
             $xa = @{}; $xb = @{}; foreach ($p in @($a.set.settings) + @($a.set.switches)) { $xa[$p[0]] = $p[1] }; foreach ($p in @($b.set.settings) + @($b.set.switches)) { $xb[$p[0]] = $p[1] }
-            $diff = @(@($xa.Keys) + @($xb.Keys) | Sort-Object -Unique | Where-Object { $xa[$_] -ne $xb[$_] } | ForEach-Object { "$($_ -replace '^LARP_', ''): $(if ($xa[$_]) { $xa[$_] } else { 'not set' }) -> $(if ($xb[$_]) { $xb[$_] } else { 'not set' })" })
+            $diff = @(@($xa.Keys) + @($xb.Keys) | Sort-Object -Unique | Where-Object { $xa[$_] -ne $xb[$_] } | ForEach-Object { "$($_ -replace '^LARP_', ''): $(if ($xa[$_]) { $xa[$_] } else { Tr 'not set' }) -> $(if ($xb[$_]) { $xb[$_] } else { Tr 'not set' })" })
             $cmp += $(if ($diff.Count) { " Set differently: $($diff -join ', ')." } else { ' Both were measured with the same settings.' })
         }
     } elseif ($script:drawn.Count -eq 1) { $cmp = 'One run drawn: pick a second one to compare.' }
@@ -1053,7 +1133,7 @@ function Show-Bench {
         $g = New-Object Windows.Controls.Grid
         foreach ($w in $widths) { $cd = New-Object Windows.Controls.ColumnDefinition; $cd.Width = $(if ($w -lt 0) { New-Object Windows.GridLength 1, 'Star' } else { New-Object Windows.GridLength $w }); [void]$g.ColumnDefinitions.Add($cd) }
         for ($i = 0; $i -lt $cells.Count; $i++) {
-            $x = $cells[$i]; if ($x -is [string]) { $x = $(if ($isHead) { Text $x.ToUpperInvariant() 12 $dim 'Medium' } elseif ($i -eq 1) { Mono $x 15 $ink } else { Text $x 14 $(if ($i -eq 0) { $muted } else { $ink }) }) }
+            $x = $cells[$i]; if ($x -is [string]) { $x = $(if ($isHead) { Text (Tr $x).ToUpperInvariant() 12 $dim 'Medium' } elseif ($i -eq 1) { Mono $x 15 $ink } else { Text $x 14 $(if ($i -eq 0) { $muted } else { $ink }) }) }
             if ($i -gt 0) { $x.HorizontalAlignment = 'Right' }; $x.VerticalAlignment = 'Center'; [Windows.Controls.Grid]::SetColumn($x, $i); [void]$g.Children.Add($x)
         }
         $b = New-Object Windows.Controls.Border; $b.BorderBrush = $line; $b.BorderThickness = '0,0,0,1'; $b.Padding = '0,8'; $b.Child = $g; $b }
@@ -1076,7 +1156,7 @@ function Show-Bench {
             $mine = @($r.set.settings | Where-Object { -not ([string]$_[1]).StartsWith('title') })
             $h = Text 'Options not left to the game' 13 $ink 'Medium'; $h.Margin = '0,8,0,2'; [void]$d.Children.Add($h); [void]$d.Children.Add((Key-Values $mine))
             $h = Text 'Switches larp was started with' 13 $ink 'Medium'; $h.Margin = '0,8,0,2'; [void]$d.Children.Add($h); [void]$d.Children.Add((Key-Values @($r.set.switches | ForEach-Object { , @(($_[0] -replace '^LARP_', ''), $_[1]) })))
-            $ex = New-Object Windows.Controls.Expander; $ex.Header = "All $(@($r.set.settings).Count) options"; $ex.Foreground = $ink; $ex.Margin = '0,8,0,0'; $ex.Content = (Key-Values $r.set.settings); [void]$d.Children.Add($ex)
+            $ex = New-Object Windows.Controls.Expander; $ex.Header = (Tr "All $(@($r.set.settings).Count) options"); $ex.Foreground = $ink; $ex.Margin = '0,8,0,0'; $ex.Content = (Key-Values $r.set.settings); [void]$d.Children.Add($ex)
             [void]$c.Children.Add($d)
         }
     }
@@ -1140,7 +1220,7 @@ function Run-Tool([string]$what) {
         }
         'movecache' {
             if (Get-Process larp -ErrorAction SilentlyContinue) { Say 'The game is running: close it first.'; return }
-            $pick = New-Object System.Windows.Forms.FolderBrowserDialog; $pick.Description = 'The folder the shader cache moves to (an empty folder on a drive with room for it)'
+            $pick = New-Object System.Windows.Forms.FolderBrowserDialog; $pick.Description = (Tr 'The folder the shader cache moves to (an empty folder on a drive with room for it)')
             if ($pick.ShowDialog() -ne 'OK') { return }
             $to = $pick.SelectedPath; $from = Cache-Dir
             if ($to.TrimEnd('\') -ieq $from.TrimEnd('\')) { return }
@@ -1180,11 +1260,11 @@ function Run-Tool([string]$what) {
         'sysinfo' { [Windows.Clipboard]::SetText((System-Info)); Say 'Copied. Paste it into your report.' }
         'logs' { New-Item -ItemType Directory -Force $logsDir | Out-Null; Start-Process explorer.exe $logsDir }
         'export' {
-            $dlg = New-Object System.Windows.Forms.SaveFileDialog; $dlg.Filter = 'larp-amd settings (*.ini)|*.ini'; $dlg.FileName = 'larp-amd-settings-' + (Get-Date -Format 'yyyyMMdd') + '.ini'
-            if ($dlg.ShowDialog() -eq 'OK') { try { Export-Profile $dlg.FileName; Say "Saved to:`n$($dlg.FileName)`n`nIn it: the options of $($shareTabs -join ', '). Display, keys, the game's folder and saves are not." } catch { Say "Not exported: $($_.Exception.Message)" } }
+            $dlg = New-Object System.Windows.Forms.SaveFileDialog; $dlg.Filter = (Tr 'larp-amd settings') + ' (*.ini)|*.ini'; $dlg.FileName = 'larp-amd-settings-' + (Get-Date -Format 'yyyyMMdd') + '.ini'
+            if ($dlg.ShowDialog() -eq 'OK') { try { Export-Profile $dlg.FileName; Say "Saved to:`n$($dlg.FileName)`n`nIn it: the options of $(@($shareTabs | ForEach-Object { Tr $_ }) -join ', '). Display, keys, the game's folder and saves are not." } catch { Say "Not exported: $($_.Exception.Message)" } }
         }
         'import' {
-            $dlg = New-Object System.Windows.Forms.OpenFileDialog; $dlg.Filter = 'larp-amd settings (*.ini)|*.ini'
+            $dlg = New-Object System.Windows.Forms.OpenFileDialog; $dlg.Filter = (Tr 'larp-amd settings') + ' (*.ini)|*.ini'
             if ($dlg.ShowDialog() -ne 'OK') { return }
             try { $got = Import-Profile $dlg.FileName } catch { Say "Not imported: $($_.Exception.Message)"; return }
             if (-not $got.seen) { Say 'There are no larp-amd settings in that file.'; return }
@@ -1194,7 +1274,7 @@ function Run-Tool([string]$what) {
         }
         'save' {
             if (Get-Process larp -ErrorAction SilentlyContinue) { Say 'The game is running: close it first.'; return }
-            $pick = New-Object System.Windows.Forms.FolderBrowserDialog; $pick.Description = 'The "saves" folder of another larp install (data\7952987A\saves)'
+            $pick = New-Object System.Windows.Forms.FolderBrowserDialog; $pick.Description = (Tr 'The "saves" folder of another larp install (data\7952987A\saves)')
             if ($pick.ShowDialog() -ne 'OK') { return }
             $from = $pick.SelectedPath; $to = Join-Path $Root 'data\7952987A\saves'
             if ((Split-Path $from -Leaf) -ne 'saves' -or -not @(Get-ChildItem -LiteralPath $from -Recurse -File -ErrorAction SilentlyContinue).Count) { Say 'Pick a folder named "saves" that has a save in it.'; return }
@@ -1238,7 +1318,7 @@ function Show-Rows($sections, [string]$q = '') {
     $help = $true
     foreach ($s in $sections) {
         $rows = @($s.rows | Where-Object { For-Card $_ }); if (-not $rows.Count) { continue }
-        [void]$c.Children.Add((Heading (([string]$s.name) -replace ' \(several keys.*\)$', '')))
+        [void]$c.Children.Add((Heading (Section-Name $s.name)))
         if ($help -and -not $q -and $rows[0].src -eq 'controls') { $help = $false; $h = Text 'Click a key and press the new one. + adds a second key, Delete removes one. A key used twice in one group is marked.' 13 $muted; $h.Margin = '0,0,0,8'; [void]$c.Children.Add($h) }
         foreach ($r in $rows) { [void]$c.Children.Add((New-Row $r $q $s)) }
     }
@@ -1248,14 +1328,14 @@ function Render([bool]$keep = $false) {
     $q = $ui.Search.Text.Trim().ToLowerInvariant()
     $ui.Content.Children.Clear(); $script:chart = $null
     $list = $script:showChanges -and -not $q
-    $ui.Title.Text = $(if ($q) { 'Search' } elseif ($list) { 'Changes' } else { $script:tab })
+    $ui.Title.Text = Tr $(if ($q) { 'Search' } elseif ($list) { 'Changes' } else { $script:tab })
     $ui.Play.Visibility = $(if (-not $q -and -not $list -and $script:tab -eq 'Play') { 'Collapsed' } else { 'Visible' })
     if ($list) { Show-Changes }
     elseif ($q) {
         $hits = @()
         foreach ($t in $data.tabs) { foreach ($s in $t.sections) {
-            $rows = @($s.rows | Where-Object { (For-Card $_) -and ("$($_.l) $($_.k) $($_.a)").ToLowerInvariant().Contains($q) })
-            if ($rows.Count) { $hits += [pscustomobject]@{ name = "$($t.name) - $($s.name)"; rows = $rows } }
+            $rows = @($s.rows | Where-Object { (For-Card $_) -and ("$($_.l) $($_.k) $($_.a) $(Tr $_.l) $(Tr $_.a)").ToLowerInvariant().Contains($q) })
+            if ($rows.Count) { $hits += [pscustomobject]@{ name = "$(Tr $t.name) - $(Section-Name $s.name)"; rows = $rows } }
         } }
         Show-Rows $hits $q
     } elseif ($script:tab -eq 'Play') { Show-Play }
@@ -1269,7 +1349,7 @@ function Render([bool]$keep = $false) {
 }
 function Add-Nav([string]$name, [bool]$on = $false) {
     $rb = New-Object Windows.Controls.RadioButton
-    $rb.Style = $win.Resources['Nav']; $rb.Content = $name; $rb.GroupName = 'nav'; $rb.Tag = $name; $rb.IsChecked = $on; $rb.Margin = '0,1'
+    $rb.Style = $win.Resources['Nav']; $rb.Content = (Tr $name); $rb.GroupName = 'nav'; $rb.Tag = $name; $rb.IsChecked = $on; $rb.Margin = '0,1'
     $rb.Add_Checked({ param($s, $e) $script:tab = $s.Tag; $script:showChanges = $false; Update-Status; if ($ui.Search.Text) { $ui.Search.Text = '' } else { Render } })
     # a click on the page that is chosen already leaves the list of changes too
     $rb.Add_Click({ param($s, $e) if ($script:showChanges) { $script:showChanges = $false; Update-Status; Render } })
@@ -1279,7 +1359,7 @@ Add-Nav 'Play' $true; Add-Nav 'Benchmark'
 $group = ''
 foreach ($t in $data.tabs) {
     if ($t.hidden) { continue }
-    if ($t.group -ne $group) { $group = $t.group; $g = Text $group.ToUpperInvariant() 12 $dim; $g.Margin = '12,18,0,6'; [void]$ui.Nav.Children.Add($g) }
+    if ($t.group -ne $group) { $group = $t.group; $g = Text (Tr $group).ToUpperInvariant() 12 $dim; $g.Margin = '12,18,0,6'; [void]$ui.Nav.Children.Add($g) }
     Add-Nav $t.name
 }
 function Save-All {
@@ -1338,7 +1418,7 @@ if ($Shot) {
             'changespage' {
                 $said = @(); $idle = { $win.Dispatcher.Invoke([action]{}, 'ApplicationIdle') }
                 $click = { param($b) $b.RaiseEvent((New-Object Windows.RoutedEventArgs ([Windows.Controls.Primitives.ButtonBase]::ClickEvent))); & $idle }
-                $find = { param($e, $text) if ($e -is [Windows.Controls.Button] -and "$($e.Content)" -eq $text) { return $e }; foreach ($k in [Windows.LogicalTreeHelper]::GetChildren($e)) { if ($k -is [Windows.DependencyObject]) { $r = & $find $k $text; if ($r) { return $r } } }; $null }
+                $find = { param($e, $text) if ($e -is [Windows.Controls.Button] -and "$($e.Content)" -eq (Tr $text)) { return $e }; foreach ($k in [Windows.LogicalTreeHelper]::GetChildren($e)) { if ($k -is [Windows.DependencyObject]) { $r = & $find $k $text; if ($r) { return $r } } }; $null }
                 $state = { "list=$($script:showChanges) title='$($ui.Title.Text)' changes=$((Changed-Ids).Count) status='$($ui.Status.Content)'" }
                 $values['settings:upscaler'] = 'off'; $values['settings:frame_rate'] = '30'; Update-Status; Render $true; & $idle
                 $said += "two changes, list closed: $(& $state)"
