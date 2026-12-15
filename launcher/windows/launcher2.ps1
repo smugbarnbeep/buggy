@@ -1516,6 +1516,14 @@ function Name-Achievement([string]$id, [string]$name, [string]$about) {
     Write-Ini (Join-Path $achDir 'achievement-names.ini') @{ $id = $(if ($about) { "$name | $about" } else { $name }) }
 }
 function Achievement-Popup { -not ((Read-Ini (Join-Path $achDir 'achievements.ini'))['popup'] -in 'off', '0', 'false', 'no') }
+# the popup's look: steam (the default), playstation or xbox
+function Achievement-Style { $v = [string](Read-Ini (Join-Path $achDir 'achievements.ini'))['style']; if ($v -in 'playstation', 'xbox') { $v } else { 'steam' } }
+# the sample popup on the desktop now, drawn by larp.exe as the game draws it, at the place it has in the game
+function Preview-Achievement {
+    $exe = Join-Path $PSScriptRoot 'larp.exe'
+    if (-not (Test-Path $exe)) { Say 'larp.exe was not found beside the launcher.'; return }
+    Start-Process -FilePath $exe -ArgumentList @('--lang', [LarpLauncher3.Lang]::Tag, 'achievement-preview', '--style', (Achievement-Style)) -WindowStyle Hidden
+}
 function Plain([string]$s, $size = 14, $color = $null, $weight = 'Normal') { $t = Text '' $size $color $weight; $t.Text = $s; $t }
 function Show-Achievements {
     $c = $ui.Content; $list = Read-Achievements
@@ -1528,12 +1536,15 @@ function Show-Achievements {
     [void]$c.Children.Add($big)
     $a = Text 'The game tells the Xbox service when you earn an achievement. larp keeps that offline, here, and shows a popup in the game. Steam does not see these: they are not Steam achievements.' 13 $muted; $a.MaxWidth = 640; $a.HorizontalAlignment = 'Left'; [void]$c.Children.Add($a)
     [void]$c.Children.Add((Heading 'Popup'))
-    [void]$c.Children.Add((Plain-Row 'Popup in the game' 'A popup at the bottom of the picture when an achievement is unlocked.' (Segs @(@('on', 'on'), @('off', 'off')) $(if (Achievement-Popup) { 'on' } else { 'off' }) { param($s, $e) Write-Ini (Join-Path $achDir 'achievements.ini') @{ popup = $s.Tag } })))
-    $test = Btn 'Test the popup' $null {
+    [void]$c.Children.Add((Plain-Row 'Popup in the game' 'A popup over the game when an achievement is unlocked.' (Segs @(@('on', 'on'), @('off', 'off')) $(if (Achievement-Popup) { 'on' } else { 'off' }) { param($s, $e) Write-Ini (Join-Path $achDir 'achievements.ini') @{ popup = $s.Tag } })))
+    [void]$c.Children.Add((Plain-Row 'Popup style' 'Steam: a panel that slides up in the bottom right corner. PlayStation: a rounded panel that slides in at the top right. Xbox: a medallion that opens into a card in the middle of the bottom.' (Segs @(@('steam', 'Steam'), @('playstation', 'PlayStation'), @('xbox', 'Xbox')) (Achievement-Style) { param($s, $e) New-Item -ItemType Directory -Force $achDir | Out-Null; Write-Ini (Join-Path $achDir 'achievements.ini') @{ style = $s.Tag }; Preview-Achievement })))
+    $tests = New-Object Windows.Controls.StackPanel; $tests.Orientation = 'Horizontal'
+    [void]$tests.Children.Add((Btn 'Show now' $null { Preview-Achievement } -Light))
+    $b = Btn 'In the game too' $null {
         New-Item -ItemType Directory -Force $achDir | Out-Null; [IO.File]::WriteAllText((Join-Path $achDir 'achievement-test'), '', $utf8)
         Say 'At the next start a sample popup shows about 40 seconds in.'
-    }
-    [void]$c.Children.Add((Plain-Row 'Test the popup' 'Shows a sample popup about 40 seconds into the next start, to see how it looks.' $test))
+    }; $b.Margin = '4,0,0,0'; [void]$tests.Children.Add($b)
+    [void]$c.Children.Add((Plain-Row 'Test the popup' 'Show now plays it on this screen, drawn by larp as the game draws it, at the same place and size. In the game too shows it about 40 seconds into the next start.' $tests))
     [void]$c.Children.Add((Heading 'Achievements'))
     if (-not $list.Count) {
         $t = Text 'None yet. Play with this version of larp and every achievement the game reports shows here, with the date.' 14 $muted; $t.Margin = '0,8,0,0'; [void]$c.Children.Add($t)

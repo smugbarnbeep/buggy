@@ -260,11 +260,17 @@ pub fn hide_notice() {
     hide_top();
 }
 
-/// Queues an achievement toast at the bottom of the picture (`painted::toast`): `news` on its
-/// first line ("Achievement unlocked"), `name` large under it and `detail` (may be empty) under
-/// that. Toasts show one after another, each for a few seconds.
-pub fn show_achievement(news: &str, name: &str, detail: &str) {
-    painted::toast::push(news, name, detail);
+/// Queues an achievement toast (`painted::toast`) in `style` (`steam`, the default, `playstation`
+/// or `xbox`): `news` on its first line ("Achievement unlocked"), `name` large under it and
+/// `detail` (may be empty) under that. Toasts show one after another, each for a few seconds.
+pub fn show_achievement(style: &str, news: &str, name: &str, detail: &str) {
+    painted::toast::push(painted::toast::Style::named(style), news, name, detail);
+}
+
+/// Plays an achievement toast on the desktop as the game would show it on the main screen, in a
+/// see-through window (the launcher's "Test the popup"); returns once it has gone.
+pub fn preview_achievement(style: &str, news: &str, name: &str, detail: &str) {
+    painted::toast::preview(painted::toast::Style::named(style), news, name, detail);
 }
 
 /// Shows at the bottom, from the next present on, the picture `painter` paints.
@@ -1133,15 +1139,9 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place_corner((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset + super::panels::below_small(height)),
-            Place::Toast => ((width - f.Width) / 2, toast_top(f.Height, height)),
+            Place::Toast => super::painted::toast::place(f.Width, f.Height, width, height),
         };
         Some([x, y])
-    }
-
-    /// Where the toast's top goes on an output `height` high: its bottom a tenth of the height
-    /// above the output's, clear of the game's own prompts in the corners.
-    fn toast_top(toast_height: u32, height: u32) -> u32 {
-        height.saturating_sub(toast_height + height / 10)
     }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
@@ -1268,7 +1268,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place_corner((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset + super::panels::below_small(height)),
-            Place::Toast => ((width - f.Width) / 2, toast_top(f.Height, height)),
+            Place::Toast => super::painted::toast::place(f.Width, f.Height, width, height),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1307,7 +1307,7 @@ mod copy {
         }
         let at = match place {
             Place::Corner => super::panels::place_corner((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
-            Place::Toast => ((width - f.Width) / 2, toast_top(f.Height, height)),
+            Place::Toast => super::painted::toast::place(f.Width, f.Height, width, height),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))

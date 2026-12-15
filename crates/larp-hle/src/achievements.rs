@@ -18,7 +18,8 @@
 //!   shows the name, or "Achievement {id}" without one.
 //! - `achievement-calls.log`: the online calls and game events the title made, to check what it
 //!   sends (started anew past 512 KB).
-//! - `achievements.ini`: `popup = on` or `off`.
+//! - `achievements.ini`: `popup = on` or `off`, and `style = steam` (the default), `playstation`
+//!   or `xbox`: the toast's look.
 //! - `achievement-test`: there at the start, a sample toast is shown a while into the run and the
 //!   file is removed (the launcher's "Test the popup").
 
@@ -44,6 +45,7 @@ struct State {
     dir: PathBuf,
     percent: HashMap<String, u32>,
     popup: bool,
+    style: String,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -62,11 +64,11 @@ impl State {
                 *at = (*at).max(p);
             }
         }
-        let popup = std::fs::read_to_string(dir.join(OPTIONS))
-            .ok()
-            .and_then(|text| ini_value(&text, "popup"))
+        let options = std::fs::read_to_string(dir.join(OPTIONS)).unwrap_or_default();
+        let popup = ini_value(&options, "popup")
             .is_none_or(|v| !matches!(v.to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"));
-        State { dir, percent, popup }
+        let style = ini_value(&options, "style").unwrap_or_else(|| "steam".into());
+        State { dir, percent, popup, style }
     }
 }
 
@@ -79,17 +81,17 @@ fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
 /// At the start, once the title's settings file is known: reads what is kept, and if the
 /// launcher asked for a test toast, shows one a while into the run.
 pub fn start() {
-    let test = with_state(|s| {
+    let (test, style) = with_state(|s| {
         let flag = s.dir.join(TEST);
-        flag.exists() && std::fs::remove_file(&flag).is_ok()
+        (flag.exists() && std::fs::remove_file(&flag).is_ok(), s.style.clone())
     });
     if test {
-        let _ = std::thread::Builder::new().name("larp-achievement-test".into()).spawn(|| {
+        let _ = std::thread::Builder::new().name("larp-achievement-test".into()).spawn(move || {
             std::thread::sleep(TEST_AFTER);
             let news = larp_core::i18n::text("achievement.unlocked").to_owned();
             let name = larp_core::i18n::text("achievement.test.name").to_owned();
             let detail = larp_core::i18n::text("achievement.test.detail").to_owned();
-            larp_gpu::overlay::show_achievement(&news, &name, &detail);
+            larp_gpu::overlay::show_achievement(&style, &news, &name, &detail);
         });
     }
 }
@@ -128,23 +130,32 @@ pub(crate) fn game_event(name: &str, dimensions: &str, measurements: &str) {
 /// Records `percent` for achievement `id` if it is more than known, and shows the toast when it
 /// reaches 100 for the first time.
 fn record(id: &str, percent: u32, source: &str) {
-    let (newly, dir, popup) = with_state(|s| {
+    let (newly, dir, popup, style) = with_state(|s| {
         let before = s.percent.get(id).copied().unwrap_or(0);
         if percent <= before && s.percent.contains_key(id) {
-            return (None, s.dir.clone(), s.popup);
+            return (None, s.dir.clone(), s.popup, s.style.clone());
         }
         s.percent.insert(id.to_owned(), percent.max(before));
         let line = format!("{}\t{id}\t{percent}\t{source}\n", now());
         append(&s.dir.join(LOG), &line);
-        ((percent >= 100 && before < 100).then_some(()), s.dir.clone(), s.popup)
+        ((percent >= 100 && before < 100).then_some(()), s.dir.clone(), s.popup, s.style.clone())
     });
     tracing::info!(id, percent, source, "achievement: progress");
     if newly.is_some() && popup {
         let (name, detail) = name_of(&dir, id);
         let news = larp_core::i18n::text("achievement.unlocked").to_owned();
         let name = name.unwrap_or_else(|| larp_core::i18n::format("achievement.unnamed", &[&id]));
-        larp_gpu::overlay::show_achievement(&news, &name, &detail);
+        larp_gpu::overlay::show_achievement(&style, &news, &name, &detail);
     }
+}
+
+/// The launcher's "Test the popup": the sample toast in `style` on the desktop now, as the game
+/// shows it; returns once it has gone.
+pub fn preview(style: &str) {
+    let news = larp_core::i18n::text("achievement.unlocked").to_owned();
+    let name = larp_core::i18n::text("achievement.test.name").to_owned();
+    let detail = larp_core::i18n::text("achievement.test.detail").to_owned();
+    larp_gpu::overlay::preview_achievement(style, &news, &name, &detail);
 }
 
 /// The name and the description the player gave achievement `id`.

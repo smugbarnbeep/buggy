@@ -221,6 +221,13 @@ enum Command {
     /// (`larp-gpu` `nvprofile.rs`). Exit code 0 set, 1 failed, 2 needs
     /// administrator rights, 3 nothing to do here.
     Nvprofile,
+    /// Show the sample achievement popup on the desktop now, as the game shows it (the
+    /// launcher's "Test the popup").
+    AchievementPreview {
+        /// The popup's style: steam, playstation or xbox.
+        #[arg(long, default_value = "steam")]
+        style: String,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -326,6 +333,10 @@ fn main() -> Result<()> {
             }
         }
         Command::Nvprofile => std::process::exit(larp_hle::nvprofile::command()),
+        Command::AchievementPreview { style } => {
+            larp_hle::achievements::preview(&style);
+            Ok(())
+        }
     }
 }
 
