@@ -1517,12 +1517,13 @@ function Name-Achievement([string]$id, [string]$name, [string]$about) {
 }
 function Achievement-Popup { -not ((Read-Ini (Join-Path $achDir 'achievements.ini'))['popup'] -in 'off', '0', 'false', 'no') }
 # the popup's look: steam (the default), playstation or xbox
+function Achievement-Sound { -not ((Read-Ini (Join-Path $achDir 'achievements.ini'))['sound'] -in 'off', '0', 'false', 'no') }
 function Achievement-Style { $v = [string](Read-Ini (Join-Path $achDir 'achievements.ini'))['style']; if ($v -in 'playstation', 'xbox') { $v } else { 'steam' } }
 # the sample popup on the desktop now, drawn by larp.exe as the game draws it, at the place it has in the game
 function Preview-Achievement {
     $exe = Join-Path $PSScriptRoot 'larp.exe'
     if (-not (Test-Path $exe)) { Say 'larp.exe was not found beside the launcher.'; return }
-    Start-Process -FilePath $exe -ArgumentList @('--lang', [LarpLauncher3.Lang]::Tag, 'achievement-preview', '--style', (Achievement-Style)) -WindowStyle Hidden
+    Start-Process -FilePath $exe -ArgumentList @('--lang', [LarpLauncher3.Lang]::Tag, 'achievement-preview', '--style', (Achievement-Style), '--sound', $(if (Achievement-Sound) { 'on' } else { 'off' })) -WindowStyle Hidden
 }
 function Plain([string]$s, $size = 14, $color = $null, $weight = 'Normal') { $t = Text '' $size $color $weight; $t.Text = $s; $t }
 function Show-Achievements {
@@ -1538,6 +1539,7 @@ function Show-Achievements {
     [void]$c.Children.Add((Heading 'Popup'))
     [void]$c.Children.Add((Plain-Row 'Popup in the game' 'A popup over the game when an achievement is unlocked. Saved at once, without the Save button.' (Segs @(@('on', 'on'), @('off', 'off')) $(if (Achievement-Popup) { 'on' } else { 'off' }) { param($s, $e) Write-Ini (Join-Path $achDir 'achievements.ini') @{ popup = $s.Tag } })))
     [void]$c.Children.Add((Plain-Row 'Popup style' 'Steam: a panel that slides up in the bottom right corner. PlayStation: a rounded panel that slides in at the top right. Xbox: a medallion that opens into a card in the middle of the bottom. Saved at once, and shown on this screen.' (Segs @(@('steam', 'Steam'), @('playstation', 'PlayStation'), @('xbox', 'Xbox')) (Achievement-Style) { param($s, $e) New-Item -ItemType Directory -Force $achDir | Out-Null; Write-Ini (Join-Path $achDir 'achievements.ini') @{ style = $s.Tag }; Preview-Achievement })))
+    [void]$c.Children.Add((Plain-Row 'Popup sound' 'A short chime of our own with each popup, one for each style, with a soft low note under it. Saved at once.' (Segs @(@('on', 'on'), @('off', 'off')) $(if (Achievement-Sound) { 'on' } else { 'off' }) { param($s, $e) New-Item -ItemType Directory -Force $achDir | Out-Null; Write-Ini (Join-Path $achDir 'achievements.ini') @{ sound = $s.Tag }; if ($s.Tag -eq 'on') { Preview-Achievement } })))
     $tests = New-Object Windows.Controls.StackPanel; $tests.Orientation = 'Horizontal'
     [void]$tests.Children.Add((Btn 'Show now' $null { Preview-Achievement } -Light))
     $b = Btn 'In the game too' $null {

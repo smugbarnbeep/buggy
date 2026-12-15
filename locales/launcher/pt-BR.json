@@ -696,6 +696,8 @@
         "Show now": "Mostrar agora",
         "In the game too": "No jogo também",
         "Show now plays it on this screen, drawn by larp as the game draws it, at the same place and size. In the game too shows it about 40 seconds into the next start.": "Mostrar agora exibe o popup nesta tela, desenhado pelo larp como no jogo, no mesmo lugar e tamanho. No jogo também mostra o popup uns 40 segundos depois que o jogo abrir da próxima vez.",
-        "larp.exe was not found beside the launcher.": "O larp.exe não foi encontrado ao lado do launcher."
+        "larp.exe was not found beside the launcher.": "O larp.exe não foi encontrado ao lado do launcher.",
+        "Popup sound": "Som do popup",
+        "A short chime of our own with each popup, one for each style, with a soft low note under it. Saved at once.": "Um toque curto próprio junto com cada popup, um para cada estilo, com um grave suave por baixo. Fica salvo na hora."
     }
 }
