@@ -856,13 +856,19 @@ pub struct Carry {
     pub samples: Vec<i16>,
 }
 
+// Immutable for a given sample rate. Keep the overlap and channel state
+// private to each voice, but build these offsets just once per rate.
+struct Bands {
+    num_sfb: [usize; BLOCK_SIZES],
+    sfb_offsets: [[usize; MAX_BANDS + 1]; BLOCK_SIZES],
+    sf_offsets: [[[usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES],
+}
+
 /// Decodes the frames of one mono or stereo stream.
 #[derive(Clone)]
 pub struct Decoder {
     channels: usize,
-    num_sfb: [usize; BLOCK_SIZES],
-    sfb_offsets: [[usize; MAX_BANDS + 1]; BLOCK_SIZES],
-    sf_offsets: [[[usize; MAX_BANDS]; BLOCK_SIZES]; BLOCK_SIZES],
+    bands: &'static Bands,
     ch: [Channel; 2],
     // Per subframe.
     subframe_len: usize,
@@ -877,17 +883,19 @@ pub struct Decoder {
     parsed_all_subframes: bool,
 }
 
-/// What the decoder needs from the stream format: the channel count and
-/// the sample rate, which sets the scale factor band layout.
-impl Decoder {
-    pub fn new(channels: usize, sample_rate: u32) -> Decoder {
-        let channels = channels.clamp(1, 2);
-        let rate = match sample_rate {
-            r if r > 44_100 => 48_000,
-            r if r > 32_000 => 44_100,
-            r if r > 24_000 => 32_000,
-            _ => 24_000,
+impl Bands {
+    fn for_rate(sample_rate: u32) -> &'static Self {
+        static CACHE: [OnceLock<Bands>; 4] = [const { OnceLock::new() }; 4];
+        let (index, rate) = match sample_rate {
+            r if r > 44_100 => (3, 48_000),
+            r if r > 32_000 => (2, 44_100),
+            r if r > 24_000 => (1, 32_000),
+            _ => (0, 24_000),
         };
+        CACHE[index].get_or_init(|| Self::build(rate))
+    }
+
+    fn build(rate: usize) -> Self {
         let mut sfb_offsets = [[0usize; MAX_BANDS + 1]; BLOCK_SIZES];
         let mut num_sfb = [0usize; BLOCK_SIZES];
         for i in 0..BLOCK_SIZES {
@@ -923,11 +931,31 @@ impl Decoder {
                 }
             }
         }
+        Self { num_sfb, sfb_offsets, sf_offsets }
+    }
+}
+
+#[test]
+fn voices_share_only_their_rate_layout() {
+    for (input, rate) in [
+        (24_000, 24_000), (24_001, 32_000), (32_000, 32_000),
+        (32_001, 44_100), (44_100, 44_100), (44_101, 48_000), (48_000, 48_000),
+    ] {
+        let a = Decoder::new(1, input);
+        let b = Decoder::new(2, rate);
+        assert!(std::ptr::eq(a.bands, b.bands));
+        let expected = Bands::build(rate as usize);
+        assert_eq!(a.bands.num_sfb, expected.num_sfb);
+        assert_eq!(a.bands.sfb_offsets, expected.sfb_offsets);
+        assert_eq!(a.bands.sf_offsets, expected.sf_offsets);
+    }
+}
+
+impl Decoder {
+    pub fn new(channels: usize, sample_rate: u32) -> Decoder {
         Decoder {
-            channels,
-            num_sfb,
-            sfb_offsets,
-            sf_offsets,
+            channels: channels.clamp(1, 2),
+            bands: Bands::for_rate(sample_rate),
             ch: [Channel::new(), Channel::new()],
             subframe_len: FRAME_SAMPLES,
             channels_for_cur_subframe: 0,
@@ -1264,13 +1292,13 @@ impl Decoder {
         let codes = codes();
         for i in 0..self.channels_for_cur_subframe {
             let c = self.channel_indexes[i];
-            let sf_offsets = self.sf_offsets[self.table_idx][self.ch[c].table_idx];
+            let sf_offsets = &self.bands.sf_offsets[self.table_idx][self.ch[c].table_idx];
             let ch = &mut self.ch[c];
             let target = 1 - ch.scale_factor_idx;
             ch.scale_factors = target;
             if ch.reuse_sf {
                 let from = ch.saved_scale_factors[ch.scale_factor_idx];
-                for (sf, &offset) in ch.saved_scale_factors[target].iter_mut().zip(&sf_offsets).take(self.num_bands) {
+                for (sf, &offset) in ch.saved_scale_factors[target].iter_mut().zip(sf_offsets).take(self.num_bands) {
                     *sf = from[offset];
                 }
             }
@@ -1348,7 +1376,7 @@ impl Decoder {
             self.parsed_all_subframes = true;
         }
         self.table_idx = log2(FRAME_SAMPLES / subframe_len) as usize;
-        self.num_bands = self.num_sfb[self.table_idx];
+        self.num_bands = self.bands.num_sfb[self.table_idx];
         self.subframe_len = subframe_len;
         self.esc_len = log2(subframe_len - 1) + 1;
 
@@ -1439,7 +1467,7 @@ impl Decoder {
             self.inverse_channel_transform();
             // Output in [-1, 1] for 16-bit streams.
             let scale = 2.0 / subframe_len as f32 / 32768.0;
-            let sfb = self.sfb_offsets[self.table_idx];
+            let sfb = &self.bands.sfb_offsets[self.table_idx];
             let mut tmp = [0f32; FRAME_SAMPLES];
             let quants = quant_table();
             for i in 0..self.channels_for_cur_subframe {
@@ -1494,7 +1522,7 @@ impl Decoder {
         if !self.transform || self.channels_for_cur_subframe != 2 {
             return;
         }
-        let sfb = self.sfb_offsets[self.table_idx];
+        let sfb = &self.bands.sfb_offsets[self.table_idx];
         let [a, b] = &mut self.ch;
         for band in 0..self.num_bands {
             let range = sfb[band]..sfb[band + 1].min(self.subframe_len);
@@ -1868,7 +1896,7 @@ mod tests {
         put_at(&mut frame, &mut bw, 0, 1); // ch0 mod=false
         put_at(&mut frame, &mut bw, 0, 1); // ch1 mod=false
         let decoder = Decoder::new(2, 48_000);
-        let bands = decoder.num_sfb[0];
+        let bands = decoder.bands.num_sfb[0];
         // Scale factors: 2 channels x `bands` bands, code 1 is delta=0.
         put_at(&mut frame, &mut bw, 0, 2); // ch0 sf step=1
         put_at(&mut frame, &mut bw, 0xffff_ffff, bands as u32);
@@ -2498,7 +2526,7 @@ mod tests {
         put_at(&mut frame, &mut bw, 0, vec_bits); // num_vec_coeffs = 0
         put_at(&mut frame, &mut bw, 20, 6); // quant_step delta = +20
         let mut dec = Decoder::new(1, 48_000);
-        let bands = dec.num_sfb[1];
+        let bands = dec.bands.num_sfb[1];
         put_at(&mut frame, &mut bw, 0, 2); // sf step = 1
         put_at(&mut frame, &mut bw, 0xffff_ffff, bands as u32); // all deltas = 0
         let &(c0_nz, c0_nz_len, _) = c.coef[0].codes.iter().find(|c| c.2 == 2).unwrap();
