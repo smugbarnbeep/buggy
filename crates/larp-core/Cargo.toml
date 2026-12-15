@@ -14,7 +14,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [features]
-# Lets `LARP_LOG` enable debug and trace output.
+# Logs the layer's own debug lines when `LARP_LOG` is not set (`logging.rs`);
+# `LARP_LOG` itself reaches debug and trace in every build.
 diagnostics = []
 
 [lints]

@@ -1,10 +1,12 @@
 //! One tracing setup for every binary.
 //!
 //! Filter with `LARP_LOG` (falls back to `RUST_LOG`), e.g.
-//! `LARP_LOG=larp_loader=trace,info`. A plain release build logs info
-//! and above whatever the filter asks for; a build with the `diagnostics`
-//! feature can log every level and by default logs the layer's own debug
-//! lines too.
+//! `LARP_LOG=larp_loader=trace,info` or `LARP_LOG=debug`; every build logs
+//! down to the level the filter asks for. Without a filter a plain release
+//! build logs info and above, and a build with the `diagnostics` feature
+//! the layer's own debug lines too. That feature also compiles in reports
+//! and counters a plain release build leaves out, so `LARP_LOG=debug`
+//! shows fewer lines there.
 //!
 //! # Levels
 //!
@@ -14,14 +16,14 @@
 //!   back in a way that may show (a feature refused, a file missing, a view
 //!   left null). Once per kind, with a count if it repeats; never for an
 //!   expected event.
-//! - `info`, what a release build shows: what is running (build, console,
-//!   title, device, the settings and switches in effect, the upscaler),
-//!   milestones (the world is running, the title exited), and the periodic
-//!   frame line with the presents' timing. A few dozen lines at the start,
-//!   then a few lines each report.
-//! - `debug`, what a diagnostics build shows: the periodic reports of
-//!   counters, once-per-kind notes, the debugging switches' states, and
-//!   events that come at most a few hundred times a run.
+//! - `info`, what a release build shows by default: what is running
+//!   (build, console, title, device, the settings and switches in effect,
+//!   the upscaler), milestones (the world is running, the title exited),
+//!   and the periodic frame line with the presents' timing. A few dozen
+//!   lines at the start, then a few lines each report.
+//! - `debug`, what a diagnostics build shows by default: the periodic
+//!   reports of counters, once-per-kind notes, the debugging switches'
+//!   states, and events that come at most a few hundred times a run.
 //! - `trace`: one line per object, call or frame beyond that; shown only
 //!   when `LARP_LOG` asks for it.
 //!
@@ -41,16 +43,8 @@
 //!   past 200 characters.
 
 use tracing_subscriber::EnvFilter;
-use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-
-/// The most verbose level this build can log.
-const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
-    LevelFilter::TRACE
-} else {
-    LevelFilter::INFO
-};
 
 /// The filter without `LARP_LOG`: info, and in a diagnostics build the
 /// debug lines of the layer's own crates (every target starting `larp`).
@@ -60,19 +54,62 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
-pub fn init() {
-    let filter = std::env::var("LARP_LOG")
-        .or_else(|_| std::env::var("RUST_LOG"))
-        .ok()
+/// The filter for the value of `LARP_LOG` (or `RUST_LOG`): that value
+/// where it is a filter, else [`DEFAULT`]. It alone sets the most verbose
+/// level logged, so at the default a `debug!` or `trace!` costs a release
+/// build only tracing's check of that level.
+fn filter(value: Option<&str>) -> EnvFilter {
+    value
         .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(DEFAULT));
-    let _ = tracing_subscriber::registry()
-        .with(CAP)
-        .with(filter)
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_target(true)
-                .with_writer(std::io::stderr),
-        )
-        .try_init();
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT))
+}
+
+/// The layer's subscriber for that value: the filter, and lines with their
+/// target to stderr.
+fn subscriber(value: Option<&str>) -> impl tracing::Subscriber + Send + Sync {
+    tracing_subscriber::registry().with(filter(value)).with(
+        tracing_subscriber::fmt::layer()
+            .with_target(true)
+            .with_writer(std::io::stderr),
+    )
+}
+
+pub fn init() {
+    let value = std::env::var("LARP_LOG")
+        .or_else(|_| std::env::var("RUST_LOG"))
+        .ok();
+    let _ = subscriber(value.as_deref()).try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::Subscriber;
+    use tracing::level_filters::LevelFilter;
+
+    use super::subscriber;
+
+    /// The most verbose level the layer's subscriber logs for a value of
+    /// `LARP_LOG`: what tracing's macros check first.
+    fn most_verbose(value: Option<&str>) -> Option<LevelFilter> {
+        subscriber(value).max_level_hint()
+    }
+
+    #[test]
+    fn larp_log_sets_the_most_verbose_level_in_every_build() {
+        let default = if cfg!(feature = "diagnostics") {
+            LevelFilter::DEBUG
+        } else {
+            LevelFilter::INFO
+        };
+        assert_eq!(most_verbose(None), Some(default));
+        assert_eq!(most_verbose(Some("debug")), Some(LevelFilter::DEBUG));
+        assert_eq!(most_verbose(Some("trace")), Some(LevelFilter::TRACE));
+        assert_eq!(
+            most_verbose(Some("larp_loader=trace,info")),
+            Some(LevelFilter::TRACE)
+        );
+        assert_eq!(most_verbose(Some("warn")), Some(LevelFilter::WARN));
+        // A value that is no filter leaves the default.
+        assert_eq!(most_verbose(Some("larp=loud")), Some(default));
+    }
 }
