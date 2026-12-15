@@ -244,11 +244,31 @@ pub(crate) struct Want {
 }
 
 impl Want {
+    fn bytes(&self) -> u64 {
+        if self.own { self.len } else { ARENA }
+    }
+
+    /// [`Want::make`] for an upload that must take its bytes now, before
+    /// the caller reuses them (a buffer object's close): where a whole arena
+    /// could not be made, a buffer of its own of just this piece's bytes,
+    /// still with no lock held (port of vodka 0.7.1).
+    pub(crate) fn make_for_close(self) -> Option<Made> {
+        self.make_for_close_with(Want::make)
+    }
+
+    fn make_for_close_with<T>(self, mut make: impl FnMut(Self) -> Option<T>) -> Option<T> {
+        if self.own {
+            return make(self);
+        }
+        let dedicated = Self { own: true, ..self };
+        make(self).or_else(|| make(dedicated))
+    }
+
     /// Makes it on the host, with no lock of the user's held (the host's
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
+        let bytes = self.bytes();
         let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
         if !self.own {
             let name = self.name;
@@ -270,6 +290,32 @@ pub(crate) struct Made {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // From vodka 0.7.1.
+    #[test]
+    fn close_upload_retries_only_a_failed_arena_at_exact_size() {
+        const SMALL: u64 = 4099;
+        const LARGE: u64 = ARENA_PIECE_MOST + 1;
+        for (len, succeeds_on, expected) in [
+            (SMALL, Some(1), &[(false, ARENA)][..]),
+            (SMALL, Some(2), &[(false, ARENA), (true, SMALL)][..]),
+            (SMALL, None, &[(false, ARENA), (true, SMALL)][..]),
+            (LARGE, Some(1), &[(true, LARGE)][..]),
+            (LARGE, None, &[(true, LARGE)][..]),
+        ] {
+            let mut staging = Staging::new("close test", |_, _| {});
+            let Err(want) = staging.cut(len) else {
+                panic!("empty staging needs backing");
+            };
+            let mut attempts = Vec::new();
+            let made = want.make_for_close_with(|request| {
+                attempts.push((request.own, request.bytes()));
+                (Some(attempts.len()) == succeeds_on).then_some(request.bytes())
+            });
+            assert_eq!(attempts, expected);
+            assert_eq!(made, succeeds_on.map(|i| expected[i - 1].1));
+        }
+    }
 
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
