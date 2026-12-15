@@ -337,25 +337,18 @@ pub fn row_texts(row: Row) -> (String, String, String) {
     let t = |key: &str| larp_core::i18n::text(key).to_owned();
     match row {
         Row::Run => (t("look.bench.run.label"), t("look.bench.run.value"), t("look.bench.run.about")),
-        // (in English only)
         Row::RunOne(route) => (
-            format!("Run route {}", route + 1),
+            larp_core::i18n::format("bench.row.run_one.label", &[&(route + 1)]),
             t("look.bench.run.value"),
             match route_lengths().into_iter().find(|r| r.0 == route).map(|r| r.1) {
-                Some(Ok(seconds)) => format!("Shows route {} alone: {seconds:.0} seconds of its camera ride, timed as the run of all routes is.", route + 1),
+                Some(Ok(seconds)) => larp_core::i18n::format("bench.row.run_one.about", &[&(route + 1), &format!("{seconds:.0}")]),
                 Some(Err(why)) => why,
-                None => "The route's file is no longer there.".to_owned(),
+                None => t("bench.row.run_one.missing"),
             },
         ),
         Row::Record => {
             let next = routes().last().map_or(1, |last| last + 2);
-            (
-                "Record a new route".to_owned(),
-                "Record".to_owned(),
-                format!(
-                    "Records the camera's ride while you play, from when this menu closes until F11 (on foot or in a car, as you are). It is kept as route {next}; the routes there are stay as they are."
-                ),
-            )
+            (t("bench.row.record.label"), t("look.bench.record.value"), larp_core::i18n::format("bench.row.record.about", &[&next]))
         }
     }
 }

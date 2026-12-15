@@ -1961,12 +1961,8 @@ fn progress_panel(made: u64, of: u64) -> crate::overlay::Panel {
         super::blobs::MADE.load(std::sync::atomic::Ordering::Relaxed),
     );
     let from_cache = loaded > 0 && loaded * 2 >= made_blobs.max(1);
-    let title = if from_cache { "Loading pipelines from the cache" } else { larp_core::i18n::text("overlay.compiling_pipelines") };
-    let hint: &str = if from_cache {
-        "From the cache: quick, nothing is compiled."
-    } else {
-        "Compiled once; after an update 15+ minutes."
-    };
+    let title = larp_core::i18n::text(if from_cache { "overlay.loading_pipelines" } else { "overlay.compiling_pipelines" });
+    let hint = larp_core::i18n::text(if from_cache { "overlay.pipelines_hint.cache" } else { "overlay.pipelines_hint.compile" });
     let count = format!("{made} / {of}");
     let count_w = larp_core::i18n::display_width(&count) as u16;
     let filled = if of == 0 { u16::MAX } else { (made * u64::from(u16::MAX) / of) as u16 };

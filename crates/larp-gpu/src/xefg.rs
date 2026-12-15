@@ -180,9 +180,9 @@ fn asked() -> u32 {
 /// For the menu, with XeSS named but its swap chain not made: why.
 pub(crate) fn why_not_live() -> String {
     match API.get() {
-        Some(Err(why)) => format!("Intel XeSS frame generation is not there: {why}"),
-        Some(Ok(_)) => "Intel XeSS frame generation could not make its swap chain (see the log).".to_owned(),
-        None => "Intel XeSS frame generation starts at the next start (it presents through its own swap chain).".to_owned(),
+        Some(Err(why)) => larp_core::i18n::format("fg.xess.not_there", &[&why]),
+        Some(Ok(_)) => larp_core::i18n::text("fg.xess.no_swap_chain").to_owned(),
+        None => larp_core::i18n::text("fg.xess.next_start").to_owned(),
     }
 }
 
