@@ -5963,6 +5963,13 @@ impl State {
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
             list.note_gpu_work();
             list.bump_indirect_epoch();
+            // `LARP_MESH_DRAIN`: a listed program's dispatches have the pipe
+            // drained between them.
+            if crate::meshdrain::on()
+                && let Some(p) = crate::pipeline::peek_host_pipeline(self.pipeline as This)
+            {
+                crate::meshdrain::before(list, p.stages.iter().map(|s| s.shader.hash.as_str()));
+            }
             // SAFETY: an open list with everything set. List7 inherits DispatchMesh.
             unsafe { list.list7.DispatchMesh(x, 1, 1) };
             #[cfg(feature = "diagnostics")]
