@@ -10633,6 +10633,11 @@ impl Host {
         Ok(())
     }
 
+    /// Runs `list`, a closed list of ours, synchronously (waited for).
+    fn execute_own_sync(&self, list: &HostList) {
+        let _ = self.submit(&[list], false, true, crate::queues::GRAPHICS, [0; 2], false, None);
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. The caller keeps the list and does not reset it before the
@@ -15596,7 +15601,7 @@ impl Host {
             }
             let capture = crate::capture::wanted(frame)
                 .then(|| {
-                    if drawn {
+                    if drawn && !(whole && crate::capture::scene_only()) {
                         to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
                         crate::capture::read_back(&self.device, list, &back)
                     } else {
@@ -15622,6 +15627,7 @@ impl Host {
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::cardzones::layer_close(list);
+            copy.note_gpu_work();
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -15630,7 +15636,7 @@ impl Host {
                     flown
                 }
                 None => {
-                    self.execute(&[copy]);
+                    self.execute_own_sync(copy);
                     0
                 }
             };
