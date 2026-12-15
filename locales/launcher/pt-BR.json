@@ -621,6 +621,21 @@
         "Threads that unpack game files": "Threads que descompactam os arquivos do jogo",
         "How many threads unpack what the game streams in. Default is 4 at most: while you play every processor is busy with the game's own threads, and more unpacking threads take from them.": "Quantas threads descompactam o que o jogo carrega em streaming. O padrão é no máximo 4: enquanto você joga todos os processadores estão ocupados com as threads do próprio jogo, e mais threads de descompactação tiram tempo delas.",
         "Advanced switches": "Parâmetros avançados",
-        "For testers: NAME=VALUE pairs handed to larp as LARP_NAME, separated by semicolons.": "Para testadores: pares NOME=VALOR passados ao larp como LARP_NOME, separados por ponto e vírgula."
+        "For testers: NAME=VALUE pairs handed to larp as LARP_NAME, separated by semicolons.": "Para testadores: pares NOME=VALOR passados ao larp como LARP_NOME, separados por ponto e vírgula.",
+
+        "In-game keys": "Teclas no jogo",
+        "On foot": "Modo a pé",
+        "Free cursor": "Soltar cursor",
+        "First person": "Primeira pessoa",
+        "Auto-center camera": "Centralizar câmera",
+        "Performance panel": "Painel de desempenho",
+        "Stop benchmark": "Parar benchmark",
+        "Uses the on-foot mouse and keyboard scheme everywhere, in vehicles and aircraft too. Press again to go back.": "Usa o esquema de mouse e teclado de quem está a pé em todo lugar, também em veículos e aeronaves. Aperte de novo para voltar.",
+        "Frees the mouse cursor from the game window, to reach other windows. Press again to lock it.": "Solta o cursor do mouse da janela do jogo, para usar outras janelas. Aperte de novo para prender.",
+        "Switches to the view from the character's eyes, on foot and driving. Same as the first_person option in F10. Game build 1.0.2.1 only.": "Troca para a visão dos olhos do personagem, a pé e dirigindo. O mesmo que a opção first_person no F10. Só na versão 1.0.2.1 do jogo.",
+        "Cycles the vehicle camera's auto-center: auto, off, on.": "Alterna a centralização automática da câmera do veículo: auto, off, on.",
+        "Shows the performance panel: fps, frame times, memory and VRAM. Each press: full panel, short panel, off.": "Mostra o painel de desempenho: fps, tempos de quadro, memória e VRAM. A cada toque: painel completo, painel curto, desligado.",
+        "Opens the settings menu in the game: picture, upscaling, frame rate and controls, changed live.": "Abre o menu de configurações dentro do jogo: imagem, upscaling, taxa de quadros e controles, mudando na hora.",
+        "Ends a route recording, or stops a benchmark run (Esc stops a run too).": "Termina a gravação de uma rota ou para um teste de benchmark (Esc também para o teste)."
     }
 }
