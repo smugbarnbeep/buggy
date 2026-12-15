@@ -60,6 +60,7 @@ pub const SOURCE_FILES: &str = env!("LARP_SHADER_SOURCE_FILES");
 /// ([`emit::with_postfx_strips`]).
 pub const SWITCHES: &[&str] = &[
     "LARP_BVH_FENCES",
+    "LARP_CBUFFER_ROWS",
     "LARP_COHERENT_VIEWS",
     "LARP_DEFER_DISCARDS",
     "LARP_FAST_LEGACY_MUL",

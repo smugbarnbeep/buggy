@@ -62,6 +62,21 @@ use crate::emit::shader::{
     SLOT_TABLES, USER_DATA_SPACE,
 };
 
+/// `LARP_CBUFFER_ROWS` (off unless set to `1`, `on`, `true` or `yes`): a dword read at a
+/// computed address of a constant buffer whose place in its 16-byte row is known takes that
+/// component of the row, not a select among the four, and reads of rows at one computed base
+/// name them as that base and a number ([`Module::plain_cbuffer_rows`]). Part of the
+/// translation: the shader cache keys on it ([`crate::SWITCHES`]).
+pub(crate) fn cbuffer_rows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_CBUFFER_ROWS").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || ["on", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w))
+        })
+    })
+}
+
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
 /// Constants folded, identities removed.
@@ -685,6 +700,9 @@ impl Module {
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..6 {
                 let mut changed = self.merge(passes);
+                if passes & WIDE != 0 && cbuffer_rows() {
+                    changed |= self.plain_cbuffer_rows();
+                }
                 if passes & FOLD != 0 {
                     changed |= self.simplify_select_trees();
                     changed |= self.narrow_guarded_selects();
@@ -4060,6 +4078,222 @@ impl Module {
             }
         }
         terms.push(at);
+    }
+
+    /// Split an address into terms and a literal displacement, modulo 2^32: a sum is
+    /// flattened even where it may wrap, and an OR where its literal sets only bits that are
+    /// zero in the base.
+    fn split_wrapping_sum(&self, at: V, depth: u32, terms: &mut Vec<V>, offset: &mut u32) {
+        if let Some((32, k)) = self.int_k(at) {
+            *offset = offset.wrapping_add(k as u32);
+            return;
+        }
+        if depth != 0 {
+            match self.op_of(at) {
+                Some(&Op::Bin(Bin::Add, a, b)) => {
+                    self.split_wrapping_sum(a, depth - 1, terms, offset);
+                    return self.split_wrapping_sum(b, depth - 1, terms, offset);
+                }
+                Some(&Op::Bin(Bin::Or, a, b)) => {
+                    for (base, literal) in [(a, b), (b, a)] {
+                        if let Some((32, k)) = self.int_k(literal)
+                            && self.low_bits_zero(base, u64::BITS - k.leading_zeros(), 6)
+                        {
+                            *offset = offset.wrapping_add(k as u32);
+                            return self.split_wrapping_sum(base, depth - 1, terms, offset);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        terms.push(at);
+    }
+
+    /// Whether the byte count `v` is a whole number of 16-byte rows.
+    fn whole_rows(&self, v: V) -> bool {
+        if let Some(&Op::Bin(Bin::Mul, a, b)) = self.op_of(v)
+            && [a, b].iter().any(|&f| self.int_k(f).is_some_and(|(_, k)| k.trailing_zeros() >= 4))
+        {
+            return true;
+        }
+        self.low_bits_zero(v, 4, 6)
+    }
+
+    /// `x` as one value and a number added to it, modulo 2^32.
+    fn one_term_sum(&self, x: V) -> Option<(V, u32)> {
+        let (mut terms, mut offset) = (Vec::new(), 0u32);
+        self.split_wrapping_sum(x, 6, &mut terms, &mut offset);
+        match terms.as_slice() {
+            &[term] => Some((term, offset)),
+            _ => None,
+        }
+    }
+
+    /// `v` as the bits of `at` from bit `by` on, `width` of them: a shift, a masked shift or
+    /// a bit field.
+    fn field_of(&self, v: V, by: u64, width: u64) -> Option<V> {
+        let shifted = |v: V| match self.op_of(v) {
+            Some(&Op::Bin(Bin::LShr, at, s)) if self.int_k(s) == Some((32, by)) => Some(at),
+            _ => None,
+        };
+        match self.op_of(v)? {
+            Op::Call(..) => match self.call_args(v, "dx.op.tertiary.i32")? {
+                &[op, w, s, at]
+                    if self.int_k(op) == Some((32, 52))
+                        && self.int_k(w) == Some((32, width))
+                        && self.int_k(s) == Some((32, by)) =>
+                {
+                    Some(at)
+                }
+                _ => None,
+            },
+            &Op::Bin(Bin::And, a, b) => {
+                let mask = Some((32, (1u64 << width) - 1));
+                if self.int_k(b) == mask {
+                    shifted(a)
+                } else if self.int_k(a) == mask {
+                    shifted(b)
+                } else {
+                    None
+                }
+            }
+            _ if by + width == 32 => shifted(v),
+            _ => None,
+        }
+    }
+
+    /// The row index `row` as `(base + number) mod 2^28`: the base, whether it counts bytes
+    /// (a whole number of rows, to be shifted) and the number. A byte address wraps at 2^32,
+    /// so its row does at 2^28.
+    fn row_place(&self, row: V) -> Option<(V, bool, u32)> {
+        const ROWS: u32 = (1 << 28) - 1;
+        if let Some(at) = self.field_of(row, 4, 28) {
+            let (term, offset) = self.one_term_sum(at)?;
+            if let Some(&Op::Bin(Bin::Shl, x, s)) = self.op_of(term)
+                && self.int_k(s) == Some((32, 4))
+            {
+                let (base, k) = self.one_term_sum(x)?;
+                return Some((base, false, k.wrapping_add(offset >> 4) & ROWS));
+            }
+            return self.whole_rows(term).then_some((term, true, offset >> 4));
+        }
+        let &Op::Bin(Bin::And, a, b) = self.op_of(row)? else {
+            return None;
+        };
+        let mask = Some((32, u64::from(ROWS)));
+        let x = if self.int_k(b) == mask {
+            a
+        } else if self.int_k(a) == mask {
+            b
+        } else {
+            return None;
+        };
+        let (base, k) = self.one_term_sum(x)?;
+        Some((base, false, k & ROWS))
+    }
+
+    /// Console code reads a record of a constant buffer a dword at a time, at `record * size +
+    /// offset`. Each read is a row at `address >> 4` and a select by `(address >> 2) & 3`.
+    /// Where the record's address is a whole number of rows, the select's index is a number:
+    /// it becomes one, and folding takes the select away. Rows read at one base are named
+    /// `base + number`, so that equal ones are one value and the driver sees what they share;
+    /// the sum is cut to 28 bits unless it is known to fit, as the byte address wraps.
+    fn plain_cbuffer_rows(&mut self) -> bool {
+        const ROWS: u64 = (1 << 28) - 1;
+        let is_row_read: Vec<bool> =
+            self.funcs.iter().map(|f| f.name.starts_with("dx.op.cbufferLoadLegacy.")).collect();
+        if self.blocks.is_empty() || !is_row_read.iter().any(|&r| r) {
+            return false;
+        }
+        let mut changed = false;
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut places: FxHashMap<u32, (V, bool, u32)> = FxHashMap::default();
+        let mut reads_at: FxHashMap<(V, bool), u32> = FxHashMap::default();
+        for b in 0..self.blocks.len() {
+            for at in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[at];
+                match &self.insts[i as usize].op {
+                    Op::Call(f, args) if is_row_read[*f as usize] => {
+                        if let &[_, _, row] = args.as_slice()
+                            && let Some(place) = self.row_place(row)
+                        {
+                            places.insert(i, place);
+                            *reads_at.entry((place.0, place.1)).or_default() += 1;
+                        }
+                    }
+                    Op::Call(..) | Op::Bin(Bin::And, ..) => {
+                        let Some(address) = self.field_of(V::Inst(i), 2, 2) else { continue };
+                        let (mut terms, mut offset) = (Vec::new(), 0u32);
+                        self.split_wrapping_sum(address, 6, &mut terms, &mut offset);
+                        if !terms.is_empty() && terms.iter().all(|&t| self.whole_rows(t)) {
+                            repl[i as usize] = Some(self.i32((offset >> 2) & 3));
+                            changed = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for b in 0..self.blocks.len() {
+            if !self.blocks[b].body.iter().any(|i| places.contains_key(i)) {
+                continue;
+            }
+            let old = std::mem::take(&mut self.blocks[b].body);
+            let mut body = Vec::with_capacity(old.len() + 8);
+            for i in old {
+                if let Some(&(base, bytes, k)) = places.get(&i)
+                    && reads_at[&(base, bytes)] > 1
+                    && let Op::Call(_, args) = &self.insts[i as usize].op
+                    && !self.plain_row(args[2], base, bytes, k)
+                {
+                    let mut add = |m: &mut Self, op: Bin, x: V, y: u32| {
+                        let (ty, y) = (m.int(32), m.i32(y));
+                        let id = m.insts.len() as u32;
+                        m.insts.push(Inst { ty, op: Op::Bin(op, x, y), flags: 0 });
+                        body.push(id);
+                        V::Inst(id)
+                    };
+                    let most = self.unsigned_max(base, 32, 6) >> if bytes { 4 } else { 0 };
+                    let mut row = if bytes { add(self, Bin::LShr, base, 4) } else { base };
+                    if k != 0 {
+                        row = add(self, Bin::Add, row, k);
+                    }
+                    if most + u64::from(k) > ROWS {
+                        row = add(self, Bin::And, row, ROWS as u32);
+                    }
+                    if let Op::Call(_, args) = &mut self.insts[i as usize].op {
+                        args[2] = row;
+                    }
+                    changed = true;
+                }
+                body.push(i);
+            }
+            self.blocks[b].body = body;
+        }
+        if repl.iter().any(Option::is_some) {
+            repl.resize(self.insts.len(), None);
+            for blk in &mut self.blocks {
+                blk.body.retain(|&i| repl[i as usize].is_none());
+            }
+            self.rewrite_values(&repl);
+        }
+        changed
+    }
+
+    /// Whether `row` is written as [`Self::plain_cbuffer_rows`] writes it already.
+    fn plain_row(&self, row: V, base: V, bytes: bool, k: u32) -> bool {
+        if bytes {
+            return k == 0 && matches!(self.op_of(row), Some(&Op::Bin(Bin::LShr, at, _)) if at == base);
+        }
+        let Some(&Op::Bin(Bin::And, a, b)) = self.op_of(row) else {
+            return false;
+        };
+        let x = if self.int_k(b).is_some() { a } else { b };
+        x == base && k == 0
+            || matches!(self.op_of(x), Some(&Op::Bin(Bin::Add, p, q))
+                if p == base && self.int_k(q) == Some((32, u64::from(k)))
+                    || q == base && self.int_k(p) == Some((32, u64::from(k))))
     }
 
     fn raw_read_args(&self, v: V) -> Option<(u32, &[V], u32)> {
@@ -8287,6 +8521,62 @@ mod tests {
             s.m.optimise(GUARDS | DEAD);
             assert!(matches!(instruction(&s.m, sum), Op::Bin(Bin::Add, v, _) if *v == inner));
             assert!(matches!(inner, V::Inst(i) if s.m.blocks[entry].body.contains(&i)));
+        }
+    }
+
+    /// Dword reads of a constant buffer's records at computed addresses: each read names the
+    /// row and takes the dword the select among the four took, for every index, also where the
+    /// byte address wraps.
+    #[test]
+    fn record_rows_keep_their_place_and_lose_their_selects() {
+        // (bytes of a record, made by a product or a shift of a product)
+        for (size, product) in [(144u32, true), (144, false), (16, false), (48, true), (20, true)] {
+            let mut s = Shader::new(false);
+            let b = s.m.new_block();
+            let i32t = s.m.int(32);
+            let ptr = s.m.global("varying", i32t, 3);
+            let x = s.m.load(b, ptr);
+            let h = s.m.undef(s.t.handle);
+            let (two, three, four) = (s.m.i32(2), s.m.i32(3), s.m.i32(4));
+            let record = if product {
+                let k = s.m.i32(size);
+                s.m.bin(b, Bin::Mul, x, k)
+            } else {
+                let k = s.m.i32(size / 16);
+                let rows = s.m.bin(b, Bin::Mul, x, k);
+                let rows = s.m.bin(b, Bin::Add, rows, two);
+                s.m.bin(b, Bin::Shl, rows, four)
+            };
+            let mut reads = Vec::new();
+            for offset in [0u32, 4, 32, 36, 44, 112, 116, 0xffff_fff0, 0xffff_fffc] {
+                let o = s.m.i32(offset);
+                let at = s.m.bin(b, Bin::Add, record, o);
+                let row = s.m.bin(b, Bin::LShr, at, four);
+                let read = s.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[h, row]);
+                let dword = s.m.bin(b, Bin::LShr, at, two);
+                let dword = s.m.bin(b, Bin::And, dword, three);
+                let picked = s.m.bin(b, Bin::Add, dword, x);
+                let lead = if product { 0 } else { 32 };
+                reads.push((read, picked, offset.wrapping_add(lead)));
+            }
+            s.m.terminate(b, Term::Ret);
+            let before = s.m.insts.len();
+            assert_eq!(s.m.plain_cbuffer_rows(), size % 16 == 0, "size {size}");
+            let inputs = [0u32, 1, 2, 7, 31, 1000, 0x00ff_ffff, 0x01c7_1c71, 0x01c7_1c72, 0x0fff_fffe,
+                0x0fff_ffff, 0x1000_0000, 0x7fff_ffff, 0x8000_0000, u32::MAX - 1, u32::MAX];
+            for &(read, picked, offset) in &reads {
+                let row = s.m.call_args(read, "dx.op.cbufferLoadLegacy.i32").unwrap()[2];
+                let &Op::Bin(Bin::Add, dword, _) = instruction(&s.m, picked) else { panic!() };
+                assert_eq!(s.m.int_k(dword).is_some(), size % 16 == 0, "size {size}, offset {offset}");
+                for x in inputs {
+                    let at = x.wrapping_mul(size).wrapping_add(offset);
+                    assert_eq!(eval_integer(&s.m, row, x), at >> 4, "size {size}, offset {offset}, index {x}");
+                    assert_eq!(eval_integer(&s.m, dword, x), at >> 2 & 3, "size {size}, offset {offset}, index {x}");
+                }
+            }
+            assert!(size % 16 != 0 || s.m.insts.len() > before);
+            // Written so already: nothing to do again, so the rounds of passes end.
+            assert!(!s.m.plain_cbuffer_rows(), "size {size}");
         }
     }
 
