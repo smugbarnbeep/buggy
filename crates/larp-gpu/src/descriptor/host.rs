@@ -4325,6 +4325,80 @@ mod tests {
         assert_eq!(mirror.reclaim_pool_views(2, None), 0);
     }
 
+    /// A buffer view slot the title freed keeps its host descriptor, its
+    /// stride and its place among the buffer slots while it waits in
+    /// `crate::slotfree`, whatever makes it, and is no change for the pass
+    /// over the buffer views picked by index; given back, the making there
+    /// makes it null and names it for that pass. A buffer slot nobody freed
+    /// is left alone. (After the test of LarpCity PR 6652.)
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_waiting_freed_buffer_slot_keeps_its_view_until_it_goes_back() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let _serial = crate::slotfree::WAITING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        host().expect("a D3D12 device");
+        let heap = HostHeap::new(false, 64).expect("a host view heap");
+        let stride = |index: u32| {
+            let (_, _, data) = heap.strides.as_ref().expect("a view heap has a table of strides");
+            // SAFETY: inside the table's mapping, which the heap owns.
+            unsafe { (*data as *const u32).add(index as usize).read_volatile() }
+        };
+        let listed = |index: u32| heap.buffer_slots().contains(&index);
+        let made = |index: u32| heap.made[index as usize].load(Relaxed);
+        // A typed unordered buffer view of R32_FLOAT (format 41, buffer
+        // dimension): 4 bytes an element, by the format.
+        let view = View::Unordered(0, 0, Some([41, 1, 0, 0, 64, 0, 0, 0, 0, 0]));
+        // Slot 5 is freed, 7 never.
+        let (freed, kept) = (5u32, 7u32);
+        let mut records = [[0u32; 8]; 2];
+        let handles: Vec<u64> = records.iter_mut().map(|r| r.as_mut_ptr() as u64).collect();
+        for (&index, &handle) in [freed, kept].iter().zip(&handles) {
+            assert!(super::super::write_record(handle, view.clone()));
+            assert!(heap.make_from(index, handle, By::Draw, false).is_some());
+            assert_ne!(made(index), 0, "slot {index} made");
+            assert_eq!(stride(index), 4, "slot {index} made");
+            assert!(listed(index), "slot {index} made");
+        }
+        let (freed_made, kept_made) = (made(freed), made(kept));
+        let _ = heap.buffer_changes();
+
+        // The title's free, as the detour of its pool's free tells it with
+        // `crate::slotfree` active: the slot waits, its record's tag is
+        // cleared, and it is told freed with no change named
+        // (`super::view_slot_freed`).
+        crate::slotfree::begin_wait(handles[0]);
+        // SAFETY: the record's first word, the tag, of a live array.
+        unsafe { (handles[0] as *mut u32).write_volatile(0) };
+        heap.buffer_slot_freed(freed, false);
+        assert!(!heap.buffer_changes().contains(&freed), "a waiting slot is no change");
+        for (by, again) in [(By::Draw, false), (By::Drain, false), (By::Drain, true), (By::Write, false), (By::Write, true)] {
+            assert!(heap.make_from(freed, handles[0], by, again).is_none());
+            assert_eq!(made(freed), freed_made, "a waiting slot made null by {by:?}");
+            assert_eq!(stride(freed), 4, "a waiting slot's stride cleared by {by:?}");
+            assert!(listed(freed), "a waiting slot left the buffer slots by {by:?}");
+        }
+
+        // Given back as `crate::slotfree::send` does it: the wait ends, then
+        // the host slot is made from its record
+        // (`super::view_slot_returning`), then the pool has it.
+        let mut pushed = false;
+        crate::slotfree::give_back(
+            handles[0],
+            |handle| {
+                assert!(heap.make_from(freed, handle, By::Drain, false).is_none());
+            },
+            |_| pushed = true,
+        );
+        assert!(pushed);
+        assert_eq!(made(freed), 0, "a slot given back is made null");
+        assert_eq!(stride(freed), 0, "a slot given back has no stride");
+        assert!(!listed(freed), "a slot given back holds no buffer view");
+        assert!(heap.buffer_changes().contains(&freed), "a slot given back is named for the pass");
+        assert_eq!(made(kept), kept_made);
+        assert_eq!(stride(kept), 4);
+        assert!(listed(kept));
+    }
+
     /// A placed raw unordered view is said with its own fields and its
     /// buffer's width (the line that names the view behind a window over a
     /// buffer the GPU owns, #368). The play run's null view: R32_TYPELESS,

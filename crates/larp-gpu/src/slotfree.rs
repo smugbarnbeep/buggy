@@ -161,6 +161,9 @@ static EARLY_SAID: AtomicU64 = AtomicU64::new(0);
 static WAITING: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
 /// Fast-path count of entries in [`WAITING`] to avoid locking when empty.
 static WAITING_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// The tests that use [`WAITING`], a process global, one at a time.
+#[cfg(test)]
+pub(crate) static WAITING_TESTS: Mutex<()> = Mutex::new(());
 
 /// Whether the `desc_view_pool_free` detour is installed and holding freed
 /// view slots back until in-flight GPU work finishes.
@@ -177,6 +180,46 @@ pub(crate) fn waits(slot: u64) -> bool {
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|w| w.contains(&slot))
 }
 
+/// The slot at `slot` waits here from now on ([`waits`]).
+pub(crate) fn begin_wait(slot: u64) {
+    if WAITING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(slot)
+    {
+        WAITING_COUNT.fetch_add(1, Release);
+    }
+}
+
+/// The slot at `slot` waits here no more ([`waits`]).
+fn end_wait(slot: u64) {
+    if WAITING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .is_some_and(|w| w.remove(&slot))
+    {
+        WAITING_COUNT.fetch_sub(1, Release);
+    }
+}
+
+/// Gives the slot at `slot` back, in this order: its wait ends, so a
+/// making of its host slot no longer keeps what the slot showed
+/// (`crate::descriptor::host::HostHeap` `make_from`, which asks
+/// [`waits`]); `returning` makes the host slot from its record, which
+/// names no view (null); `push` hands the slot to the title's pool, from
+/// where a view written there on another thread is made at once and must
+/// find no hold. (Before, the wait ended after `returning` in a build
+/// without diagnostics, so that making kept everything: the host
+/// descriptor, the stride, the slot's place among the buffer slots and the
+/// resource it kept stayed until the slot was written again.)
+pub(crate) fn give_back(slot: u64, returning: impl FnOnce(u64), push: impl FnOnce(u64)) {
+    end_wait(slot);
+    returning(slot);
+    push(slot);
+}
+
 /// The detour is placed: `push` is `desc_view_pool_free` as it was.
 pub fn placed(push: usize) {
     PUSH.store(push, Relaxed);
@@ -190,14 +233,7 @@ pub fn defer(slot: u64) {
     // Register in WAITING before clearing the record's tag word so a concurrent
     // HostHeap::make_from that sees tag == 0 always observes waits(slot) == true
     // and preserves the live host descriptor until in-flight GPU work finishes.
-    if WAITING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(Default::default)
-        .insert(slot)
-    {
-        WAITING_COUNT.fetch_add(1, Release);
-    }
+    begin_wait(slot);
     // A write of the record, counted as the layer's writes are
     // (`crate::descriptor::writing`).
     {
@@ -208,8 +244,6 @@ pub fn defer(slot: u64) {
         unsafe { (slot as *mut u32).write_unaligned(0) };
     }
     FRAME[DEFERRED].fetch_add(1, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
     let push = PUSH.load(Relaxed);
     let (ready, early, waited_frames) = {
         let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -273,31 +307,24 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         return;
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        for &slot in &ready {
-            w.remove(&slot);
-        }
-    }
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
     for slot in ready {
-        // Before the push: once the pool has the slot, a view written there
-        // on another thread is made at once and must find no hold.
-        crate::texevents::slot_returning(slot);
-        crate::descriptor::view_slot_returning(slot);
-        // The hold ends with the push (pull request 209): from here the pool may hand the slot out.
-        if WAITING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-            .is_some_and(|w| w.remove(&slot))
-        {
-            WAITING_COUNT.fetch_sub(1, Release);
-        }
-        push(slot);
+        // The hold ends (pull request 209), then the host slot is made null,
+        // then the pool has it: once it does, a view written there on
+        // another thread is made at once and must find no hold.
+        give_back(
+            slot,
+            |slot| {
+                crate::texevents::slot_returning(slot);
+                crate::descriptor::view_slot_returning(slot);
+            },
+            |slot| {
+                push(slot);
+            },
+        );
     }
 }
 
@@ -517,6 +544,39 @@ mod tests {
         assert_eq!(got.1, 5);
         assert_eq!(fast.stamped, LIMIT - 5);
         check_invariant(&fast, &reference);
+    }
+
+    /// A slot given back stops waiting before its host slot is made, so
+    /// that making finds no wait and makes it null, and is pushed after it.
+    /// The count of waiting slots is back where it was (a diagnostics build
+    /// took the slot off twice before, and the count never went down).
+    #[test]
+    fn a_slot_given_back_stops_waiting_before_it_is_made() {
+        let _serial = WAITING_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = 0x7e57_0000_1000u64;
+        let before = WAITING_COUNT.load(Relaxed);
+        begin_wait(slot);
+        begin_wait(slot);
+        assert!(waits(slot));
+        assert_eq!(WAITING_COUNT.load(Relaxed), before + 1, "a slot waits once");
+        let order = std::cell::RefCell::new(Vec::new());
+        give_back(
+            slot,
+            |s| {
+                assert!(!waits(s), "the making of a slot given back must find no wait");
+                order.borrow_mut().push("made");
+            },
+            |s| {
+                assert!(!waits(s));
+                order.borrow_mut().push("pushed");
+            },
+        );
+        assert_eq!(*order.borrow(), ["made", "pushed"]);
+        assert!(!waits(slot));
+        assert_eq!(WAITING_COUNT.load(Relaxed), before);
+        // A slot that waits no more is no wait to end.
+        end_wait(slot);
+        assert_eq!(WAITING_COUNT.load(Relaxed), before);
     }
 
     #[test]
