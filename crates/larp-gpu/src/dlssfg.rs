@@ -1091,6 +1091,34 @@ unsafe impl Sync for NgxFeature {}
 
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 
+/// `LARP_FG_FREE_FIRST` (a switch, `larp_core::switch::on`; off unless set):
+/// on another picture size, format or generated count our old pictures, and
+/// for other inputs (another upscaler mode, picture size or generator) the
+/// old feature, go before the new ones are made, once every list of ours
+/// that names them has run ([`Presenting::let_go_first`]). Without it the
+/// old ones are only retired while the new ones are made, so both sets (at
+/// 4K: our pictures, and FSR's context with its own textures) are on the
+/// card at once. From VGLALALA/vodka-rdna commit 00ca6b0 by VGLALALA,
+/// adapted from larp-nomesh-patch (its `prestream-pressure-fg-lifetime`
+/// branch).
+fn free_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_FG_FREE_FIRST");
+        if on {
+            tracing::info!(
+                "frame generation: old pictures and feature go before new ones are made (LARP_FG_FREE_FIRST)"
+            );
+        }
+        on
+    })
+}
+
+/// Of `retiring`, keeps what a list of ours that has not `finished` names.
+fn keep_unfinished(retiring: &mut Vec<(u64, Box<dyn std::any::Any + Send>)>, finished: u64) {
+    retiring.retain(|(value, _)| *value > finished);
+}
+
 /// Held by whoever puts a picture into the swap chain's current buffer and
 /// presents it, from the recording to the end of its Present: the pacer,
 /// which alone presents our pictures, and (for a moment) the title's present
@@ -1138,7 +1166,7 @@ impl Presenting {
     fn run(&mut self, host: &Host, kind: usize, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        keep_unfinished(&mut self.retiring, finished);
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
@@ -1211,6 +1239,18 @@ impl Presenting {
     /// Keeps `thing` until the list of ours run last has finished.
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
         self.retiring.push((self.sent, thing));
+    }
+
+    /// `old`, of ours and replaced, goes now ([`free_first`]): once every
+    /// list of ours has run, it and what was retired before it are let go,
+    /// before its replacement is made. Where the wait ran out (a removed
+    /// device never signals), it is kept as [`Self::retire`] keeps it.
+    fn let_go_first(&mut self, old: Box<dyn std::any::Any + Send>) {
+        self.wait();
+        self.retire(old);
+        // SAFETY: our fence.
+        let finished = unsafe { self.fence.GetCompletedValue() };
+        keep_unfinished(&mut self.retiring, finished);
     }
 
     /// Puts one of our pictures into the swap chain's buffer on a list of
@@ -1340,6 +1380,18 @@ impl Presenting {
             self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
         {
             return Some(p.clone());
+        }
+        // Another size, format or count: the old pictures go first (with only
+        // other planes over them they are retired below, as without it).
+        if free_first()
+            && let Some(old) = self.pictures.take_if(|p| p.made_for != key || p.generated.len() != count)
+        {
+            self.let_go_first(Box::new(old));
+            tracing::info!(
+                picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
+                generated = count,
+                "frame generation: the old pictures let go before new ones are made (LARP_FG_FREE_FIRST)"
+            );
         }
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -1878,9 +1930,20 @@ fn queue_shown(
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none();
+    // A feature made for other inputs goes before the new one is made
+    // ([`free_first`]). Under AMD's swap chain it is off it first, as below.
+    if free_first()
+        && let Some(old) = p.feature.take_if(|f| f.made_for != wanted)
+    {
+        if let Of::Fsr(context) = &old.of {
+            context.pause();
+        }
+        p.let_go_first(Box::new(old));
+    }
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+    // A feature made at this frame has no frame before it ([`free_first`]).
+    let reset = p.anew || inputs.reset || p.earlier.is_none() || (free_first() && feature.is_none());
     // AMD's swap chain is off the context that goes before the next one is configured onto it:
     // when the old one is let go it must not switch the new one off.
     if feature.is_none()
@@ -2358,4 +2421,51 @@ pub(crate) fn report(frames: f64) {
         FEATURES[fsr].load(Relaxed),
         COPIES_MADE.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What [`Presenting::let_go_first`] leaves: once our lists have run to
+    /// the value the old pictures were retired at, nothing of `retiring`
+    /// holds them, nor the frames' own retired references to them, so
+    /// dropping the last one lets them go before new ones are made. Where
+    /// the wait ran out they stay, as when retired.
+    #[test]
+    fn retired_things_go_once_their_lists_have_run() {
+        let old = Arc::new([0u8; 16]);
+        let mut retiring: Vec<(u64, Box<dyn std::any::Any + Send>)> = Vec::new();
+        // Two frames' lists named the old pictures, at 5 and 6; replaced at 7.
+        retiring.push((5, Box::new(old.clone())));
+        retiring.push((6, Box::new((old.clone(), 1u32))));
+        retiring.push((7, Box::new(old.clone())));
+        let later = Arc::new(());
+        retiring.push((9, Box::new(later.clone())));
+        let weak = Arc::downgrade(&old);
+        drop(old);
+
+        // The wait ran out at 6: the list at 7 still names them.
+        keep_unfinished(&mut retiring, 6);
+        assert_eq!(retiring.len(), 2);
+        assert!(weak.upgrade().is_some());
+
+        // Our lists ran to 7: gone, the list at 9 keeps its own.
+        keep_unfinished(&mut retiring, 7);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(retiring.len(), 1);
+        assert_eq!(Arc::strong_count(&later), 2);
+
+        keep_unfinished(&mut retiring, 9);
+        assert!(retiring.is_empty());
+        assert_eq!(Arc::strong_count(&later), 1);
+    }
+
+    /// The switch is off unless set: without it nothing above runs.
+    #[test]
+    fn free_first_is_off_unless_set() {
+        if std::env::var_os("LARP_FG_FREE_FIRST").is_none() {
+            assert!(!free_first());
+        }
+    }
 }
