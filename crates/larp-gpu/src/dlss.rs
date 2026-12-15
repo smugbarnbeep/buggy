@@ -818,8 +818,125 @@ struct Context {
     /// and output size, auto exposure): not tried again as long as the
     /// title asks the same.
     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    /// Whether the feature's history still follows the title's frames
+    /// ([`Gap`]); held while a dispatch is evaluated, so the evaluation and
+    /// its reset are decided together.
+    gap: Mutex<Gap>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
+}
+
+/// A DLSS dispatch of the context's that recorded nothing or failed: the
+/// feature's history is then of a frame before the one the title's next
+/// motion vectors start from, and a reset the title asked for in that frame
+/// was not passed. The next evaluation resets ([`Gap::reset`]); only one
+/// that succeeds closes the gap.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct Gap(bool);
+
+impl Gap {
+    /// The reset to evaluate with: the title's, or one owed for a gap.
+    fn reset(self, asked: bool) -> bool {
+        asked || self.0
+    }
+
+    /// Runs `evaluate` with the reset to pass ([`Gap::reset`]); a failed
+    /// evaluation leaves (or opens) a gap. Its result and the reset passed.
+    fn record(&mut self, asked: bool, evaluate: impl FnOnce(bool) -> u32) -> (u32, bool) {
+        let reset = self.reset(asked);
+        let result = evaluate(reset);
+        self.0 = !succeeded(result);
+        (result, reset)
+    }
+
+    /// A dispatch that recorded nothing.
+    fn missed(&mut self) {
+        self.0 = true;
+    }
+}
+
+impl Context {
+    fn missed(&self) {
+        self.gap.lock().unwrap_or_else(|e| e.into_inner()).missed();
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+
+    /// `NVSDK_NGX_Result_Success` and `NVSDK_NGX_Result_Fail`.
+    const OK: u32 = 1;
+    const FAIL: u32 = 0xBAD0_0000;
+
+    /// Dispatches in turn on one context: the title's reset and the
+    /// evaluation's result (None: it recorded nothing); the reset each
+    /// evaluated one was given.
+    fn run(gap: &mut Gap, frames: &[(bool, Option<u32>)]) -> Vec<Option<bool>> {
+        frames
+            .iter()
+            .map(|&(asked, result)| match result {
+                Some(code) => {
+                    let mut passed = None;
+                    let (result, reset) = gap.record(asked, |reset| {
+                        passed = Some(reset);
+                        code
+                    });
+                    assert_eq!((result, passed), (code, Some(reset)));
+                    Some(reset)
+                }
+                None => {
+                    gap.missed();
+                    None
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_evaluation_after_a_missed_or_failed_one_resets_until_one_succeeds() {
+        let mut gap = Gap::default();
+        let resets = run(
+            &mut gap,
+            &[
+                (false, Some(OK)),   // runs on: no reset
+                (true, None),        // the title's reset in a frame that recorded nothing
+                (false, Some(FAIL)), // owed, and failed: still owed
+                (false, Some(FAIL)),
+                (false, Some(OK)),   // owed and evaluated
+                (false, Some(OK)),   // runs on again
+                (false, Some(FAIL)), // a failure opens a gap
+                (false, Some(OK)),
+                (true, Some(OK)),    // the title's own reset still passes
+                (false, Some(OK)),
+            ],
+        );
+        assert_eq!(
+            resets,
+            [
+                Some(false),
+                None,
+                Some(true),
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(true),
+                Some(true),
+                Some(false),
+            ]
+        );
+        assert_eq!(gap, Gap::default());
+    }
+
+    #[test]
+    fn each_context_keeps_its_own_gap() {
+        let mut a = Gap::default();
+        let b = Gap::default();
+        a.missed();
+        assert!(a.reset(false));
+        assert!(!b.reset(false));
+    }
 }
 
 /// Since the start: features made and released, the detour's answers that
@@ -957,6 +1074,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
         feature: Mutex::new(None),
         refused: Mutex::new(None),
+        gap: Mutex::new(Gap::default()),
         fsr,
     };
     tracing::info!(
@@ -1339,6 +1457,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
+            ctx.missed();
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -1399,10 +1518,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 // a pipeline of NGX's: the title's next draw sets its own.
                 state.after_foreign(list);
             }
+            ctx.missed();
             return;
         };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
-        let result = {
+        let mut gap = ctx.gap.lock().unwrap_or_else(|e| e.into_inner());
+        let (result, reset) = gap.record(reset, |reset| {
             let _held = lock();
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
@@ -1422,7 +1543,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.
             unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) }
-        };
+        });
+        drop(gap);
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
@@ -1457,6 +1579,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
     });
     if !ran {
+        ctx.missed();
         SKIPPED.fetch_add(1, Relaxed);
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
