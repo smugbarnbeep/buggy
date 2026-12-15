@@ -1913,6 +1913,9 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
             log_removal_context();
             let stopped = std::mem::take(&mut *STOPPED_PIXEL_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()));
             crate::shader_cache::learn_from_removal(&stopped);
+            // In the text, so the crash report (crashes.log) says it as the log does.
+            let commands = std::mem::take(&mut *STOPPED_COMMANDS.lock().unwrap_or_else(|e| e.into_inner()));
+            text.push_str(&leave_out_hint(&commands).unwrap_or_default());
         }
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
@@ -16643,14 +16646,98 @@ fn is_breadcrumb_barrier(op: &D3D12_AUTO_BREADCRUMB_OP) -> bool {
     *op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER || *op == D3D12_AUTO_BREADCRUMB_OP_BARRIER
 }
 
-fn marker_pixel_hash(marker: &str) -> Option<u64> {
-    let at = marker.find("pixel ")?;
-    let hex = marker.get(at + 6..at + 22)?;
-    u64::from_str_radix(hex, 16).ok()
+/// The programs of a command, by stage and hash, as its marker names them.
+type Programs = Vec<(&'static str, u64)>;
+
+/// The programs a command's marker names (`HostList::note_program`, `HostList::note_op`): the
+/// first `[...]` of the marker, its pipeline's shaders as `pipeline::Shader` writes them, as
+/// `mesh [mesh 38ad582f523fd7cf, pixel b556dd95e5c4a2f1]`. An entry that is not a stage and
+/// a 16-digit hash is skipped; a marker without brackets names none.
+fn marker_programs(marker: &str) -> Programs {
+    const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
+    let Some(open) = marker.find('[') else { return Vec::new() };
+    let inside = &marker[open + 1..];
+    let Some(close) = inside.find(']') else { return Vec::new() };
+    inside[..close]
+        .split(',')
+        .filter_map(|entry| {
+            let (stage, hash) = entry.trim().split_once(' ')?;
+            let stage = STAGES.into_iter().find(|&s| s == stage)?;
+            if hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            Some((stage, u64::from_str_radix(hash, 16).ok()?))
+        })
+        .collect()
+}
+
+/// The hash of the program of `stage` among `programs`.
+fn program_of(programs: &[(&'static str, u64)], stage: &str) -> Option<u64> {
+    programs.iter().find_map(|&(s, h)| (s == stage).then_some(h))
+}
+
+/// What to leave out (options.ini `leave_out`, `LARP_LEAVE_OUT`) if a hang at the stopped
+/// commands comes back, for the crash report: their mesh, vertex and pixel programs, then a line
+/// to try first and, where it does not name them all, a line with all of them. The mesh program
+/// first: hangs at mesh draws on RX 7000 went on with the pixel program learned or left out
+/// alone (larp-amd #1156, #1224, #1336), and stopped with the mesh program left out (#1156, with
+/// the pixel program as well in #1290). For a vertex draw the pixel program first: a vertex
+/// program is no such case. A command without these programs (a dispatch) names nothing.
+fn leave_out_hint(commands: &[Programs]) -> Option<String> {
+    let mut named = Vec::new();
+    let mut first = Vec::new();
+    let mut all = Vec::new();
+    let mut mesh = false;
+    for programs in commands {
+        let of = |stage| program_of(programs, stage);
+        let ran: Vec<(&str, u64)> =
+            ["mesh", "vertex", "pixel"].into_iter().filter_map(|s| of(s).map(|h| (s, h))).collect();
+        let Some(try_first) = of("mesh").or(of("pixel")).or(of("vertex")) else { continue };
+        mesh |= of("mesh").is_some();
+        let text = ran.iter().map(|(s, h)| format!("{s} {h:016x}")).collect::<Vec<_>>().join(" with ");
+        if !named.contains(&text) {
+            named.push(text);
+        }
+        if !first.contains(&try_first) {
+            first.push(try_first);
+        }
+        for &(_, h) in &ran {
+            if !all.contains(&h) {
+                all.push(h);
+            }
+        }
+    }
+    if first.is_empty() {
+        return None;
+    }
+    all.retain(|h| !first.contains(h));
+    all.splice(0..0, first.iter().copied());
+    let list = |hashes: &[u64]| hashes.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",");
+    let (first, all) = (list(&first), list(&all));
+    // The lists stand apart from any punctuation: the user copies them, and a hash with a mark
+    // on it is no hash to `LARP_LEAVE_OUT`.
+    let mut text = format!(
+        "; leave_out: the stopped command{} ran {}. If it hangs there again, set leave_out = {first} in options.ini \
+         (with any hashes it names already, comma-separated; LARP_LEAVE_OUT takes the same list; the draws of \
+         pipelines with those programs are skipped)",
+        if named.len() == 1 { "" } else { "s" },
+        named.join("; "),
+    );
+    if all != first {
+        text.push_str(&format!("; if it still hangs there, leave_out = {all} instead"));
+    }
+    if mesh {
+        text.push_str(
+            ". The mesh program first: at mesh draws on RX 7000 cards, the pixel program learned or left out alone \
+             did not stop such hangs",
+        );
+    }
+    Some(text)
 }
 
 /// Pure core of [`in_flight`]: formats the in-flight command window around `done`
-/// and returns the unique pixel program hashes to record for `shader_cache::learn_from_removal`.
+/// and returns the unique pixel program hashes to record for `shader_cache::learn_from_removal`,
+/// and the programs of the same commands by stage for the crash report's [`leave_out_hint`].
 ///
 /// Both legacy (`RESOURCEBARRIER`, op 15) and Enhanced (`BARRIER`, op 45) barriers delimit the
 /// window. When DRED stops directly on a barrier, `before`/`after` span the full consecutive
@@ -16662,7 +16749,7 @@ fn in_flight_report(
     history: &[D3D12_AUTO_BREADCRUMB_OP],
     markers: &[(u32, String)],
     done: usize,
-) -> (String, Vec<u64>) {
+) -> (String, Vec<u64>, Vec<Programs>) {
     let done = done.min(history.len());
     let stopped_on_barrier = history.get(done).is_some_and(is_breadcrumb_barrier);
     let before = if stopped_on_barrier {
@@ -16690,6 +16777,7 @@ fn in_flight_report(
         .map_or(history.len(), |b| (after + b).max(done.saturating_add(1).min(history.len())));
     let mut text = format!(", commands {from}..{to} between its barriers:");
     let mut pixels = Vec::new();
+    let mut commands = Vec::new();
     let mut shown = 0;
     // From just before the command (or consecutive barrier run) the GPU had not finished:
     // the first twelve after the barrier named draws long done when a list of 79 mesh draws
@@ -16712,14 +16800,19 @@ fn in_flight_report(
         // The pixel program of the command the list stopped at, for the learned list
         // (`shader_cache::learn_from_removal`). When DRED stops on a markerless barrier,
         // collect the unique pixel programs in the shown window around that barrier instead.
-        if (i == done || stopped_on_barrier)
-            && let Some(h) = marker_pixel_hash(marker)
-            && !pixels.contains(&h)
-        {
-            pixels.push(h);
+        if i == done || stopped_on_barrier {
+            let programs = marker_programs(marker);
+            if let Some(h) = program_of(&programs, "pixel")
+                && !pixels.contains(&h)
+            {
+                pixels.push(h);
+            }
+            if !programs.is_empty() && !commands.contains(&programs) {
+                commands.push(programs);
+            }
         }
     }
-    (text, pixels)
+    (text, pixels, commands)
 }
 
 /// The commands that may have been running where a list stopped at
@@ -16728,9 +16821,12 @@ fn in_flight_report(
 /// before them say (`HostList::note_op`, `HostList::note_program`: with
 /// device-removed data on).
 fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], done: usize) -> String {
-    let (text, pixels) = in_flight_report(history, markers, done);
+    let (text, pixels, commands) = in_flight_report(history, markers, done);
     if !pixels.is_empty() {
         STOPPED_PIXEL_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).extend(pixels);
+    }
+    if !commands.is_empty() {
+        STOPPED_COMMANDS.lock().unwrap_or_else(|e| e.into_inner()).extend(commands);
     }
     text
 }
@@ -16738,6 +16834,9 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
 /// The pixel programs of the commands lists stopped at, gathered by [`in_flight`] while a
 /// device removal is reported.
 static STOPPED_PIXEL_PROGRAMS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// The programs of the same commands by stage, for the crash report's [`leave_out_hint`].
+static STOPPED_COMMANDS: std::sync::Mutex<Vec<Programs>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 mod in_flight_tests {
@@ -16767,7 +16866,7 @@ mod in_flight_tests {
             (10, "draw [vertex 1111111111111111, pixel cccccccccccccccc]".to_owned()),
         ];
 
-        let (text, pixels) = in_flight_report(&history, &markers, 6);
+        let (text, pixels, _) = in_flight_report(&history, &markers, 6);
         assert!(text.starts_with(", commands 3..9 between its barriers:"), "{text}");
         assert!(!text.contains("aaaaaaaaaaaaaaaa"), "leaked before op 45: {text}");
         assert!(text.contains("bbbbbbbbbbbbbbbb"), "missing sibling draw: {text}");
@@ -16804,7 +16903,7 @@ mod in_flight_tests {
             (12, "draw [vertex 1111111111111111, pixel deadbeefdeadbeef]".to_owned()),
         ];
 
-        let (text, pixels) = in_flight_report(&history, &markers, 4);
+        let (text, pixels, commands) = in_flight_report(&history, &markers, 4);
         assert!(text.starts_with(", commands 0..11 between its barriers:"), "{text}");
         assert!(text.contains("command 1 (op 3): draw [vertex 8157a974717876a9, pixel 3ded230430ee2590]"), "{text}");
         assert!(text.contains("command 4 (op 45): no marker"), "{text}");
@@ -16814,6 +16913,16 @@ mod in_flight_tests {
         assert_eq!(
             pixels,
             vec![0x3ded_2304_30ee_2590, 0x5b22_4bc1_91a4_9362, 0x35df_f737_5942_8365]
+        );
+        // The same commands with all their programs, the repeated one once.
+        assert_eq!(
+            commands,
+            vec![
+                vec![("vertex", 0x8157_a974_7178_76a9), ("pixel", 0x3ded_2304_30ee_2590)],
+                vec![("compute", 0x5c62_24a6_bc3a_4066)],
+                vec![("vertex", 0xed73_4c95_3c0e_ac78), ("pixel", 0x5b22_4bc1_91a4_9362)],
+                vec![("mesh", 0x4cc6_4e0e_379e_2541), ("pixel", 0x35df_f737_5942_8365)],
+            ]
         );
     }
 
@@ -16827,7 +16936,7 @@ mod in_flight_tests {
             D3D12_AUTO_BREADCRUMB_OP_BARRIER,         // 4
         ];
         let markers = vec![(2, "mesh [mesh 06a8af4c912176a2, pixel d36148c34da53e8c]".to_owned())];
-        let (text, pixels) = in_flight_report(&consecutive, &markers, 0);
+        let (text, pixels, _) = in_flight_report(&consecutive, &markers, 0);
         assert!(text.starts_with(", commands 0..4 between its barriers:"), "{text}");
         assert!(text.contains("d36148c34da53e8c"), "{text}");
         assert_eq!(pixels, vec![0xd361_48c3_4da5_3e8c]);
@@ -16838,7 +16947,7 @@ mod in_flight_tests {
             D3D12_AUTO_BREADCRUMB_OP_BARRIER,
         ];
         let trailing_markers = vec![(0, "draw [vertex 1111111111111111, pixel 3ded230430ee2590]".to_owned())];
-        let (text, pixels) = in_flight_report(&trailing, &trailing_markers, 2);
+        let (text, pixels, _) = in_flight_report(&trailing, &trailing_markers, 2);
         assert!(text.starts_with(", commands 0..3 between its barriers:"), "{text}");
         assert!(text.contains("3ded230430ee2590"), "{text}");
         assert_eq!(pixels, vec![0x3ded_2304_30ee_2590]);
@@ -16855,7 +16964,7 @@ mod in_flight_tests {
         let markers = vec![(0, "draw [vertex 1111111111111111, pixel 3ded230430ee2590]".to_owned())];
 
         for done in [2, 3] {
-            let (text, pixels) = in_flight_report(&history, &markers, done);
+            let (text, pixels, _) = in_flight_report(&history, &markers, done);
             assert!(text.starts_with(", commands 0..4 between its barriers:"), "done={done}: {text}");
             assert!(text.contains("command 1 (op 3): draw [vertex 1111111111111111, pixel 3ded230430ee2590]"), "done={done}: {text}");
             assert_eq!(pixels, vec![0x3ded_2304_30ee_2590], "done={done}");
@@ -16879,7 +16988,7 @@ mod in_flight_tests {
 
         // Stop on the final barrier of the 14-barrier run: neither before.saturating_sub(4) nor
         // the 12-command display cap should hide the preceding draw, done itself, or the following draw.
-        let (text, pixels) = in_flight_report(&history, &markers, 15);
+        let (text, pixels, _) = in_flight_report(&history, &markers, 15);
         assert!(text.starts_with(", commands 0..18 between its barriers:"), "{text}");
         assert!(text.contains("command 1 (op 3): draw [vertex 1111111111111111, pixel 3ded230430ee2590]"), "{text}");
         assert!(text.contains("command 15 (op 45): no marker"), "{text}");
@@ -16887,10 +16996,151 @@ mod in_flight_tests {
         assert_eq!(pixels, vec![0x3ded_2304_30ee_2590, 0xd361_48c3_4da5_3e8c]);
 
         // Stopping on a draw immediately after a barrier must not walk backward across the barrier.
-        let (after_text, after_pixels) = in_flight_report(&history, &markers, 17);
+        let (after_text, after_pixels, _) = in_flight_report(&history, &markers, 17);
         assert!(after_text.starts_with(", commands 16..18 between its barriers:"), "{after_text}");
         assert!(!after_text.contains("3ded230430ee2590"), "leaked across barrier: {after_text}");
         assert_eq!(after_pixels, vec![0xd361_48c3_4da5_3e8c]);
+    }
+
+    #[test]
+    fn a_marker_names_its_programs_by_stage() {
+        let (mesh, pixel): (u64, u64) = (0x38ad_582f_523f_d7cf, 0xb556_dd95_e5c4_a2f1);
+        assert_eq!(
+            marker_programs("mesh [mesh 38ad582f523fd7cf, pixel b556dd95e5c4a2f1]"),
+            [("mesh", mesh), ("pixel", pixel)]
+        );
+        assert_eq!(
+            marker_programs("indexed [vertex ed734c953c0eac78, pixel 5b224bc191a49362]"),
+            [("vertex", 0xed73_4c95_3c0e_ac78), ("pixel", 0x5b22_4bc1_91a4_9362)]
+        );
+        assert_eq!(marker_programs("dispatch [compute 5c6224a6bc3a4066]"), [("compute", 0x5c62_24a6_bc3a_4066)]);
+        assert_eq!(
+            marker_programs("mesh [amplification aaaaaaaaaaaaaaaa, mesh 38ad582f523fd7cf, pixel B556DD95E5C4A2F1]"),
+            [("amplification", 0xaaaa_aaaa_aaaa_aaaa), ("mesh", mesh), ("pixel", pixel)]
+        );
+        // With diagnostics the note goes on after the pipeline, brackets and hashes too: only the
+        // first brackets are its programs.
+        assert_eq!(
+            marker_programs(
+                "mesh 64 [mesh 38ad582f523fd7cf, pixel b556dd95e5c4a2f1] targets [\"0x2a 1920x1080 f28\"] \
+                 state [cull back] | 38ad582f523fd7cf: u0=0x1 [heap 3: vertex 1111111111111111]"
+            ),
+            [("mesh", mesh), ("pixel", pixel)]
+        );
+        // No mesh program: the pixel one alone. A depth-only draw: the vertex one alone.
+        assert_eq!(marker_programs("mesh [pixel b556dd95e5c4a2f1]"), [("pixel", pixel)]);
+        assert_eq!(marker_programs("draw [vertex ed734c953c0eac78]"), [("vertex", 0xed73_4c95_3c0e_ac78)]);
+        assert_eq!(program_of(&marker_programs("mesh [pixel b556dd95e5c4a2f1]"), "mesh"), None);
+    }
+
+    #[test]
+    fn a_marker_without_programs_or_with_garbage_names_none() {
+        for marker in [
+            "no marker",
+            "mesh",
+            "mesh 64",
+            "",
+            "[]",
+            "mesh [mesh 38ad582f523fd7cf",
+            "mesh ]mesh 38ad582f523fd7cf[",
+            "mesh [mesh 38ad582f, pixel b556dd95e5c4a2f10]",
+            "mesh [mesh zzzzzzzzzzzzzzzz, pixel +556dd95e5c4a2f1]",
+            "mesh [shader 38ad582f523fd7cf, pixel]",
+            "mesh [mesh38ad582f523fd7cf]",
+            "mesh [mesh 38ad582f523fd7cé, pixel ü]",
+        ] {
+            assert!(marker_programs(marker).is_empty(), "{marker:?}");
+        }
+        // A good entry beside bad ones is kept; text before the brackets is not read.
+        assert_eq!(
+            marker_programs("ü pixel 0000000000000001 [mesh 38ad582f, pixel b556dd95e5c4a2f1]"),
+            [("pixel", 0xb556_dd95_e5c4_a2f1)]
+        );
+    }
+
+    /// The `leave_out = ...` lists of a hint, as a user copies them: up to the next space.
+    fn leave_out_lists(hint: &str) -> Vec<Vec<String>> {
+        hint.split("leave_out = ")
+            .skip(1)
+            .map(|rest| rest.split(' ').next().unwrap_or("").split(',').map(str::to_owned).collect())
+            .collect()
+    }
+
+    #[test]
+    fn the_hint_names_the_mesh_program_to_leave_out_first_then_both() {
+        let stopped = marker_programs("mesh [mesh 38ad582f523fd7cf, pixel b556dd95e5c4a2f1]");
+        let hint = leave_out_hint(&[stopped]).expect("a hint");
+        assert!(hint.starts_with("; leave_out: the stopped command ran mesh 38ad582f523fd7cf with pixel b556dd95e5c4a2f1."), "{hint}");
+        assert_eq!(
+            leave_out_lists(&hint),
+            [vec!["38ad582f523fd7cf"], vec!["38ad582f523fd7cf", "b556dd95e5c4a2f1"]],
+            "{hint}"
+        );
+        assert!(hint.contains("set leave_out = 38ad582f523fd7cf in options.ini"), "{hint}");
+        assert!(hint.contains("The mesh program first"), "{hint}");
+
+        // A mesh draw without a pixel program: one line.
+        let hint = leave_out_hint(&[marker_programs("mesh [mesh 38ad582f523fd7cf]")]).expect("a hint");
+        assert_eq!(leave_out_lists(&hint), [vec!["38ad582f523fd7cf"]], "{hint}");
+        assert!(!hint.contains("still hangs"), "{hint}");
+    }
+
+    #[test]
+    fn the_hint_for_a_vertex_draw_names_the_pixel_program_first() {
+        let hint = leave_out_hint(&[marker_programs("indexed [vertex ed734c953c0eac78, pixel 5b224bc191a49362]")])
+            .expect("a hint");
+        assert!(hint.contains("ran vertex ed734c953c0eac78 with pixel 5b224bc191a49362."), "{hint}");
+        assert_eq!(
+            leave_out_lists(&hint),
+            [vec!["5b224bc191a49362"], vec!["5b224bc191a49362", "ed734c953c0eac78"]],
+            "{hint}"
+        );
+        assert!(!hint.contains("The mesh program first"), "{hint}");
+    }
+
+    #[test]
+    fn the_hint_for_several_stopped_commands_names_each_once_and_none_for_dispatches() {
+        let commands = [
+            marker_programs("draw [vertex 8157a974717876a9, pixel 3ded230430ee2590]"),
+            marker_programs("dispatch [compute 5c6224a6bc3a4066]"),
+            marker_programs("mesh [mesh 4cc64e0e379e2541, pixel 35dff73759428365]"),
+            // A second list stopped at the same draw.
+            marker_programs("mesh [mesh 4cc64e0e379e2541, pixel 35dff73759428365]"),
+        ];
+        let hint = leave_out_hint(&commands).expect("a hint");
+        assert!(
+            hint.contains(
+                "the stopped commands ran vertex 8157a974717876a9 with pixel 3ded230430ee2590; \
+                 mesh 4cc64e0e379e2541 with pixel 35dff73759428365."
+            ),
+            "{hint}"
+        );
+        assert!(!hint.contains("5c6224a6bc3a4066"), "{hint}");
+        assert_eq!(
+            leave_out_lists(&hint),
+            [
+                vec!["3ded230430ee2590", "4cc64e0e379e2541"],
+                vec!["3ded230430ee2590", "4cc64e0e379e2541", "8157a974717876a9", "35dff73759428365"],
+            ],
+            "{hint}"
+        );
+
+        assert_eq!(leave_out_hint(&[]), None);
+        assert_eq!(leave_out_hint(&[marker_programs("dispatch [compute 5c6224a6bc3a4066]")]), None);
+    }
+
+    #[test]
+    fn every_list_in_a_hint_is_one_leave_out_takes_whole() {
+        let hint = leave_out_hint(&[
+            marker_programs("mesh [mesh 38ad582f523fd7cf, pixel b556dd95e5c4a2f1]"),
+            marker_programs("indexed [vertex ed734c953c0eac78, pixel 5b224bc191a49362]"),
+        ])
+        .expect("a hint");
+        let lists = leave_out_lists(&hint);
+        assert_eq!(lists.len(), 2, "{hint}");
+        for hash in lists.iter().flatten() {
+            assert!(hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()), "{hash:?} in {hint}");
+        }
     }
 }
 
