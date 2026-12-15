@@ -159,6 +159,28 @@ pub(crate) fn fed_gpu_upload() -> bool {
     env_bool(&ON, "LARP_FED_GPU_UPLOAD", "the fed graphics heap written by the CPU in the card's memory")
 }
 
+/// A decoded movie's planes go over the bus on the copy queue, into a buffer
+/// in the card's memory the graphics queue then copies from
+/// (`LARP_VIDEO_COPY_QUEUE=0` turns it off; `crate::texevents`,
+/// `PlaneUpload`). Off: the graphics queue reads them from the PC's memory.
+#[inline]
+pub(crate) fn video_copy_queue() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_VIDEO_COPY_QUEUE", "movie planes sent to the card on the copy queue")
+}
+
+/// With `LARP_VIDEO_SMALL_PLANES=1` a movie's colour planes take the way of
+/// [`video_copy_queue`] too, not only planes of 1 MiB or more. Off by default.
+#[inline]
+pub(crate) fn video_small_planes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_VIDEO_SMALL_PLANES").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"));
+        tracing::info!(on, "perf: movies' small planes sent on the copy queue too (LARP_VIDEO_SMALL_PLANES)");
+        on
+    })
+}
+
 /// Streamed geometry's pieces are committed whole rather than mapped tile by
 /// tile (`LARP_GEOMETRY_WHOLE=0` turns it off). Only where the card has
 /// [`GEOMETRY_WHOLE_VRAM`] or more: the buffers are 256 MiB each and a drive

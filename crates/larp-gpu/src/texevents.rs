@@ -3350,9 +3350,104 @@ pub(crate) struct ObjectUpload {
     /// in it.
     pub(crate) buffer: ID3D12Resource,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    /// Where it is a movie's plane: the buffer in the card's memory the copy
+    /// queue takes it to first, and where in `buffer` its bytes start.
+    /// `copies` are then footprints in that buffer, not in `buffer`.
+    pub(crate) plane: Option<(PlaneUpload, u64)>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for ObjectUpload {}
+
+/// A buffer in the card's memory a movie's plane goes through on its way to
+/// its texture (`LARP_VIDEO_COPY_QUEUE`). Given back to [`PLANES`] when it is
+/// dropped, for the next plane of its size: `Host::object_send` holds it
+/// until the submission that copies from it has finished.
+pub(crate) struct PlaneUpload {
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) size: u64,
+}
+// SAFETY: a D3D12 resource (free-threaded).
+unsafe impl Send for PlaneUpload {}
+
+/// A plane's buffer nothing holds, and when it was given back.
+struct KeptPlane(PlaneUpload, std::time::Instant);
+
+/// The planes' buffers nothing holds.
+static PLANES: Mutex<Vec<KeptPlane>> = Mutex::new(Vec::new());
+/// How many [`PLANES`] holds, read without its lock.
+static PLANES_KEPT: AtomicU64 = AtomicU64::new(0);
+/// A plane smaller than this is cut from the arenas as any upload.
+const PLANE_LEAST: u64 = 1 << 20;
+/// [`PLANE_LEAST`] with `LARP_VIDEO_SMALL_PLANES`: the colour planes too.
+const SMALL_PLANE_LEAST: u64 = 64 << 10;
+/// The most bytes [`PLANES`] keeps: five frames of a 3840x2176 movie.
+const PLANES_MOST: u64 = 64 << 20;
+/// How long a plane's buffer is kept after its last use.
+const PLANE_KEEP: std::time::Duration = std::time::Duration::from_secs(10);
+
+impl PlaneUpload {
+    /// A buffer of `size` bytes: a kept one, or a new one. `None` where the
+    /// host has no such memory or none is left.
+    fn take(size: u64) -> Option<PlaneUpload> {
+        {
+            let mut kept = lock(&PLANES);
+            if let Some(i) = kept.iter().position(|k| k.0.size == size) {
+                let KeptPlane(plane, _) = kept.swap_remove(i);
+                PLANES_KEPT.store(kept.len() as u64, Relaxed);
+                return Some(plane);
+            }
+        }
+        let host = crate::host::host()?;
+        let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+        crate::host::name(&buffer, || "a movie plane on its way to its texture".into());
+        Some(PlaneUpload { buffer, size })
+    }
+}
+
+impl Drop for PlaneUpload {
+    fn drop(&mut self) {
+        let plane = PlaneUpload { buffer: self.buffer.clone(), size: self.size };
+        let over = {
+            let mut kept = lock(&PLANES);
+            if kept.iter().map(|k| k.0.size).sum::<u64>() + plane.size <= PLANES_MOST {
+                kept.push(KeptPlane(plane, std::time::Instant::now()));
+                PLANES_KEPT.store(kept.len() as u64, Relaxed);
+                None
+            } else {
+                Some(plane)
+            }
+        };
+        if let Some(plane) = over {
+            plane.release();
+        }
+    }
+}
+
+impl PlaneUpload {
+    /// Lets the buffer go rather than keep it.
+    fn release(self) {
+        let plane = std::mem::ManuallyDrop::new(self);
+        // SAFETY: read once; `plane` is never dropped or used again.
+        drop(unsafe { std::ptr::read(&raw const plane.buffer) });
+    }
+}
+
+/// Lets go of the planes' buffers unused for [`PLANE_KEEP`] (the movie has
+/// ended). Called at each take of the waiting uploads.
+fn trim_planes() {
+    if PLANES_KEPT.load(Relaxed) == 0 {
+        return;
+    }
+    let old: Vec<KeptPlane> = {
+        let mut kept = lock(&PLANES);
+        let old = kept.extract_if(.., |k| k.1.elapsed() >= PLANE_KEEP).collect();
+        PLANES_KEPT.store(kept.len() as u64, Relaxed);
+        old
+    };
+    for KeptPlane(plane, _) in old {
+        plane.release();
+    }
+}
 
 /// What last filled the host copies of the textures at an address.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3925,6 +4020,11 @@ fn feed_made(
         for (resource, kind, host, layout, f, _) in jobs {
             // A host copy fed already that misses an event keeps the last
             // one's contents: counted apart.
+            let plane = (matches!(fill, Fill::Video { .. })
+                && f.total >= if crate::perf_flags::video_small_planes() { SMALL_PLANE_LEAST } else { PLANE_LEAST }
+                && crate::perf_flags::video_copy_queue())
+            .then(|| PlaneUpload::take(f.total))
+            .flatten();
             let Some((buffer, offset, data)) = upload_then(f.total, |_| true, |_, cut| cut) else {
                 add(if host.fed() { EVENT_LOST } else { counts.left + kind }, 1);
                 continue;
@@ -3942,15 +4042,16 @@ fn feed_made(
                 .zip(&f.subresources)
                 .map(|(p, &sub)| {
                     let mut footprint = p.footprint;
-                    footprint.Offset += offset;
+                    footprint.Offset += if plane.is_some() { 0 } else { offset };
                     (sub, footprint)
                 })
                 .collect();
+            let plane = plane.map(|p| (p, offset));
             add(counts.textures + kind, 1);
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            lock(&OBJECT_UPLOADS).push(ObjectUpload { host: host.clone(), buffer, copies });
+            lock(&OBJECT_UPLOADS).push(ObjectUpload { host: host.clone(), buffer, copies, plane });
             fed.push((resource, host));
         }
     });
@@ -4189,6 +4290,7 @@ static OBJECT_UPLOADS: Mutex<Vec<ObjectUpload>> = Mutex::new(Vec::new());
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
+    trim_planes();
     std::mem::take(&mut *lock(&OBJECT_UPLOADS))
 }
 

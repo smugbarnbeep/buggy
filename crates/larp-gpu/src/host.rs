@@ -375,10 +375,12 @@ pub(crate) enum CopyClass {
     Taken = 2,
     /// Pieces' bytes (`crate::pieces`, [`Host::pieces_send`]).
     Pieces = 3,
+    /// A movie's planes (`crate::texevents`, [`Host::object_send`]).
+    Video = 4,
 }
 
 /// How many [`CopyClass`]es there are.
-const COPY_CLASSES: usize = 4;
+const COPY_CLASSES: usize = 5;
 
 /// A copy the copy queue makes ([`Host::copy_send`]): `len` bytes from
 /// `offset` of upload buffer `from` to offset `at` of buffer `to` in the
@@ -503,11 +505,11 @@ pub(crate) fn copy_line(frames: f64) {
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
-    let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
+    let [h, o, t, w, v] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces, CopyClass::Video].map(class);
     if crate::cardzones::times() {
         tracing::info!(
             "the copy queue per frame (LARP_CARD_TIMES): copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
-             ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
+             ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}), of movies {:.1} ({:.2}); {:.1} lists, {:.1} fence \
              signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
             h.0,
             h.1,
@@ -517,6 +519,8 @@ pub(crate) fn copy_line(frames: f64) {
             t.1,
             w.0,
             w.1,
+            v.0,
+            v.1,
             n(c[COPY_LIST_COUNT]),
             n(c[COPY_SIGNAL_COUNT]),
             n(waits[0]),
@@ -525,7 +529,7 @@ pub(crate) fn copy_line(frames: f64) {
     } else {
         tracing::debug!(
             "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
-             ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
+             ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}), of movies {:.1} ({:.2}); {:.1} lists, {:.1} fence \
              signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
             h.0,
             h.1,
@@ -535,6 +539,8 @@ pub(crate) fn copy_line(frames: f64) {
             t.1,
             w.0,
             w.1,
+            v.0,
+            v.1,
             n(c[COPY_LIST_COUNT]),
             n(c[COPY_SIGNAL_COUNT]),
             n(waits[0]),
@@ -8677,6 +8683,19 @@ impl Host {
         }
         let ahead = coalesce.is_none();
         self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
+        // A movie's planes cross the bus on the copy queue, into buffers nothing else
+        // uses, while the graphics queue is still at earlier work; it goes behind them
+        // and copies within the card's memory.
+        let planes: Vec<CopyUp<&ID3D12Resource>> = uploads
+            .iter()
+            .filter_map(|u| u.plane.as_ref().map(|(p, from)| (u, p, *from)))
+            .map(|(u, p, offset)| CopyUp { class: CopyClass::Video, to: &p.buffer, from: &u.buffer, offset, at: 0, len: p.size })
+            .collect();
+        if !planes.is_empty() {
+            self.copy_send(number, &planes);
+            self.behind_copies(crate::queues::GRAPHICS);
+        }
+        drop(planes);
         // Each texture is taken once to the copy layout and once out of it.
         let mut seen = std::collections::BTreeSet::new();
         let mut to_copy = Vec::new();
@@ -8707,7 +8726,7 @@ impl Host {
                             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
                         };
                         let from = D3D12_TEXTURE_COPY_LOCATION {
-                            pResource: std::mem::transmute_copy(&u.buffer),
+                            pResource: std::mem::transmute_copy(u.plane.as_ref().map_or(&u.buffer, |(p, _)| &p.buffer)),
                             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
                         };
@@ -8761,6 +8780,9 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
         for u in uploads {
+            if let Some((plane, _)) = u.plane {
+                retire(plane);
+            }
             retire(u.buffer);
             retire(u.host);
         }
