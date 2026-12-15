@@ -91,16 +91,33 @@ pub(crate) fn async_compute() -> bool {
         // Default ON in VODKA (benchmarked +14.2% city 1% lows, faster load); opt out via `LARP_ASYNC_COMPUTE=0`/`off`.
         // On every card: amd-4.7.1 and 4.7.2 left it off on RX 6000 cards as a precaution, and there the
         // shadows came out dark without it and right with it asked for (larp-amd issue 1117).
-        let on = !one()
-            && match std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref().map(str::trim) {
-                Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => false,
-                _ => true,
-            };
+        let (on, why) = async_compute_choice(
+            one(),
+            std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref(),
+        );
+        // One line in every case, so that a log without it means this was not reached,
+        // and a log with it says whether the compute queues run on their own queue and why.
         if on {
-            tracing::info!("host queues: true async compute queue enabled (LARP_ASYNC_COMPUTE=1)");
+            tracing::info!("host queues: true async compute queue enabled ({why})");
+        } else {
+            tracing::info!("host queues: async compute queue disabled ({why}); the title's compute queues run on a direct queue");
         }
         on
     })
+}
+
+/// Whether the title's compute queues get a true compute queue, and the reason, for the
+/// log line of [`async_compute`]. `one_queue` is `LARP_ONE_QUEUE=1`, `env` the value of
+/// `LARP_ASYNC_COMPUTE` if it is set. One queue wins over everything else.
+fn async_compute_choice(one_queue: bool, env: Option<&str>) -> (bool, &'static str) {
+    if one_queue {
+        return (false, "LARP_ONE_QUEUE=1");
+    }
+    match env.map(str::trim) {
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO") => (false, "LARP_ASYNC_COMPUTE=0"),
+        Some("1") => (true, "LARP_ASYNC_COMPUTE=1"),
+        _ => (true, "default; LARP_ASYNC_COMPUTE=0 turns it off"),
+    }
 }
 
 /// The D3D12 command queue type for host queue [`COMPUTE`].
@@ -489,4 +506,37 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
+}
+
+#[cfg(test)]
+mod async_compute_choice_tests {
+    use super::async_compute_choice;
+
+    #[test]
+    fn on_by_default() {
+        assert_eq!(async_compute_choice(false, None), (true, "default; LARP_ASYNC_COMPUTE=0 turns it off"));
+        // A value that is not an "off" word leaves it on, as before.
+        assert_eq!(async_compute_choice(false, Some("2")).0, true);
+        assert_eq!(async_compute_choice(false, Some("")).0, true);
+    }
+
+    #[test]
+    fn asked_for_on() {
+        assert_eq!(async_compute_choice(false, Some("1")), (true, "LARP_ASYNC_COMPUTE=1"));
+        assert_eq!(async_compute_choice(false, Some(" 1 ")), (true, "LARP_ASYNC_COMPUTE=1"));
+    }
+
+    #[test]
+    fn off_by_the_switch() {
+        for v in ["0", "off", "false", "no", "OFF", "FALSE", "NO", " 0 "] {
+            assert_eq!(async_compute_choice(false, Some(v)), (false, "LARP_ASYNC_COMPUTE=0"), "{v}");
+        }
+    }
+
+    #[test]
+    fn one_queue_wins() {
+        assert_eq!(async_compute_choice(true, None), (false, "LARP_ONE_QUEUE=1"));
+        assert_eq!(async_compute_choice(true, Some("1")), (false, "LARP_ONE_QUEUE=1"));
+        assert_eq!(async_compute_choice(true, Some("0")), (false, "LARP_ONE_QUEUE=1"));
+    }
 }
