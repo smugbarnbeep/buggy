@@ -350,6 +350,36 @@ pub fn apply(base: usize, series_s: bool, (w, h): (u32, u32)) {
         );
     }
 
+    if f64::from(w) / f64::from(h) > 16.0 / 9.0 {
+        // Only play is wide: the loading screens' art is fitted, cutscenes keep their shape.
+        let fill = std::env::var("LARP_LOADING_ART").is_ok_and(|v| v.trim().eq_ignore_ascii_case("fill"));
+        // SAFETY: as [`apply_site`]; each list's later patches send the title into its first, so that one goes in
+        // first and nothing does if it does not.
+        let patched = |patches: &[(usize, Vec<u8>, Vec<u8>)]| {
+            patches.iter().take_while(|(at, old, new)| unsafe { larp_loader::patch(base + at, old, new) }.is_ok()).count()
+        };
+        if !fill {
+            let patches = larp_ultrawide::loading_art();
+            let done = patched(&patches);
+            if done == patches.len() {
+                tracing::info!("ultrawide: loading screen art fitted at 16:9 (LARP_LOADING_ART=fill: zoomed to fill)");
+            } else {
+                tracing::warn!(done, of = patches.len(), "ultrawide: loading screen art not fitted, the title's code is not as expected");
+            }
+        }
+        let stretch = std::env::var("LARP_FIT_DIALOGS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
+        if !stretch {
+            let patches = larp_ultrawide::fit_dialogs();
+            let done = patched(&patches);
+            if done == patches.len() {
+                tracing::info!("ultrawide: full-screen dialogs keep their shape (LARP_FIT_DIALOGS=0: stretched)");
+            } else {
+                tracing::warn!(done, of = patches.len(), "ultrawide: full-screen dialogs stay stretched, the title's code is not as expected");
+            }
+        }
+        larp_gpu::sidebars::wide_output();
+    }
+
     println!("ultrawide      Hor+ {w}x{h} patches applied ({ok}/{total} sites)");
 }
 

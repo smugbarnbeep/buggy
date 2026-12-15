@@ -1852,6 +1852,27 @@ extern "system" fn clear_rtv(
     }
 }
 
+/// A clear of the layer's own of `rects` of the target the title's `view` shows, where `list`
+/// stands: as [`clear_rtv`], which the title's barriers have the target in the layout for.
+pub(crate) fn clear_rectangles(
+    list: &crate::host::HostList,
+    view: &crate::descriptor::RtvRecord,
+    color: &[f32; 4],
+    rects: &[windows::Win32::Foundation::RECT],
+) {
+    let (Some(texture), Some(host)) = (crate::resource::host_resource(view.resource), crate::host::host()) else {
+        return;
+    };
+    const RENDER_TARGET: u32 = 0x4;
+    let rtv = host.rtv(0, Some(texture), view.desc().as_ref());
+    // (The title's barriers still held back go first.)
+    list.note_gpu_work();
+    list.bump_indirect_epoch();
+    uses(list, view.resource, RENDER_TARGET);
+    // SAFETY: an open list, a view of a live texture.
+    unsafe { list.list.ClearRenderTargetView(rtv, color, Some(rects)) };
+}
+
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
 /// flags: 1 depth, 2 stencil.
 extern "system" fn clear_dsv(

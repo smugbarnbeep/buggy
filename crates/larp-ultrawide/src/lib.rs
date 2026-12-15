@@ -83,6 +83,21 @@ pub fn start_at(dir: PathBuf, game_dir: Option<PathBuf>, hosted: Option<(u32, u3
     Started { res: o.res, patching, ini: dir.join("uw-options.ini") }
 }
 
+/// larp-amd: the patches that fit the loading screens' 16:9 art into a wider screen with bars at
+/// the sides, where the title zooms it until it covers the screen and cuts off its top and
+/// bottom: (offset in the image, the title's bytes, ours). For the native wide output, which
+/// makes its own patches for everything else (`apps/larp`, `ultrawide`).
+pub fn loading_art() -> Vec<(usize, Vec<u8>, Vec<u8>)> {
+    patches::loading_art()
+}
+
+/// larp-amd: the patches that keep the shape of full-screen dialogs ("LOAD SAVED GAME?"), 16:9
+/// canvases the title stretches to a wider screen: (offset in the image, the title's bytes,
+/// ours), the code first. Also for the native wide output, as [`loading_art`].
+pub fn fit_dialogs() -> Vec<(usize, Vec<u8>, Vec<u8>)> {
+    patches::fit_dialogs()
+}
+
 /// VODKA: whether the patches [`start_at`] asked for are in the game, for
 /// sizing memory from them: true once every patch of its list is written
 /// (waiting while they are being written); otherwise false, and the

@@ -118,6 +118,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_OWNED",
     "LARP_DSTORAGE_CACHE_GB",
     "LARP_SUBRENDER_WORKERS",
+    // What a wide output shows beside 16:9 pictures (`crate::sidebars`, patches of the title's code).
+    "LARP_CUTSCENE_BARS",
+    "LARP_LOADING_ART",
+    "LARP_FIT_DIALOGS",
     "LARP_ASYNC_COMPUTE",
     "LARP_HEAP_DIRECT",
     "LARP_OBJECT_DIRECT",

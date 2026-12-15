@@ -1,6 +1,6 @@
 //! The title's script natives, called from the layer: for the benchmark's
 //! set-up (`crate::modules::gameinput::bench`: a place, a vehicle, the
-//! weather), nothing else.
+//! weather) and to know of cutscenes (`larp_gpu::sidebars`), nothing else.
 //!
 //! After ViceHook's core (`src/core.cpp`, MIT, Ethan Aldrich; the
 //! `larp-support` branch of ACDevkit/vicehook), written anew for the layer:
@@ -49,6 +49,9 @@ const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
 const GET_FRAME_COUNT: u64 = 0x030E_FF3E_8820_56A7;
 const GET_ID_OF_THIS_THREAD: u64 = 0x9410_969F_AAAD_A3CB;
 const GET_ENTITY_COORDS: u64 = 0x6C66_0BB2_5792_A0F9;
+/// Whether an anim scene that is a cutscene plays: no arguments, a truth value. The name is
+/// ragetools/vi-natives' best reading of it, no official one.
+const IS_CUTSCENE_PLAYING: u64 = 0x5729_0336_25ED_A6F2;
 
 /// Natives the title's scripts call often: the frame's routine ([`on_frame`]) is put in
 /// front of each, beside `PLAYER_PED_ID`, so that it runs in every game frame. The one
@@ -417,6 +420,17 @@ fn prologue(entry: &[u8]) -> Option<&[u8]> {
     Some(if cmp >= 5 { &entry[..cmp] } else { &entry[..cmp + 4] })
 }
 
+/// What runs in every game frame: whether a cutscene plays, for the bars beside it on a wide
+/// output (`larp_gpu::sidebars`), and the benchmark's camera.
+fn every_frame() {
+    if larp_gpu::sidebars::wanted() {
+        // (Its truth value is the cell's low byte.)
+        let playing = call(IS_CUTSCENE_PLAYING, &[]).is_some_and(|r| r[0] as u8 != 0);
+        larp_gpu::sidebars::cutscene(playing);
+    }
+    crate::modules::gameinput::bench::frame();
+}
+
 /// Binds the title's natives and puts the tick in front of `PLAYER_PED_ID`'s handler; the
 /// log says how many were bound, or why there is no tick (the benchmark then starts where
 /// the player stands).
@@ -466,7 +480,7 @@ pub unsafe fn install(base: usize) {
             tracing::info!(often, of = OFTEN.len(), "natives: the frame's routine is in front of these natives too");
             let _ = NATIVES.set(natives);
             on_tick(crate::modules::gameinput::bench::tick);
-            on_frame(crate::modules::gameinput::bench::frame);
+            on_frame(every_frame);
         }
         Err(e) => tracing::warn!(%e, "natives: the tick could not be put in; the benchmark starts where the player stands"),
     }

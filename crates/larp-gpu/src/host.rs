@@ -2523,6 +2523,9 @@ pub(crate) struct HostList {
     repeat: std::sync::atomic::AtomicU8,
     /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
     hudless: std::sync::atomic::AtomicU64,
+    /// The presented texture (its address; 0: none) this list put bars into beside a cutscene
+    /// (`crate::sidebars`), taken at its submission.
+    barred: std::sync::atomic::AtomicUsize,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -7546,6 +7549,7 @@ impl Host {
                 rt_write: std::sync::atomic::AtomicBool::new(false),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
+                barred: std::sync::atomic::AtomicUsize::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
@@ -11063,6 +11067,8 @@ impl Host {
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
+                // And the bars it put beside a cutscene (`crate::sidebars`).
+                crate::sidebars::submitted(list.take_barred());
             }
             if send_title_list && can_append_prelude(unique && fold_barriers, write_mark, separate) && list.pending_close() {
                 title_tail = Some(*list);
@@ -12172,6 +12178,7 @@ impl HostList {
         self.rt_write.store(false, Ordering::Relaxed);
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
+        self.barred.store(0, Ordering::Relaxed);
         if dirty & DIRTY_CARD_CONSTANTS != 0
             && let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
         {
@@ -12744,6 +12751,21 @@ impl HostList {
     /// (`crate::hudless` `before_target_draw`): its id, taken at the submission.
     pub(crate) fn mark_hudless(&self, id: u64) {
         self.hudless.store(id, Ordering::Relaxed);
+    }
+
+    /// The list put bars into the presented texture at `address` (`crate::sidebars`).
+    pub(crate) fn mark_barred(&self, address: usize) {
+        self.barred.store(address, Ordering::Relaxed);
+    }
+
+    /// The presented texture the list put bars into (0: none).
+    pub(crate) fn barred(&self) -> usize {
+        self.barred.load(Ordering::Relaxed)
+    }
+
+    /// As [`HostList::barred`], taken.
+    fn take_barred(&self) -> usize {
+        self.barred.swap(0, Ordering::Relaxed)
     }
 
     /// The hudless copy the list recorded, if any.
@@ -15400,6 +15422,8 @@ impl Host {
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
+        // (Asked for every present, also one that ends early or is frame generation's below.)
+        let bars_missing = crate::sidebars::presented(texture.as_raw() as usize);
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let Some(format) = swap_format(desc.Format) else {
@@ -15571,7 +15595,14 @@ impl Host {
             }
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
-            let drawn = !whole || !over.is_empty();
+            // (A cutscene's frame that came without the interface's draw has its side bars put in here.)
+            let bars = bars_missing.and_then(|share| {
+                // (Where the first plane's draw below puts the picture.)
+                let fitted = if whole || fitted_later { None } else { crate::planes::aspect_viewport([width, height]) };
+                let area = fitted.map_or([0.0, 0.0, width as f32, height as f32], |v| [v.TopLeftX, v.TopLeftY, v.Width, v.Height]);
+                crate::sidebars::at_present(share, [own.0, own.1], area, [width, height])
+            });
+            let drawn = !whole || !over.is_empty() || bars.is_some();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 list.ResourceBarrier(&[transition(&back, *state, next)]);
@@ -15589,6 +15620,9 @@ impl Host {
                     if let Some(inputs) = crate::xefg::tag(list, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]) {
                         copy.hold(Box::new(inputs));
                     }
+                }
+                if let Some(bars) = &bars {
+                    list.ClearRenderTargetView(self.rtv(0, Some(&back), None), &[0.0, 0.0, 0.0, 1.0], Some(bars));
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true, !fitted_later);

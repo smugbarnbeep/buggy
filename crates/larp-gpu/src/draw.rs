@@ -7731,7 +7731,13 @@ impl State {
         if p.compute || p.mesh {
             return;
         }
-        crate::hudless::before_target_draw(list, target, p, triangle);
+        // (the bars first: they are part of the colour without the interface)
+        if crate::sidebars::on() {
+            crate::sidebars::before_interface(list, view, p, triangle);
+        }
+        if crate::hudless::wanted() {
+            crate::hudless::before_target_draw(list, target, p, triangle);
+        }
     }
 
     pub(crate) fn draw(
@@ -7747,7 +7753,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        if crate::hudless::wanted() {
+        if crate::hudless::wanted() || crate::sidebars::on() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
         let ready = self.prepare(list, false);

@@ -344,6 +344,13 @@ const FIT_HOOK: usize = 0x12a5002;
 const FIT_CAVE: usize = 0x5F40A00; // zero-filled .text tail, before MENU_CAVE
 const DESIGN_GETTER: usize = 0x7bcd50;
 
+/// The two patches of it, the code first.
+pub fn fit_dialogs() -> Vec<Patch> {
+    let cave = fit_cave();
+    let call = |to: usize| [vec![0xe8], rel(to, FIT_HOOK + 5).to_vec()].concat();
+    vec![(FIT_CAVE, vec![0; cave.len()], cave), (FIT_HOOK, call(DESIGN_GETTER), call(FIT_CAVE))]
+}
+
 fn fit_cave() -> Vec<u8> {
     let mut a = Asm { at: FIT_CAVE, c: vec![], labels: vec![], fix: vec![] };
     a.b("488b83e8000000").b("4885c0").j("0f84", "out") // mov rax, [rbx+0xe8]; test rax, rax
@@ -391,7 +398,7 @@ fn showall_cave() -> (Vec<u8>, usize) {
     (a.c, mode_at)
 }
 
-fn loading_art() -> Vec<Patch> {
+pub fn loading_art() -> Vec<Patch> {
     let (cave, mode_at) = showall_cave();
     let jmp = |from: usize, to: usize, len: usize| { let mut j = vec![0xe9]; j.extend(rel(to, from + 5)); j.resize(len, 0x90); j };
     vec![
@@ -443,10 +450,7 @@ fn memory_only(o: &Options, hud_at: Option<usize>, pages_at: Option<usize>) -> V
             p.push((d, rel(0x75eaee0, d + 4).to_vec(), rel(at, d + 4).to_vec()));
         }
     }
-    let cave = fit_cave();
-    p.push((FIT_CAVE, vec![0; cave.len()], cave));
-    let call = |to: usize| [vec![0xe8], rel(to, FIT_HOOK + 5).to_vec()].concat();
-    p.push((FIT_HOOK, call(DESIGN_GETTER), call(FIT_CAVE)));
+    p.extend(fit_dialogs());
     if !o.loading_fill {
         p.extend(loading_art());
     }

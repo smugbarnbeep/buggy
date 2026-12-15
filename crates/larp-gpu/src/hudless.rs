@@ -121,6 +121,17 @@ const HUD_AGAIN: usize = 4;
 const HUD_OTHERS: usize = 5;
 const HUD_BUSY: usize = 6;
 
+/// Whether the host texture at `address` is one the title presents.
+pub(crate) fn is_shown(address: usize) -> bool {
+    SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == address)
+}
+
+/// Whether a draw of `pipeline` (`triangle`: one triangle, one instance) is the title's
+/// interface composite ([`INTERFACE_COMPOSITE`]).
+pub(crate) fn is_interface(pipeline: &HostPipeline, triangle: bool) -> bool {
+    triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash))
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -139,11 +150,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostPipeline, triangle: bool) {
     let Some(texture) = crate::resource::host_resource(target) else { return };
     let shown = texture.as_raw() as usize;
-    if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
+    if !is_shown(shown) {
         return;
     }
-    let composite =
-        triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
+    let composite = is_interface(pipeline, triangle);
     if !composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
         static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
