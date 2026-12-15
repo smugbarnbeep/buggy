@@ -801,6 +801,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         );
         if !this.is_null() {
             submit_cut(this, lists);
+            crate::host::presenttimes::submitted();
             return;
         }
         crate::submitahead::drain(crate::submitahead::Drain::Other);

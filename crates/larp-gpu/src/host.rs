@@ -24,6 +24,7 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
 mod cardwait;
+pub(crate) mod presenttimes;
 mod sweepfree;
 pub(crate) mod sendprep;
 
@@ -15211,6 +15212,7 @@ impl Meter {
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
             self.logged = std::time::Instant::now();
             self.intervals_line();
+            presenttimes::line();
             crate::submitahead::line(frames);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]
@@ -15656,6 +15658,7 @@ impl Host {
                     present_ahead(flown, air, called.elapsed());
                 }
             }
+            presenttimes::called(flown);
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
