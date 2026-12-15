@@ -390,6 +390,13 @@ function Keys-Of([string]$v) { @($v -split ',' | ForEach-Object { $_.Trim().ToUp
         </Grid>
       </ControlTemplate></Setter.Value></Setter>
     </Style>
+    <Style x:Key="Tip" TargetType="ToolTip">
+      <Setter Property="Foreground" Value="#E9E7E2"/><Setter Property="HasDropShadow" Value="False"/><Setter Property="Placement" Value="Right"/>
+      <Setter Property="HorizontalOffset" Value="8"/><Setter Property="ToolTipService.InitialShowDelay" Value="250"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ToolTip">
+        <Border Background="#16191C" BorderBrush="#2B2F35" BorderThickness="1" CornerRadius="6" Padding="12,10" MaxWidth="300"><ContentPresenter/></Border>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
     <Style TargetType="ScrollBar">
       <Setter Property="Width" Value="10"/><Setter Property="Background" Value="Transparent"/>
       <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar">
@@ -424,6 +431,7 @@ function Keys-Of([string]$v) { @($v -split ',' | ForEach-Object { $_.Trim().ToUp
             </StackPanel>
           </StackPanel>
           <Button x:Name="Update" DockPanel.Dock="Bottom" Style="{StaticResource Btn}" Content="Check for updates" ToolTip="Looks for a newer release, and fetches and installs it when you say yes." Foreground="{StaticResource Muted}" FontSize="13" Margin="0,12,0,0"/>
+          <Border DockPanel.Dock="Bottom" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Margin="0,10,0,0" Padding="0,4,0,0"><StackPanel x:Name="Keys"/></Border>
           <ScrollViewer VerticalScrollBarVisibility="Auto" Focusable="False"><StackPanel x:Name="Nav"/></ScrollViewer>
         </DockPanel>
       </Border>
@@ -460,7 +468,7 @@ function Keys-Of([string]$v) { @($v -split ',' | ForEach-Object { $_.Trim().ToUp
 '@
 $win = [Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
 $ui = @{}
-foreach ($n in 'Logo', 'LogoSmall', 'Update', 'Frame', 'CapMin', 'CapMax', 'CapClose', 'Nav', 'Title', 'Search', 'SearchHint', 'Play', 'Scroll', 'Content', 'Status', 'Discard', 'Save', 'Version') { $ui[$n] = $win.FindName($n) }
+foreach ($n in 'Logo', 'LogoSmall', 'Update', 'Frame', 'CapMin', 'CapMax', 'CapClose', 'Nav', 'Title', 'Search', 'SearchHint', 'Play', 'Scroll', 'Content', 'Status', 'Discard', 'Save', 'Version', 'Keys') { $ui[$n] = $win.FindName($n) }
 $muted = $win.Resources['Muted']; $line = $win.Resources['Line']
 # the window's own words, as the language has them
 $ui.CapMin.ToolTip = Tr 'Minimize'; $ui.CapMax.ToolTip = Tr 'Maximize'; $ui.CapClose.ToolTip = Tr 'Close'
@@ -1355,6 +1363,41 @@ function Add-Nav([string]$name, [bool]$on = $false) {
     $rb.Add_Click({ param($s, $e) if ($script:showChanges) { $script:showChanges = $false; Update-Status; Render } })
     [void]$ui.Nav.Children.Add($rb)
 }
+# --- the game's keys, under the pages: a keycap and a short name, the details on hover ---
+function Keycap([string]$k, $width = 34) {
+    $c = New-Object Windows.Controls.Border
+    $c.BorderBrush = Brush '#2B2F35'; $c.BorderThickness = '1'; $c.CornerRadius = '4'; $c.Width = $width; $c.Height = 19; $c.VerticalAlignment = 'Center'
+    $t = Mono $k 11 $ink; $t.HorizontalAlignment = 'Center'; $t.VerticalAlignment = 'Center'; $t.TextWrapping = 'NoWrap'
+    $c.Child = $t; $c
+}
+function Add-Key([string]$key, [string]$name, [string]$about) {
+    $row = New-Object Windows.Controls.Border
+    $row.CornerRadius = '6'; $row.Padding = '12,3'; $row.Margin = '0,0'; $row.Background = Brush '#000B0C0E'
+    $p = New-Object Windows.Controls.DockPanel
+    $cap = Keycap $key; [Windows.Controls.DockPanel]::SetDock($cap, 'Left'); [void]$p.Children.Add($cap)
+    $n = Text $name 13 $muted; $n.TextWrapping = 'NoWrap'; $n.TextTrimming = 'CharacterEllipsis'; $n.VerticalAlignment = 'Center'; $n.Margin = '10,0,0,0'
+    [void]$p.Children.Add($n); $row.Child = $p
+    $tip = New-Object Windows.Controls.ToolTip; $tip.Style = $win.Resources['Tip']
+    $body = New-Object Windows.Controls.StackPanel
+    $head = New-Object Windows.Controls.StackPanel; $head.Orientation = 'Horizontal'; $head.Margin = '0,0,0,6'
+    [void]$head.Children.Add((Keycap $key)); $h = Text $name 13 $ink 'SemiBold'; $h.Margin = '8,0,0,0'; $h.VerticalAlignment = 'Center'; [void]$head.Children.Add($h)
+    [void]$body.Children.Add($head); [void]$body.Children.Add((Text $about 12 $muted))
+    $tip.Content = $body; $row.ToolTip = $tip
+    [Windows.Controls.ToolTipService]::SetInitialShowDelay($row, 250); [Windows.Controls.ToolTipService]::SetShowDuration($row, 60000)
+    $row.Add_MouseEnter({ param($s, $e) $s.Background = Brush '#1C1F23'; $s.Child.Children[1].Foreground = $ink })
+    $row.Add_MouseLeave({ param($s, $e) $s.Background = Brush '#000B0C0E'; $s.Child.Children[1].Foreground = $muted })
+    $script:keyCells += $row
+}
+$keyHead = Text (Tr 'In-game keys').ToUpperInvariant() 12 $dim; $keyHead.Margin = '12,10,0,4'; [void]$ui.Keys.Children.Add($keyHead)
+$script:keyCells = @()
+Add-Key 'F5' 'On foot' 'Uses the on-foot mouse and keyboard scheme everywhere, in vehicles and aircraft too. Press again to go back.'
+Add-Key 'F6' 'Free cursor' 'Frees the mouse cursor from the game window, to reach other windows. Press again to lock it.'
+Add-Key 'F7' 'First person' 'Switches to the view from the character''s eyes, on foot and driving. Same as the first_person option in F10. Game build 1.0.2.1 only.'
+Add-Key 'F8' 'Auto-center camera' 'Cycles the vehicle camera''s auto-center: auto, off, on.'
+Add-Key 'F9' 'Performance panel' 'Shows the performance panel: fps, frame times, memory and VRAM. Each press: full panel, short panel, off.'
+Add-Key 'F10' 'Settings' 'Opens the settings menu in the game: picture, upscaling, frame rate and controls, changed live.'
+Add-Key 'F11' 'Stop benchmark' 'Ends a route recording, or stops a benchmark run (Esc stops a run too).'
+foreach ($c in $script:keyCells) { [void]$ui.Keys.Children.Add($c) }
 Add-Nav 'Play' $true; Add-Nav 'Benchmark'
 $group = ''
 foreach ($t in $data.tabs) {
