@@ -2506,14 +2506,34 @@ fn amd_glass_out() -> bool {
 /// Shader hashes whose pipelines are skipped via `LARP_LEAVE_OUT=<hash>[,...]`.
 fn leave_out() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    HASHES.get_or_init(|| {
-        std::env::var("LARP_LEAVE_OUT")
-            .unwrap_or_default()
-            .split(',')
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .collect()
-    })
+    HASHES.get_or_init(|| split_leave_out(&std::env::var("LARP_LEAVE_OUT").unwrap_or_default()).0)
+}
+
+/// A `LARP_LEAVE_OUT` value (options.ini `leave_out`) split into the hashes it
+/// names and the entries it cannot use. Entries are split at commas; brackets,
+/// quotes and backticks around a hash, as in a list copied from a comment
+/// (`(b5640b1075483a54,d42a2d8a9d2c954a)` or `` `38ad582f523fd7cf` ``), are
+/// dropped. What is still not a 16-digit hash is given back to be warned about,
+/// where it used to be dropped without a word.
+fn split_leave_out(value: &str) -> (Vec<String>, Vec<String>) {
+    let mut hashes = Vec::new();
+    let mut unusable = Vec::new();
+    for entry in value.split(',') {
+        let hash = entry
+            .trim_matches(|c: char| c.is_whitespace() || "()[]{}\"'`".contains(c))
+            .to_ascii_lowercase();
+        if hash.is_empty() {
+            continue;
+        }
+        if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !hashes.contains(&hash) {
+                hashes.push(hash);
+            }
+        } else {
+            unusable.push(entry.trim().to_owned());
+        }
+    }
+    (hashes, unusable)
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
@@ -2599,6 +2619,14 @@ fn amd_leave_out_why(hash: &str) -> &'static str {
 fn say_left_out() {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
+        let (_, unusable) = split_leave_out(&std::env::var("LARP_LEAVE_OUT").unwrap_or_default());
+        if !unusable.is_empty() {
+            tracing::warn!(
+                "LARP_LEAVE_OUT (options.ini leave_out): ignored {}: name each program by its 16-digit hash, \
+                 several separated by commas, as 38ad582f523fd7cf,b5640b1075483a54",
+                unusable.join(", ")
+            );
+        }
         let mut out: Vec<String> = Vec::new();
         for h in leave_out() {
             out.push(format!("{h} (named in LARP_LEAVE_OUT)"));
@@ -2642,6 +2670,18 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leave_out_takes_hashes_out_of_brackets_and_names_what_it_cannot_use() {
+        let (hashes, unusable) = split_leave_out("(b5640b1075483a54,D42A2D8A9D2C954A),a5650efaef2741c6");
+        assert_eq!(hashes, ["b5640b1075483a54", "d42a2d8a9d2c954a", "a5650efaef2741c6"]);
+        assert!(unusable.is_empty());
+        let (hashes, unusable) = split_leave_out(" `38ad582f523fd7cf` , 38ad582f523fd7cf,, 38ad582f, [xyz] ");
+        assert_eq!(hashes, ["38ad582f523fd7cf"]);
+        assert_eq!(unusable, ["38ad582f", "[xyz]"]);
+        assert_eq!(split_leave_out(""), (Vec::new(), Vec::new()));
+        assert_eq!(split_leave_out(" , "), (Vec::new(), Vec::new()));
+    }
 
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {
