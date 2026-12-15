@@ -106,9 +106,20 @@ struct Choice {
 
 static CHOICE: OnceLock<Choice> = OnceLock::new();
 
+/// The opt-in switch that lets the original exported icon classes follow
+/// the device too (hint boxes that keep the class they loaded with).
+pub const LIVE_SWITCH: &str = "LARP_PROMPTS_LIVE";
+
 /// Original asset-linkage classes may use the probe only after its hook
-/// was installed. Keep this separate from the trampoline pointer.
+/// was installed, and only with [`LIVE_SWITCH`] on. Keep this separate
+/// from the trampoline pointer.
 static LIVE_LINKAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the original exported classes are made live: the lookup hook is
+/// placed and [`LIVE_SWITCH`] is on. Off, the icon movie is made as before.
+fn links_originals(lookup_placed: bool, switched_on: bool) -> bool {
+    lookup_placed && switched_on
+}
 
 /// The styles drawn; key caps until the hook is placed.
 fn styles() -> &'static [Style] {
@@ -282,10 +293,15 @@ pub unsafe fn install(
         unsafe { larp_loader::detour(at, offsets.class_lookup_entry, &[], lookup, &CLASS_LOOKUP) }
             .map_err(|e| e.to_string())
     });
-    if let Err(error) = placed {
+    if let Err(error) = &placed {
         tracing::warn!(%error, "prompts: icons on screen change look only when the icon movie loads again");
-    } else {
+    }
+    let switched_on = larp_core::switch::on(LIVE_SWITCH);
+    if links_originals(placed.is_ok(), switched_on) {
         LIVE_LINKAGE.store(true, Ordering::Release);
+        tracing::info!("prompts: {LIVE_SWITCH}: the original icon classes follow the device too");
+    } else if switched_on {
+        tracing::warn!("prompts: {LIVE_SWITCH} does nothing without the lookup hook");
     }
     Ok(())
 }
@@ -1104,6 +1120,28 @@ mod tests {
             ),
             own
         );
+
+        // Without LARP_PROMPTS_LIVE the hook never sets LIVE_LINKAGE: the
+        // movie is made as on main, from the key-cap redraw, and its ABC is
+        // left alone, so the same unsupported ABC is no refusal.
+        super::LIVE_LINKAGE.store(false, Ordering::Release);
+        let looks = [(None, own), (Some(Style::KeyCaps), keys)];
+        let made = super::combined(&broken, Some(Style::KeyCaps), keys, &looks);
+        assert_ne!(made, own, "the key-cap movie, not the stock one");
+        assert!(
+            !made.windows(b"LarpStored_".len()).any(|s| s == b"LarpStored_"),
+            "no class moved aside"
+        );
+        assert!(!made.windows(b"removeChildren".len()).any(|s| s == b"removeChildren"));
+    }
+
+    #[test]
+    fn original_classes_go_live_only_with_the_switch_and_the_lookup_hook() {
+        assert_eq!(super::LIVE_SWITCH, "LARP_PROMPTS_LIVE");
+        assert!(super::links_originals(true, true));
+        assert!(!super::links_originals(true, false), "off by default");
+        assert!(!super::links_originals(false, true), "needs the lookup hook");
+        assert!(!super::links_originals(false, false));
     }
 
     /// What the stand-in lookup answers for a name of ours.

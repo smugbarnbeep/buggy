@@ -430,6 +430,7 @@ impl<'a> Movie<'a> {
     /// one). `live_classes` names existing asset classes replaced by `abc`:
     /// their old ABC QNames are moved aside, and their original asset
     /// bindings are emitted after the replacement classes are defined.
+    /// With no `live_classes` the movie's bytes are kept as they were.
     /// Every other tag is as it was. `None`
     /// when a sprite is not one `DefineSprite` of its movie, places anything
     /// but shapes each defined once there, uses `PlaceObject3`, or the ids
@@ -503,6 +504,14 @@ impl<'a> Movie<'a> {
             .or_else(|| self.tags.iter().find(|tag| tag.code == END))?
             .start;
         let mut out = Vec::with_capacity(self.bytes.len() + added.len());
+        if live_classes.is_empty() {
+            out.extend(self.bytes.get(..show_frame)?);
+            out.extend(added);
+            out.extend(self.bytes.get(show_frame..)?);
+            let len = u32::try_from(out.len()).ok()?.to_le_bytes();
+            out.get_mut(4..8)?.copy_from_slice(&len);
+            return Some(out);
+        }
         let mut bindings = Vec::new();
         out.extend(self.bytes.get(..self.first)?);
         for tag in &self.tags {
@@ -511,12 +520,9 @@ impl<'a> Movie<'a> {
                 out.append(&mut bindings);
             }
             let raw = self.bytes.get(tag.start..tag.body.end)?;
-            if !live_classes.is_empty()
-                && tag.start < show_frame
-                && matches!(tag.code, EXPORT_ASSETS | SYMBOL_CLASS)
-            {
+            if tag.start < show_frame && matches!(tag.code, EXPORT_ASSETS | SYMBOL_CLASS) {
                 bindings.extend(raw);
-            } else if !live_classes.is_empty() && tag.code == DO_ABC {
+            } else if tag.code == DO_ABC {
                 let renamed = crate::abc::rename_asset_classes(
                     self.bytes.get(tag.body.clone())?,
                     live_classes,

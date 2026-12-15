@@ -677,16 +677,14 @@ fn live_classes(
     // constructor(xbox, keys, playstation): an instance of each, added as
     // children; the frame handler run now and on every frame (a weak
     // listener, so the icon is not kept alive by it).
-    let mut code = Code::new()
-        .getlocal(0)
-        .pushscope()
-        .getlocal(0)
-        .constructsuper(0)
+    let mut code = Code::new().getlocal(0).pushscope().getlocal(0).constructsuper(0);
+    if !aliases.is_empty() {
         // Asset-linkage instances start with the original timeline's
         // pictures. Keep those pictures as a fallback for consumers that
         // do not execute AS3, but replace them before adding live children.
-        .getlocal(0)
-        .callpropvoid(remove_children, 0);
+        // Without aliases (`LARP_PROMPTS_LIVE` off) the code is as before.
+        code = code.getlocal(0).callpropvoid(remove_children, 0);
+    }
     for (index, &slot) in slots.iter().enumerate() {
         code = code.getlocal(0).getlocal(index as u8 + 1).construct(0).setproperty(slot);
     }
