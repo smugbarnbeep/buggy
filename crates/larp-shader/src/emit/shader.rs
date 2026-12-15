@@ -10,6 +10,10 @@ thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// While set: for each host lane of a wave of 64, the values the last shader finished on
+    /// this thread stores to its outputs, as that lane computes them after the clean-up
+    /// (`Module::stored_outputs_in_lane`), for tests.
+    pub(crate) static LANE_OUTPUTS: std::cell::RefCell<Option<Vec<Vec<Option<u32>>>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -961,6 +965,12 @@ impl Shader {
                 self.flags |= flags::WAVE_OPS;
             }
         }
+        #[cfg(test)]
+        LANE_OUTPUTS.with(|o| {
+            if let Some(lanes) = o.borrow_mut().as_mut() {
+                *lanes = (0..64).map(|lane| self.m.stored_outputs_in_lane(lane)).collect();
+            }
+        });
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

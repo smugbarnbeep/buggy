@@ -38,6 +38,9 @@ pub const REVISIONS: &[(&str, u32)] = &[
     // A host of 64-lane waves retrying with the 32-lane forms what does not
     // translate for 64 (`host_runs_wave64`).
     ("wave64_retry", 1),
+    // A wave32 pixel or vertex program's own lane number kept within the console's
+    // wave on hosts of waves wider than 32 lanes (`host_waves_over_32`).
+    ("wave32_lane_number", 1),
     // Heap indices read as one value for the wave (`heap_first_lane`).
     ("heap_first_lane", 1),
     // Programs whose heap indices are marked non-uniform (`heap_nonuniform_programs`).
@@ -67,6 +70,7 @@ fn takes(name: &str) -> bool {
         "native_half" => super::half_convert::native(),
         "wave32" => lower::host_uses_wave32(),
         "wave64_retry" => lower::host_runs_wave64() && !lower::host_uses_wave32(),
+        "wave32_lane_number" => lower::host_waves_over_32(),
         "heap_first_lane" => lower::heap_first_lane(),
         "heap_nonuniform" => !lower::heap_nonuniform_programs().is_empty(),
         "bvh_fences" => lower::bvh_fences_enabled(),

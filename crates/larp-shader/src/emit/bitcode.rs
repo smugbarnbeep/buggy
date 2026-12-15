@@ -2045,6 +2045,88 @@ impl Writer {
 }
 
 #[cfg(test)]
+impl Module {
+    /// The values the `storeOutput` calls store, in order, as host lane `lane` computes them
+    /// (for tests): the lane's index from `waveGetLaneIndex`, constants, and the integer
+    /// operations and conversions a lane number goes through; `None` for any other value.
+    pub(crate) fn stored_outputs_in_lane(&self, lane: u32) -> Vec<Option<u32>> {
+        let mut out = Vec::new();
+        for block in &self.blocks {
+            for &id in &block.body {
+                if let Op::Call(f, args) = &self.insts[id as usize].op
+                    && self.funcs[*f as usize].name.starts_with("dx.op.storeOutput.")
+                    && let Some(&value) = args.last()
+                {
+                    out.push(self.value_in_lane(value, lane));
+                }
+            }
+        }
+        out
+    }
+
+    /// `v` as host lane `lane` computes it ([`Module::stored_outputs_in_lane`]).
+    fn value_in_lane(&self, v: V, lane: u32) -> Option<u32> {
+        if let Some((_, k)) = self.int_k(v) {
+            return Some(k as u32);
+        }
+        let V::Inst(i) = v else { return None };
+        let of = |v: V| self.value_in_lane(v, lane);
+        Some(match &self.insts[i as usize].op {
+            Op::Bin(op, a, b) => {
+                let (a, b) = (of(*a)?, of(*b)?);
+                match op {
+                    Bin::Add => a.wrapping_add(b),
+                    Bin::Sub => a.wrapping_sub(b),
+                    Bin::And => a & b,
+                    Bin::Or => a | b,
+                    Bin::Xor => a ^ b,
+                    Bin::Shl => a.checked_shl(b)?,
+                    Bin::LShr => a.checked_shr(b)?,
+                    _ => return None,
+                }
+            }
+            Op::Cmp(p, a, b) => {
+                let (a, b) = (of(*a)?, of(*b)?);
+                u32::from(match *p {
+                    pred::EQ => a == b,
+                    pred::NE => a != b,
+                    pred::IUGT => a > b,
+                    pred::IUGE => a >= b,
+                    pred::IULT => a < b,
+                    pred::IULE => a <= b,
+                    _ => return None,
+                })
+            }
+            Op::Select(c, t, f) => {
+                if of(*c)? != 0 {
+                    of(*t)?
+                } else {
+                    of(*f)?
+                }
+            }
+            Op::Cast(Cast::Bitcast | Cast::ZExt, x) => of(*x)?,
+            Op::Cast(Cast::UiToFp, x) => (of(*x)? as f32).to_bits(),
+            Op::Call(f, args) => match (self.funcs[*f as usize].name.as_str(), args.as_slice()) {
+                ("dx.op.waveGetLaneIndex", _) => lane,
+                ("dx.op.binary.i32", [op, a, b]) => {
+                    let (a, b) = (of(*a)?, of(*b)?);
+                    match self.int_k(*op)?.1 {
+                        39 => a.max(b),
+                        40 => a.min(b),
+                        _ => return None,
+                    }
+                }
+                ("dx.op.unaryBits.i32", [op, x]) if self.int_k(*op)?.1 == 31 => {
+                    of(*x)?.count_ones()
+                }
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
