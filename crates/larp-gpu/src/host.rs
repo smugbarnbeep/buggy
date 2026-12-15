@@ -5247,8 +5247,10 @@ enum Late {
     /// bytes, and the value of the flight's host queue fence from which the
     /// card has run everything before the write ([`Sent`]'s `writes`).
     Write(usize, crate::queue::Written, usize, u64),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A fence signalled behind the flights before it. The line holds a
+    /// reference to it until it is set: the title may let go of its own
+    /// meanwhile.
+    Signal(crate::fence::FenceRef, u64),
 }
 
 struct Line {
@@ -6367,17 +6369,17 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
 }
 
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
-/// air, if there are any, and is set when they are settled. Whether it
-/// did; if not the caller sets the fence now.
+/// air, if there are any, and is set when they are settled (the line holds
+/// a reference to `fence` until then). Whether it did; if not the caller
+/// sets the fence now.
 pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if !late() {
         return false;
     }
     let mut line = line();
-    if line.line.is_empty() && !line.settling {
+    if !line.signal_behind(fence, value) {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -6385,6 +6387,117 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
     true
+}
+
+impl Line {
+    /// Puts a signal of `fence` behind what is in the air, if anything is
+    /// or a settle is under way: whether it did. The signal holds a
+    /// reference to the fence (the title may release its own before the
+    /// flights land); setting or dropping the signal gives it back.
+    fn signal_behind(&mut self, fence: usize, value: u64) -> bool {
+        if self.line.is_empty() && !self.settling {
+            return false;
+        }
+        let fence = crate::fence::FenceRef::retain(fence as crate::object::This);
+        self.line.push(Late::Signal(fence, value));
+        true
+    }
+}
+
+#[cfg(test)]
+mod late_signal_tests {
+    use super::*;
+    use crate::object::{self, This};
+
+    fn empty_line() -> Line {
+        Line {
+            line: Vec::new(),
+            written: Vec::new(),
+            by_copy: Vec::new(),
+            lists: 0,
+            settling: false,
+            poke: false,
+            landed: Vec::new(),
+            in_hand: Vec::new(),
+        }
+    }
+
+    /// A new fence, with the one reference the title would hold.
+    fn new_fence(initial: u64) -> This {
+        let mut out: This = std::ptr::null();
+        let hr = crate::fence::create(std::ptr::null(), initial, 0, &crate::fence::FENCE_IIDS[0], &mut out);
+        assert_eq!(hr, object::S_OK);
+        assert!(!out.is_null());
+        out
+    }
+
+    /// How many references the fence has (left as it was).
+    fn refs(this: This) -> u32 {
+        let n = object::add_ref(this);
+        object::release(this);
+        n - 1
+    }
+
+    /// The title's own `Release` (through the fence's table, as the title
+    /// calls it): frees the fence at the last reference.
+    fn title_release(this: This) -> u32 {
+        // SAFETY: a live fence; slot 2 of its table is `IUnknown::Release`.
+        unsafe {
+            let slot = *(*this).table().add(2);
+            let release: extern "system" fn(This) -> u32 = std::mem::transmute(slot);
+            release(this)
+        }
+    }
+
+    #[test]
+    fn nothing_in_the_air_takes_no_signal_and_no_reference() {
+        let fence = new_fence(0);
+        let mut line = empty_line();
+        assert!(!line.signal_behind(fence as usize, 7));
+        assert!(line.line.is_empty());
+        assert_eq!(refs(fence), 1);
+        assert_eq!(title_release(fence), 0);
+    }
+
+    #[test]
+    fn a_late_signal_keeps_the_fence_alive_after_the_title_lets_go() {
+        let fence = new_fence(0);
+        let mut line = empty_line();
+        line.settling = true;
+        assert!(line.signal_behind(fence as usize, 7));
+        assert_eq!(refs(fence), 2, "the line holds a reference of its own");
+        // The title releases the fence before the flights land.
+        assert_eq!(title_release(fence), 1);
+        assert_eq!(crate::fence::value(fence), 0);
+        // The flights land: the signal is set on a fence still alive.
+        let Some(Late::Signal(held, value)) = line.line.pop() else {
+            panic!("the signal is not in the line");
+        };
+        crate::fence::set(held.as_this(), value);
+        assert_eq!(crate::fence::value(held.as_this()), 7);
+        assert_eq!(refs(held.as_this()), 1);
+        // The last reference: the fence is freed here.
+        drop(held);
+    }
+
+    #[test]
+    fn a_landed_signal_gives_its_reference_back() {
+        let fence = new_fence(3);
+        let mut line = empty_line();
+        line.settling = true;
+        assert!(line.signal_behind(fence as usize, 9));
+        assert!(line.signal_behind(fence as usize, 10));
+        assert_eq!(refs(fence), 3);
+        for item in std::mem::take(&mut line.line) {
+            match item {
+                Late::Signal(held, value) => crate::fence::set(held.as_this(), value),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(crate::fence::value(fence), 10);
+        assert_eq!(refs(fence), 1, "only the title's reference is left");
+        assert_eq!(title_release(fence), 0);
+    }
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`late`]):
@@ -9931,7 +10044,7 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                Late::Signal(fence, value) => crate::fence::set(fence.as_this(), value),
             }
         }
         if last > 0 {
