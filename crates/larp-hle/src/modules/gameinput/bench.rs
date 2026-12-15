@@ -276,6 +276,7 @@ fn start_by_itself() {
         STEADY.store(0, Relaxed);
         return;
     }
+    WORLD_SEEN.store(true, Relaxed);
     if STEADY.fetch_add(1, Relaxed) + 1 < STEADY_FRAMES {
         return;
     }
@@ -605,10 +606,46 @@ pub(super) fn watch(keys: &[KeyState]) -> bool {
 /// played as usual), at rest while a run shows its ride.
 pub(super) fn pad(first: bool, pad: PadState) -> PadState {
     if !running() {
+        if first && start_pressed() {
+            return PadState { buttons: pad.buttons | super::A, ..pad };
+        }
         return pad;
     }
     // (The push that ends the title's camera of after a load, [`frame`]: on the first pad.)
     PadState { left_y: if first && NUDGE.load(Relaxed) { 1.0 } else { 0.0 }, ..PadState::default() }
+}
+
+/// The world has been there once (the player in it, the collision around him loaded).
+static WORLD_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// `LARP_BENCH_RUNS`: until the world is first there, A is held for a moment every two
+/// seconds (from [`PRESS_AFTER`] on), which answers the title screen's "press A to start",
+/// so runs asked for need no hand on the keys. Nothing once the world has been there,
+/// nothing after [`PRESS_UNTIL`] (should the world never be seen, A is not pressed in play),
+/// and nothing without `LARP_BENCH_RUNS`.
+fn start_pressed() -> bool {
+    const PRESS_AFTER: Duration = Duration::from_secs(8);
+    const PRESS_UNTIL: Duration = Duration::from_secs(5 * 60);
+    const EVERY_MS: u128 = 2000;
+    const HELD_MS: u128 = 300;
+    static SINCE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    if runs_asked() == 0 || WORLD_SEEN.load(Relaxed) {
+        return false;
+    }
+    let since = SINCE.get_or_init(Instant::now).elapsed();
+    if since >= PRESS_UNTIL {
+        static GAVE_UP: AtomicBool = AtomicBool::new(false);
+        if !GAVE_UP.swap(true, Relaxed) {
+            tracing::warn!("benchmark: stopped pressing A after 5 minutes without the world (LARP_BENCH_RUNS); press it by hand");
+        }
+        return false;
+    }
+    let pressing = since >= PRESS_AFTER && since.as_millis() % EVERY_MS < HELD_MS;
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if pressing && !SAID.swap(true, Relaxed) {
+        tracing::info!("benchmark: pressing A at the start screen until the world is there (LARP_BENCH_RUNS)");
+    }
+    pressing
 }
 
 /// After each present of the title's: the time since the one before, while a ride is shown.
