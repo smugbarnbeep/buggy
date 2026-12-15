@@ -367,7 +367,14 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "headlights",
         aliases: &[],
         label: "Headlights (in vehicle)",
-        about: "While driving (keyboard_driving): toggles headlights (presses B; also duck if held). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        about: "While driving (keyboard_driving): toggles headlights (presses B; also duck if held; X with LARP_VEHICLE_LAYOUT=2, the game's second vehicle layout). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "vehicle_action",
+        aliases: &[],
+        label: "Vehicle interaction (X, in vehicle)",
+        about: "Only with LARP_VEHICLE_LAYOUT=2 (the game's second vehicle layout) and keyboard_driving: presses X in the driver's seat (interact, headlights; the game decides). Replaces that key's driving action, including the Shift / Ctrl lean. Unbound by default.",
         default_text: "none",
     },
     ControlMeta {
@@ -533,8 +540,16 @@ struct Bindings {
     horn_vks: Vec<u8>,
     /// Held while driving: radio / vehicle menu (presses D-pad Left). None by default.
     radio_vks: Vec<u8>,
-    /// Held while driving: headlights (presses B). None by default.
+    /// Held while driving: headlights (presses B). None by default, and none
+    /// with `LARP_VEHICLE_LAYOUT=2`, where these keys are in `vehicle_x_vks`.
     headlights_vks: Vec<u8>,
+    /// `LARP_VEHICLE_LAYOUT=2` only: held in the driver's seat, press X (the
+    /// second layout's headlights and interact). The `headlights` and
+    /// `vehicle_action` keys; empty otherwise.
+    vehicle_x_vks: Vec<u8>,
+    /// `LARP_VEHICLE_LAYOUT=2` with a `horn` key: at the wheel only that key
+    /// presses LS, not the on-foot keys bound to LS (crouch).
+    dedicated_horn: bool,
     /// Held: the mouse places the left / right stick (puzzle drag). None by default.
     left_drag_vks: Vec<u8>,
     right_drag_vks: Vec<u8>,
@@ -738,13 +753,18 @@ pub(crate) fn decode_controls(bytes: &[u8]) -> String {
 }
 
 fn key_held(keys: &[KeyState], vk: u8) -> bool {
+    keys.iter().any(|k| key_is(k, vk))
+}
+
+/// Whether the held key `k` is the key a binding `vk` names.
+fn key_is(k: &KeyState, vk: u8) -> bool {
     // `gameinput::host::keys()` intentionally omits generic VK_SHIFT/CONTROL/MENU
     // (0x10..=0x12) and reports left/right virtual keys (0xA0..=0xA5) instead.
     match vk {
-        0x10 => keys.iter().any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1)),
-        0x11 => keys.iter().any(|k| matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3)),
-        0x12 => keys.iter().any(|k| matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5)),
-        _ => keys.iter().any(|k| k.virtual_key == vk),
+        0x10 => matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1),
+        0x11 => matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3),
+        0x12 => matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5),
+        _ => k.virtual_key == vk,
     }
 }
 
@@ -867,7 +887,20 @@ fn key_list(custom: &HashMap<String, String>, names: &[&str], default: u8) -> Ve
     vec![default]
 }
 
+/// `LARP_VEHICLE_LAYOUT=2`: the player picked the game's second vehicle
+/// control layout ("Pattern 2"), where X, not B, toggles the headlights (B
+/// opens the door there). Read with the bindings; unset or any other value is
+/// the default layout.
+fn vehicle_layout_pattern2() -> bool {
+    std::env::var("LARP_VEHICLE_LAYOUT").is_ok_and(|v| v.trim() == "2")
+}
+
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
+    bindings_for_layout(custom, vehicle_layout_pattern2())
+}
+
+/// [`build_bindings`] for the default vehicle layout or Pattern 2 (`pattern2`).
+fn bindings_for_layout(custom: &HashMap<String, String>, pattern2: bool) -> Bindings {
     let key_for = |names: &[&str], default: u8| -> Vec<u8> {
         for &name in names {
             if let Some(raw) = custom.get(name) {
@@ -950,6 +983,15 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         key_for(names, 0).into_iter().filter(|&vk| vk != 0).collect()
     };
 
+    // Pattern 2 (from bizzlebug, larp-amd PR 1075): the headlights keys and the
+    // extra `vehicle_action` keys press X at the wheel.
+    let horn_vks = optional_keys(&["horn"]);
+    let mut headlights_vks = optional_keys(&["headlights"]);
+    let mut vehicle_x_vks = Vec::new();
+    if pattern2 {
+        vehicle_x_vks = std::mem::take(&mut headlights_vks);
+        vehicle_x_vks.extend(optional_keys(&["vehicle_action"]));
+    }
     Bindings {
         buttons,
         focus_vks: key_for(&["focus"], 0x14),
@@ -962,9 +1004,11 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
         walk_vks: walk_keys(custom),
-        horn_vks: optional_keys(&["horn"]),
+        dedicated_horn: pattern2 && !horn_vks.is_empty(),
+        horn_vks,
         radio_vks: optional_keys(&["radio_wheel"]),
-        headlights_vks: optional_keys(&["headlights"]),
+        headlights_vks,
+        vehicle_x_vks,
         left_drag_vks: optional_keys(&["left_stick_drag"]),
         right_drag_vks: optional_keys(&["right_stick_drag"]),
         flight: FlightBinds {
@@ -1186,6 +1230,14 @@ fn store() -> &'static Mutex<LiveStore> {
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
 
         let bindings = Arc::new(build_bindings(&custom));
+        if vehicle_layout_pattern2() {
+            tracing::info!(
+                keyboard_driving,
+                vehicle_x = ?bindings.vehicle_x_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
+                dedicated_horn = bindings.dedicated_horn,
+                "mouse & keyboard: vehicle layout Pattern 2 (LARP_VEHICLE_LAYOUT=2): headlights / vehicle_action press X at the wheel"
+            );
+        }
         if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
             tracing::info!(
                 lmb_melee,
@@ -2570,6 +2622,46 @@ fn is_mouse_vk(vk: u8) -> bool {
     matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
 }
 
+/// Pattern 2 (`LARP_VEHICLE_LAYOUT=2`): while one of `vehicle_x_vks` is held
+/// in the driver's seat (`driving`), X, and the keys and mouse buttons left for
+/// the rest of the driving controls (lean, triggers, on-foot bindings), without
+/// the `vehicle_x_vks` ones. Otherwise the input as it is and no button.
+fn take_vehicle_x<'a>(
+    cfg: &Bindings,
+    driving: bool,
+    keys: &'a [KeyState],
+    mb: u32,
+) -> (std::borrow::Cow<'a, [KeyState]>, u32, u32) {
+    let binds = &cfg.vehicle_x_vks;
+    if !driving || binds.is_empty() || !any_bound_vk_held(keys, mb, binds) {
+        return (std::borrow::Cow::Borrowed(keys), mb, 0);
+    }
+    let (rest, mb) = without_claimed(keys, mb, binds);
+    (rest, mb, X)
+}
+
+/// `keys` and `mb` without the keys and mouse buttons `binds` names (matched as
+/// [`bound_vk_held`] does: Shift is either Shift).
+fn without_claimed<'a>(
+    keys: &'a [KeyState],
+    mut mb: u32,
+    binds: &[u8],
+) -> (std::borrow::Cow<'a, [KeyState]>, u32) {
+    use std::borrow::Cow;
+    for (vk, bit) in [(0x01, MB_LEFT), (0x02, MB_RIGHT), (0x04, MB_MIDDLE), (0x05, MB_X1), (0x06, MB_X2)] {
+        if binds.contains(&vk) {
+            mb &= !bit;
+        }
+    }
+    let claimed = |k: &KeyState| binds.iter().any(|&vk| key_is(k, vk));
+    let rest = if keys.iter().any(claimed) {
+        Cow::Owned(keys.iter().copied().filter(|k| !claimed(k)).collect())
+    } else {
+        Cow::Borrowed(keys)
+    };
+    (rest, mb)
+}
+
 /// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings
 /// (useful in scripted vehicle seats where the game expects normal prompts).
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
@@ -2608,6 +2700,8 @@ fn eval_buttons(
                         || cfg.headlights_vks.contains(&vk)))
                 && bound_vk_held(keys, mb, vk)
         })
+        // Pattern 2 with a horn key: only that key honks at the wheel, not crouch (LS).
+        .filter(|&&(_, bit)| !(in_vehicle && cfg.dedicated_horn && bit == LEFT_STICK))
         .fold(0u32, |all, &(_, bit)| all | bit);
     if in_vehicle {
         if any_bound_vk_held(keys, mb, &cfg.horn_vks) {
@@ -2826,13 +2920,6 @@ fn stronger(key: f32, mouse: f32) -> f32 {
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
-    let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
 
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
@@ -2846,13 +2933,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         0
     };
-    let on_any = |vks: &[u8]| -> f32 {
-        if any_bound_vk_held(keys, mb, vks) {
-            1.0
-        } else {
-            0.0
-        }
-    };
 
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
@@ -2862,6 +2942,25 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         crate::vehicle::Seat::None
     };
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
+    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    // Pattern 2's X keys first: what they take is not also lean, a trigger or
+    // an on-foot binding.
+    let (remaining, mb, vehicle_buttons) = take_vehicle_x(&cfg, driving && !cinematic && !wheel_open, keys, mb);
+    let keys = remaining.as_ref();
+    let on = |vk: u8| -> f32 {
+        if key_held(keys, vk) {
+            1.0
+        } else {
+            0.0
+        }
+    };
+    let on_any = |vks: &[u8]| -> f32 {
+        if any_bound_vk_held(keys, mb, vks) {
+            1.0
+        } else {
+            0.0
+        }
+    };
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
@@ -2886,12 +2985,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         crate::mousehook::clear_motion();
     }
 
-    let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
+    buttons |= vehicle_buttons;
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     if wheel > 0 {
@@ -3308,6 +3407,124 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
     }
 
+    /// The driver's seat (gameplay camera, wheel closed) as `mnk_pad` handles
+    /// it: Pattern 2's X keys first, then the buttons and the driving
+    /// overrides. Buttons, LT, RT and the left stick's Y (the lean).
+    fn driving_input(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (u32, f32, f32, f32) {
+        let (rest, mb, x) = take_vehicle_x(cfg, true, keys, mb);
+        let mut buttons = x | eval_buttons(cfg, &rest, mb, true, false, false);
+        let (mut lt, mut rt, mut y) = (0.0, 0.0, 0.0);
+        apply_driving_overrides(cfg, &rest, mb, false, false, &mut buttons, &mut lt, &mut rt, &mut y);
+        (buttons, lt, rt, y)
+    }
+
+    /// On foot as `mnk_pad` handles it (no X keys taken).
+    fn on_foot_input(cfg: &Bindings, keys: &[KeyState], mb: u32) -> u32 {
+        let (rest, mb, x) = take_vehicle_x(cfg, false, keys, mb);
+        x | eval_buttons(cfg, &rest, mb, false, false, false)
+    }
+
+    /// larp-amd issue 1143: on the game's second vehicle layout (Pattern 2) B
+    /// opens the door and X toggles the headlights. `LARP_VEHICLE_LAYOUT=2`
+    /// makes the headlights key press X; the default layout keeps B.
+    #[test]
+    fn the_headlights_key_presses_b_on_the_default_layout_and_x_on_pattern2() {
+        let ini = parse_ini_text("headlights=H\n");
+        let default = bindings_for_layout(&ini, false);
+        let pattern2 = bindings_for_layout(&ini, true);
+        assert_eq!((default.headlights_vks.as_slice(), default.vehicle_x_vks.as_slice()), (&[b'H'][..], &[][..]));
+        assert_eq!((pattern2.headlights_vks.as_slice(), pattern2.vehicle_x_vks.as_slice()), (&[][..], &[b'H'][..]));
+        assert_eq!(driving_input(&default, &[ks(b'H')], 0).0, B);
+        assert_eq!(driving_input(&pattern2, &[ks(b'H')], 0).0, X);
+        // On foot H has no binding on either layout.
+        assert_eq!(on_foot_input(&default, &[ks(b'H')], 0), 0);
+        assert_eq!(on_foot_input(&pattern2, &[ks(b'H')], 0), 0);
+        // Nothing else at the wheel changes: Space is the handbrake (A), W the gas.
+        for cfg in [&default, &pattern2] {
+            assert_eq!(driving_input(cfg, &[ks(0x20), ks(b'W')], 0), (A, 0.0, 1.0, 0.0));
+        }
+    }
+
+    /// massa-bixo's controls in larp-amd issue 1143: headlights on M, which is
+    /// also the map on foot. At the wheel M is only the headlights (B or X).
+    #[test]
+    fn a_headlights_key_with_an_on_foot_binding_is_only_the_headlights_at_the_wheel() {
+        let ini = parse_ini_text("jump=J\nheadlights=M\nmap=M\n");
+        for (pattern2, lights) in [(false, B), (true, X)] {
+            let cfg = bindings_for_layout(&ini, pattern2);
+            assert_eq!(driving_input(&cfg, &[ks(b'M')], 0).0, lights, "pattern2 {pattern2}");
+            assert_eq!(on_foot_input(&cfg, &[ks(b'M')], 0), MENU, "pattern2 {pattern2}");
+            // The on-foot X key (jump J) is X in both.
+            assert_eq!(driving_input(&cfg, &[ks(b'J')], 0).0, X, "pattern2 {pattern2}");
+        }
+    }
+
+    /// `vehicle_action` (Pattern 2 only): an extra X key at the wheel. Bound to
+    /// Shift it interacts from the car instead of leaning; Ctrl still leans.
+    #[test]
+    fn vehicle_action_presses_x_instead_of_the_lean_on_pattern2_only() {
+        let ini = parse_ini_text("headlights=H\nvehicle_action=Shift\n");
+        let pattern2 = bindings_for_layout(&ini, true);
+        assert_eq!(pattern2.vehicle_x_vks, vec![b'H', 0x10]);
+        for vk in [0xA0, 0xA1] {
+            assert_eq!(driving_input(&pattern2, &[ks(vk)], 0), (X, 0.0, 0.0, 0.0));
+            // The other keys held with it keep their driving actions.
+            assert_eq!(driving_input(&pattern2, &[ks(vk), ks(b'W'), ks(0x20)], 0), (X | A, 0.0, 1.0, 0.0));
+        }
+        assert_eq!(driving_input(&pattern2, &[ks(0xA2)], 0), (0, 0.0, 0.0, -1.0));
+        // On foot Shift is still sprint (A).
+        assert_eq!(on_foot_input(&pattern2, &[ks(0xA0)], 0), A);
+        // The default layout has no vehicle_action: Shift leans, H is B.
+        let default = bindings_for_layout(&ini, false);
+        assert!(default.vehicle_x_vks.is_empty());
+        assert_eq!(driving_input(&default, &[ks(0xA0)], 0), (0, 0.0, 0.0, 1.0));
+        assert_eq!(driving_input(&default, &[ks(b'H')], 0).0, B);
+        // Pattern 2 without vehicle_action: Shift leans as before.
+        let lean = bindings_for_layout(&parse_ini_text("vehicle_action=none\n"), true);
+        assert_eq!(driving_input(&lean, &[ks(0xA0)], 0), (0, 0.0, 0.0, 1.0));
+    }
+
+    /// Pattern 2 with a horn key: only that key honks at the wheel, not crouch
+    /// (also LS). Without a horn key, or on the default layout, crouch is LS.
+    #[test]
+    fn a_horn_key_on_pattern2_keeps_crouch_from_honking_at_the_wheel() {
+        let ini = parse_ini_text("crouch=C\nlook_behind=Z\nhorn=Mouse3\n");
+        let pattern2 = bindings_for_layout(&ini, true);
+        assert!(pattern2.dedicated_horn);
+        assert_eq!(driving_input(&pattern2, &[ks(b'C')], 0).0, 0);
+        assert_eq!(driving_input(&pattern2, &[], MB_MIDDLE).0, LEFT_STICK);
+        assert_eq!(on_foot_input(&pattern2, &[ks(b'C')], 0), LEFT_STICK);
+        let default = bindings_for_layout(&ini, false);
+        assert!(!default.dedicated_horn);
+        assert_eq!(driving_input(&default, &[ks(b'C')], 0).0, LEFT_STICK);
+        assert_eq!(driving_input(&default, &[], MB_MIDDLE).0, LEFT_STICK);
+        let no_horn = bindings_for_layout(&parse_ini_text("crouch=C\nlook_behind=Z\nhorn=none\n"), true);
+        assert!(!no_horn.dedicated_horn);
+        assert_eq!(driving_input(&no_horn, &[ks(b'C')], 0).0, LEFT_STICK);
+    }
+
+    /// A mouse button or one side's Shift as a Pattern 2 X key: taken from the
+    /// driving controls only at the wheel, and only the side it names.
+    #[test]
+    fn pattern2_mouse_buttons_and_side_specific_keys_are_taken_only_at_the_wheel() {
+        let cfg = bindings_for_layout(&parse_ini_text("headlights=Mouse4\nvehicle_action=LShift\n"), true);
+        // Mouse4 is X at the wheel, not also its unbound LB.
+        assert_eq!(driving_input(&cfg, &[], MB_X1).0, X);
+        // Left Shift is taken (no lean), right Shift still leans.
+        assert_eq!(driving_input(&cfg, &[ks(0xA0)], 0), (X, 0.0, 0.0, 0.0));
+        assert_eq!(driving_input(&cfg, &[ks(0xA1)], 0), (0, 0.0, 0.0, 1.0));
+        // LMB with it still fires RB.
+        assert_eq!(driving_input(&cfg, &[ks(0xA0)], MB_LEFT).0, X | RIGHT_SHOULDER);
+        // On foot (and in the other seats) nothing is taken: Mouse4 is LB.
+        let shift = [ks(0xA0)];
+        let (rest, mb, x) = take_vehicle_x(&cfg, false, &shift, MB_X1);
+        assert_eq!((rest.len(), mb, x), (1, MB_X1, 0));
+        assert_eq!(on_foot_input(&cfg, &[], MB_X1), LEFT_SHOULDER);
+        // The default layout: Mouse4 is the headlights (B) at the wheel.
+        let default = bindings_for_layout(&parse_ini_text("headlights=Mouse4\n"), false);
+        assert_eq!(driving_input(&default, &[], MB_X1).0, B);
+    }
+
     /// W / S drive only with keyboard_driving on (#2278); their help says so.
     #[test]
     fn the_gas_and_brake_rows_name_the_keyboard_driving_toggle() {
@@ -3480,6 +3697,8 @@ mod tests {
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
             headlights_vks: Vec::new(),
+            vehicle_x_vks: Vec::new(),
+            dedicated_horn: false,
             left_drag_vks: Vec::new(),
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),
