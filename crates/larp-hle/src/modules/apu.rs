@@ -264,10 +264,10 @@ unsafe impl Send for Job {}
 
 /// Pure helper for env opt-out parsing (`LARP_AUDIO_OFFLOAD` / `LARP_APU_ASYNC`).
 fn async_enabled_from(global: Option<&str>, module: Option<&str>) -> bool {
-    global.is_some_and(|v| v.trim() == "1") && module.is_none_or(|v| v.trim() != "0")
+    global.is_none_or(|v| v.trim() == "1") && module.is_none_or(|v| v.trim() != "0")
 }
 
-/// `LARP_AUDIO_OFFLOAD` / `LARP_APU_ASYNC` (explicit opt-in); disabled by
+/// `LARP_AUDIO_OFFLOAD` / `LARP_APU_ASYNC` (on by default); disabled by
 /// default in unit tests unless a test explicitly enables async mode.
 fn asynchronous() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -752,7 +752,7 @@ pub extern "system" fn XApuEnqueueCommand(
     }
     drop(state);
     if let Some(t0) = diag_t0 {
-        super::audio::diag::record_apu(t0.elapsed().as_micros() as u64);
+        super::audio::diag::record_apu(false, t0.elapsed().as_micros() as u64);
     }
     S_OK
 }
@@ -1704,8 +1704,8 @@ mod tests {
 
     #[test]
     fn opt_out_env_disables_async_offload() {
-        assert!(!async_enabled_from(None, None));
-        assert!(!async_enabled_from(None, Some("1")));
+        assert!(async_enabled_from(None, None));
+        assert!(async_enabled_from(None, Some("1")));
         assert!(!async_enabled_from(Some("off"), Some("1")));
         assert!(async_enabled_from(Some("1"), Some("1")));
         assert!(!async_enabled_from(Some("0"), None));

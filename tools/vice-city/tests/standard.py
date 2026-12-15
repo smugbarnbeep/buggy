@@ -1,4 +1,4 @@
-"""Windows smoke test for the optional AMD 4.7.3 launcher.
+"""Windows smoke test for the optional AMD 4.7.4 launcher.
 
 Run from the checkout with Python 3 and Windows PowerShell 5.1:
     python tools/vice-city/tests/standard.py <stock-folder> <compiled-larp.exe>
@@ -70,7 +70,7 @@ def check_routes(root):
     probe.write_text(prefix + """
 [ordered]@{
     runtime = Split-Path -Leaf $runtime
-    m3 = "$env:LARP_X3D_PIPELINES,$env:LARP_SEND_AS_PREPARED,$env:LARP_SEND_AS_PREPARED_PARTS,$env:LARP_SEND_AS_PREPARED_MIN_WEIGHT,$env:LARP_RECORD_SPREAD,$env:LARP_THIN_THREADS,$env:LARP_THIN_PRIORITY,$env:LARP_RECORD_PRIORITY"
+    m3 = "$env:LARP_X3D_PIPELINES,$env:LARP_SEND_AS_PREPARED,$env:LARP_SEND_AS_PREPARED_PARTS,$env:LARP_SEND_AS_PREPARED_MIN_WEIGHT,$env:LARP_RECORD_SPREAD,$env:LARP_THIN_THREADS,$env:LARP_THIN_PRIORITY,$env:LARP_RECORD_PRIORITY,$env:LARP_PIPELINE_WORKERS"
     layout = $env:LARP_VEHICLE_LAYOUT
     speed = $env:LARP_SPEED_VIGNETTE
     aim = $env:LARP_AIM_VIGNETTE
@@ -89,7 +89,7 @@ def check_routes(root):
 """, encoding="utf-8-sig")
 
     def route(layout=None, speed=None, aim=None, hdr=None, white=None, threads="max",
-              *, m3="1,1,3,512,1,8,normal,off", windows=None, indirect=None, pacing=None, mvfg=None, wait=None,
+              *, m3="1,1,3,256,1,8,normal,off,8", windows=None, indirect=None, pacing=None, mvfg=None, wait=None,
               speaker="0", police="0", speaker_db="0"):
         runtime = "larp-vice.exe"
         expected = dict(runtime=runtime, m3=m3, layout=layout, speed=speed, aim=aim, hdr=hdr,
@@ -114,9 +114,9 @@ def check_routes(root):
     controls = root / "controls.ini"
     game = root / "data/7952987A/settings.ini"
     originals = {path: path.read_bytes() for path in (game, options, controls)}
-    route()
-    save("launcher:exp_balanced=off")
-    route(m3=",,,,,,,on")
+    route(windows="1", indirect="1")
+    save("launcher:exp_indirect_draw_budget=off;launcher:exp_window_cull_order=off;launcher:exp_balanced=off")
+    route(m3=",,,,,,,on,")
     save("launcher:exp_balanced=on")
     save("launcher:exp_ds_speaker=on")
     route(speaker="1")
@@ -129,12 +129,12 @@ def check_routes(root):
     previous = state.read_bytes()
     state.write_text("x\nadvanced = DS_SPEAKER=1;LARP_DS_POLICE_RADIO=1;DS_SPEAKER_GAIN_DB=6\n",
                      encoding="ascii")
-    route()
+    route(windows="1", indirect="1")
     state.write_bytes(previous)
     save("launcher:exp_window_cull_order=on")
     route(windows="1")
     save("launcher:exp_window_cull_order=off;launcher:exp_indirect_draw_budget=on")
-    route(indirect="1", wait="8")
+    route(indirect="1", wait=None)
     check(options.read_bytes() == originals[options], "Temporary wait budget changed options.ini")
     options.write_bytes(originals[options].replace(b"pipeline_wait = full", b"pipeline_wait = 4"))
     route(indirect="1", wait="4")
@@ -146,7 +146,7 @@ def check_routes(root):
         route(mvfg=multiplier)
         check(game.read_bytes() == originals[game], "MVFG changed the saved frame generator")
     save("launcher:exp_window_cull_order=on;launcher:exp_indirect_draw_budget=on;launcher:exp_frame_pacing=on")
-    route(windows="1", indirect="1", pacing="1", mvfg="4", wait="8")
+    route(windows="1", indirect="1", pacing="1", mvfg="4", wait=None)
     save("launcher:exp_window_cull_order=off;launcher:exp_indirect_draw_budget=off;"
          "launcher:exp_frame_pacing=off;launcher:exp_mvfg=off")
     route()
@@ -209,13 +209,19 @@ def exercise(stock, companion, root):
     for name in ("theme.ps1", "launcher2.ps1", "vice-launch.ps1", "save-manager.ps1",
                  "save-manager-ui.ps1", "vice-logo.png", "vice-sunset.png", "vice-city.ico"):
         shutil.copyfile(SOURCE / name, package / name)
+    shutil.copytree(stock / "bin/shader-replace", binary / "shader-replace")
+    initial = snapshot(binary)
+    assets = companion.parent
+    for folder in ("n8","shadow-fixes"):
+        shutil.copytree(assets / folder, package / folder)
+    shutil.copyfile(SOURCE / "shadow-fixes.ps1", package / "shadow-fixes.ps1")
     shutil.copyfile(companion, package / "larp-vice.exe")
     theme = package / "theme.ps1"
     check_guard(root, binary / "launcher-options.json")
     check_guard(root, binary / "launcher2.ps1")
     powershell(root, theme, "-ShortcutDirectory", str(root))
-    link = root / "LARP Vice City M3.lnk"
-    check(link.is_file(), "Missing M3 shortcut")
+    link = root / "LARP Vice City N8.lnk"
+    check(link.is_file(), "Missing N8 shortcut")
     check(controls.read_bytes() == original_keys, "Installation changed existing bindings")
     check((binary / "larp-vice.exe").read_bytes() == companion.read_bytes(), "Wrong companion")
     check_routes(root)

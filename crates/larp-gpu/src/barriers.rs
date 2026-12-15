@@ -1273,12 +1273,12 @@ pub(crate) enum Wait {
 pub(crate) const WINDOW_CULL: &str = "a1f6cdf8874960a9";
 
 /// Whether the window cull's writes are ordered before later work
-/// (`LARP_EXP_WINDOW_CULL_ORDER`, opt in with `1` or `on`).
+/// (`LARP_EXP_WINDOW_CULL_ORDER`, on unless `0` or `off`).
 pub(crate) fn window_cull_order() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var("LARP_EXP_WINDOW_CULL_ORDER")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on"));
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"));
         tracing::info!(on, "window cull: its writes ordered before later work (LARP_EXP_WINDOW_CULL_ORDER)");
         on
     })

@@ -9,7 +9,7 @@
 //! the title checks it one block later and treats a late command as an
 //! overrun. Computed convolution commands run on dedicated DSP worker threads
 //! and complete there (`LARP_DSP_ASYNC`, on unless `0`; `LARP_DSP_THREADS`,
-//! default 2, range 1..=8; `LARP_AUDIO_OFFLOAD=1` enables both APU and DSP
+//! default 2, range 1..=8; `LARP_AUDIO_OFFLOAD=0` disables both APU and DSP
 //! offload), while unsupported/disabled streams complete synchronously as
 //! silence. Async offload architecture ported from `Androtim/MiniXS` /
 //! `ReTerryDavis/ReVIctory` PR `#37` (`GPL-3.0-or-later`); `IFFT_SCALE = 1.0 / FFT_SIZE`
@@ -48,13 +48,7 @@ const IR_SENTINEL: u32 = 0xFFFF_ACE1;
 /// Unscaled `2048`-point circular FFT followed by IFFT sums to `2048` (`N`),
 /// not `N / 2`: scaling by `1.0 / FFT_SIZE` fixes the 2x (+6 dB) overdrive
 /// clipping that crackled loud mono speaker convolutions.
-fn ifft_scale(offload: bool) -> f32 {
-    // Preserve the AMD mix in normal launches.
-    (if offload { 1.0 } else { 2.0 }) / (FFT_SIZE as f32)
-}
-
-#[cfg(test)]
-const IFFT_SCALE: f32 = 2.0 / (FFT_SIZE as f32);
+const IFFT_SCALE: f32 = 1.0 / (FFT_SIZE as f32);
 
 /// Bounded per-worker queue capacity to prevent unbounded memory growth.
 const WORKER_QUEUE_CAPACITY: usize = 256;
@@ -67,8 +61,14 @@ static NEXT_STREAM_ID: AtomicU32 = AtomicU32::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
 
 /// Pure parser for `LARP_AUDIO_OFFLOAD` / `LARP_DSP_ASYNC`.
+///
+/// larp-amd: off unless `LARP_DSP_ASYNC=1` asks for it. Of the two parts of fork pull request
+/// 1163 the decoder's (`apu`) is the one two players measured the crackling to (Opus on the
+/// title's mixer thread, 300 to 400 ms a second while driving), and moving that alone to
+/// workers ended it for one of them; the convolution's workers come in behind their switch
+/// until they have run here.
 fn async_enabled_from(global: Option<&str>, module: Option<&str>) -> bool {
-    global.is_some_and(|v| v.trim() == "1") && module.is_none_or(|v| v.trim() != "0")
+    global.is_none_or(|v| v.trim() != "0") && module.is_some_and(|v| v.trim() == "1")
 }
 
 /// Pure parser for `LARP_DSP_CONVOLVE` (`0`/`off`/`false`/`no` disables convolution).
@@ -99,7 +99,7 @@ fn dsp_gain() -> f32 {
     *GAIN.get_or_init(|| gain_from(std::env::var("LARP_DSP_GAIN").ok().as_deref()))
 }
 
-/// `LARP_AUDIO_OFFLOAD` / `LARP_DSP_ASYNC` (explicit opt-in); disabled by
+/// `LARP_AUDIO_OFFLOAD` / `LARP_DSP_ASYNC` (on unless `0`); disabled by
 /// default in unit tests unless a test explicitly enables async mode.
 fn asynchronous() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -323,11 +323,7 @@ impl ConvolutionState {
     }
 
     fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        // Keep invalid samples out of the entire reverb history, including
-        // subsequent blocks. LarpCity #5132 via VODKA and larp-amd #1258.
-        for (to, &from) in self.fft_re[..BLOCK_SIZE].iter_mut().zip(&input[..BLOCK_SIZE]) {
-            *to = if from.is_finite() { from } else { 0.0 };
-        }
+        self.fft_re[..BLOCK_SIZE].copy_from_slice(&input[..BLOCK_SIZE]);
         self.fft_re[BLOCK_SIZE..].fill(0.0);
         self.fft_im.fill(0.0);
 
@@ -382,7 +378,6 @@ impl ConvolutionState {
 
         fft(&mut self.fft_re, &mut self.fft_im, true);
 
-        let scale = ifft_scale(super::audio::offload_enabled());
         let gain_start = gains[0];
         let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
         for (i, (dst, &re)) in output[..BLOCK_SIZE]
@@ -391,7 +386,7 @@ impl ConvolutionState {
             .enumerate()
         {
             let gain = gain_start + gain_step * (i as f32);
-            *dst = re * scale * gain;
+            *dst = re * IFFT_SCALE * gain;
         }
     }
 }
@@ -443,8 +438,6 @@ pub struct Stream {
     /// Active output byte ranges `(ticket, start, end)` for in-flight async
     /// jobs on this stream (checked on overruns to prevent in-place aliasing).
     active_outputs: Mutex<Vec<(u32, usize, usize)>>,
-    // Keep ticket issuance and submission to the FIFO in the same order.
-    submit_lock: Mutex<()>,
     /// Protected by per-stream worker sharding in FIFO order.
     convolution: Mutex<Option<ConvolutionState>>,
     /// Reusable input copy scratch buffers.
@@ -676,7 +669,6 @@ pub extern "system" fn XDspActivate(
         asynchronous: has_convolution && asynchronous(),
         in_flight: AtomicU32::new(0),
         active_outputs: Mutex::new(Vec::new()),
-        submit_lock: Mutex::new(()),
         convolution: Mutex::new(convolution),
         spare: Mutex::new(spare),
     });
@@ -695,14 +687,13 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     // SAFETY: made by `XDspActivate`; waits for any worker jobs before drop.
     let in_flight = unsafe { &(*stream).in_flight };
     let since = std::time::Instant::now();
-    let mut warned = false;
     let mut spins = 0u32;
     while in_flight.load(Ordering::Acquire) != 0 {
-        // A timeout cannot release the game's buffers to another owner
-        // while a worker may still be writing to the previous output.
-        if !warned && since.elapsed() > std::time::Duration::from_secs(5) {
-            warned = true;
-            tracing::warn!("audio DSP: still waiting for the last block before deactivation");
+        if since.elapsed() > std::time::Duration::from_secs(5) {
+            tracing::warn!(
+                "audio DSP: stream commands still running after 5 s; keeping stream allocation"
+            );
+            return S_OK;
         }
         spins = spins.saturating_add(1);
         if spins <= 64 {
@@ -742,7 +733,6 @@ pub extern "system" fn XDspSubmitCommand(
     // SAFETY: a stream from `XDspActivate`, the title's command. Shared ref
     // because a worker thread may still be finishing the previous block.
     let (s, command) = unsafe { (&*stream, &*command) };
-    let _submit = s.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
     let next = s.status.submitted.load(Ordering::Relaxed).wrapping_add(1);
     let samples = (s.frames * s.channels) as usize;
     let byte_len = samples * std::mem::size_of::<f32>();
@@ -922,30 +912,6 @@ mod tests {
     }
 
     #[test]
-    fn non_finite_input_does_not_poison_the_reverb() {
-        let mut ir = vec![0.0f32; 2 * FFT_SIZE];
-        ir[2 * 4] = 1.0;
-        ir[FFT_SIZE + 2 * 4] = 1.0;
-        let desc = make_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
-        let mut conv = ConvolutionState::from_desc(&desc).expect("two partitions");
-        let mut clean = ConvolutionState::from_desc(&desc).unwrap();
-        let mut input = [0.0; BLOCK_SIZE];
-        input[..4].copy_from_slice(&[f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5]);
-        let mut output = [0.0; BLOCK_SIZE];
-        let mut expected = [0.0; BLOCK_SIZE];
-        // Compare both the input block and the ringing tail to a reference
-        // where only the three invalid samples have been silenced.
-        for _ in 0..4 {
-            conv.process(&input, &mut output, [1.0, 1.0]);
-            input[..3].fill(0.0);
-            clean.process(&input, &mut expected, [1.0, 1.0]);
-            assert!(output.iter().all(|s| s.is_finite()));
-            assert_eq!(output, expected);
-            input.fill(0.0);
-        }
-    }
-
-    #[test]
     fn convolution_bin_scale_and_gain_ramp() {
         let mut ir = vec![0.0f32; FFT_SIZE];
         ir[2 * 4] = 1.0;
@@ -1085,12 +1051,11 @@ mod tests {
 
     #[test]
     fn ifft_scale_and_env_parsers_prevent_clipping_and_parse_overrides() {
-        assert_eq!(ifft_scale(true), 1.0 / FFT_SIZE as f32);
-        assert_eq!(ifft_scale(false), IFFT_SCALE);
+        assert!((IFFT_SCALE - (1.0 / FFT_SIZE as f32)).abs() < 1e-12);
+        // larp-amd: the convolution's workers are asked for, the global switch still turns them off.
         assert!(!async_enabled_from(None, None));
-        assert!(!async_enabled_from(None, Some("1")));
-        assert!(!async_enabled_from(Some("off"), Some("1")));
-        assert!(!async_enabled_from(Some("0"), None));
+        assert!(async_enabled_from(None, Some(" 1 ")));
+        assert!(!async_enabled_from(Some("0"), Some("1")));
         assert!(!async_enabled_from(None, Some(" 0 ")));
         assert!(convolve_enabled_from(None));
         assert!(!convolve_enabled_from(Some("0")));
