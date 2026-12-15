@@ -3255,7 +3255,7 @@ pub(crate) fn heap_kind(resource: &ID3D12Resource) -> String {
 /// report names the allocations a page fault hit; with NVIDIA's Aftermath
 /// on (`crate::aftermath`, a build with the `aftermath` feature), whose dump names the resource a faulting
 /// address lay in, alive or destroyed; with `LARP_D3D12_DEBUG` set (not to
-/// `0`), so that the debug layer's messages say which object they mean; or
+/// `0`, `off` or `false`), so that the debug layer's messages say which object they mean; or
 /// with `LARP_NAME_OBJECTS` set (in every build), for a report taken
 /// outside the program: the same dump
 /// through Nsight's crash-dump monitor (under vkd3d-proton the names reach
@@ -3275,7 +3275,8 @@ pub(crate) fn names_on() -> bool {
             || aftermath_wanted()
             || std::env::var_os("LARP_NAME_OBJECTS").is_some()
             // The debug layer's messages name the queues and a resource by address.
-            || std::env::var_os("LARP_D3D12_DEBUG").is_some_and(|v| v.to_str().is_none_or(|v| v.trim() != "0"))
+            || std::env::var("LARP_D3D12_DEBUG")
+                .is_ok_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | ""))
     })
 }
 
