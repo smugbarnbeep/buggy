@@ -39,7 +39,10 @@
 //!   ([`install`]).
 //! - the join's end, 0x145098990 `mov dword [rcx+0x48],0` (`c7 41 48 00 00
 //!   00 00`, then `eb b3` checked): reached after the wait and from the `je`
-//!   at 0x14509897c, never into its middle; rcx = the graph.
+//!   at 0x14509897c, never into its middle; rcx = the graph. Hooked with
+//!   `callhook::hook_inline`: there rsp is 0 mod 16 (an entry's 8, less
+//!   `push rsi; sub rsp,0x20`), and `hook_entry`'s thunk, made for the 8 of
+//!   an entry, would call [`ended`] on a stack off by 8.
 //! - read only, as evidence for the pool layout: `Job_CreatePoolN`
 //!   0x14582cab0 (pool i at 0x1471bfd00 + i*0x40), `Job_PoolPop` 0x144d9d9f0
 //!   (levels +0x18, queues +8, 0x6008 bytes a level), the queue-empty test
@@ -581,8 +584,9 @@ unsafe fn setup(base: usize, mut mode: Mode) -> bool {
     {
         MARK_MS.store(v.clamp(1, 1000), Relaxed);
     }
+    // Inside the function (rsp 0 mod 16 there): the thunk that aligns.
     // SAFETY: the caller's promise; the bytes are compared again there.
-    if let Err(e) = unsafe { callhook::hook_entry(base + WAIT_END, &WAIT_END_BYTES, ended) } {
+    if let Err(e) = unsafe { callhook::hook_inline(base + WAIT_END, &WAIT_END_BYTES, ended) } {
         // Without the end the durations are missing; the wake itself would
         // still work, but a switch that cannot show its effect is refused.
         refused(&format!("the join's end at 0x145098990 not hooked ({e})"));
