@@ -21,6 +21,7 @@
         "All of it: {0}": "Tudo: {0}",
 
         "The releases could not be asked for: {0}": "Não foi possível consultar as versões: {0}",
+        "GitHub refused the query ({0}). It answers 60 an hour for one address, and a VPN or a shared connection uses them up. Try again in an hour, or get the zip from {1}, unpack it into a new folder and move data, cache, game-dir.txt, options.ini, launcher.ini and controls.ini over.": "O GitHub recusou a consulta ({0}). Ele responde 60 consultas por hora para cada endereço, e uma VPN ou uma conexão compartilhada as esgota. Tente de novo em uma hora, ou baixe o zip em {1}, descompacte numa pasta nova e mova para lá data, cache, game-dir.txt, options.ini, launcher.ini e controls.ini.",
         "You have the newest release ({0}).": "Você já tem a versão mais nova ({0}).",
         "Updates are off in this folder (no-update.txt): it holds a build under test.": "As atualizações estão desativadas nesta pasta (no-update.txt): ela contém uma build em teste.",
         "Release {0} is out. The game is running: close it first, then press the button again.": "A versão {0} foi lançada. O jogo está aberto: feche-o primeiro e depois clique no botão de novo.",

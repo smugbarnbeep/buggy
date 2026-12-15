@@ -129,7 +129,13 @@ $ini = Join-Path $Root 'options.ini'
 $state = Join-Path $Root 'launcher.ini'
 $settingsFile = Join-Path $Root 'data\7952987A\settings.ini'
 $gameDirFile = Join-Path $Root 'game-dir.txt'
-$controlsFile = Join-Path $Root 'controls.ini'
+# The game plays the first controls.ini it can read: the main folder's, then the one beside larp.exe, then the
+# one beside settings.ini (mouse.rs, controls_candidates). The launcher shows and saves that same file, so keys
+# kept in bin (where 4.6 had them) stay the layout; saving to the main folder would put a second file before it
+# and every key it does not name would fall back. With no file yet, the main folder gets it.
+$controlsFile = @((Join-Path $Root 'controls.ini'), (Join-Path $PSScriptRoot 'controls.ini'), (Join-Path $Root 'data\7952987A\controls.ini')) |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $controlsFile) { $controlsFile = Join-Path $Root 'controls.ini' }
 $benchDir = Join-Path $Root 'data\benchmark'
 # the routes given with the package, beside larp.exe; one of the data folder with the same number is played in its place
 $givenDir = Join-Path $PSScriptRoot 'benchmark'
@@ -508,7 +514,13 @@ function Find-Update {
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
         $rel = Invoke-RestMethod -Uri $UpdateFrom -Headers @{ 'User-Agent' = 'larp-amd-launcher' } -TimeoutSec 20
-    } catch { return "The releases could not be asked for: $($_.Exception.Message)" }
+    } catch {
+        # GitHub answers a query without a sign-in 60 times an hour for one address; past that (a VPN, a shared
+        # connection, many checks) it refuses with 403 or 429 (issue 1167)
+        $code = try { [int]$_.Exception.Response.StatusCode } catch { 0 }
+        if ($code -in 403, 429) { return "GitHub refused the query ($code). It answers 60 an hour for one address, and a VPN or a shared connection uses them up. Try again in an hour, or get the zip from $releasesPage, unpack it into a new folder and move data, cache, game-dir.txt, options.ini, launcher.ini and controls.ini over." }
+        return "The releases could not be asked for: $($_.Exception.Message)"
+    }
     $new = ([string]$rel.tag_name) -replace '^amd-', ''
     $asset = @($rel.assets | Where-Object { $_.name -match '\.zip$' }) | Select-Object -First 1
     if (-not $new -or -not $asset) { return 'page' }
@@ -1288,6 +1300,7 @@ function System-Info {
     $l = @("graphics: $gpu$(if ($vram) { ", $vram GB" })$(if ($driver) { ", driver $driver" })")
     if ($cpu) { $l += "cpu:      $($cpu.Name.Trim()), $($cpu.NumberOfLogicalProcessors) threads" }
     if ($ram) { $l += "ram:      $ram GB" }
+    $l += "controls: $(if (Test-Path -LiteralPath $controlsFile) { $controlsFile.Substring($Root.Length).TrimStart('\') } else { 'no controls.ini (the Classic PC layout)' })"
     if ($commitGb) { $l += "commit:   $commitGb GB (RAM plus page file; page file $(if ($pageFixed) { 'of a fixed size' } else { 'sized by Windows' }))" }
     try { $os = Get-CimInstance Win32_OperatingSystem; $l += "windows:  $($os.Caption) (build $($os.BuildNumber))" } catch { }
     $l += "console:  Xbox Series $(if ($values['state:console'] -eq 's') { 'S' } else { 'X' })"
