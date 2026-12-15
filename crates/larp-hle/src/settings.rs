@@ -111,6 +111,8 @@ impl Opt {
                     Target::Upscaler | Target::FrameGenerator => {
                         larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
                     }
+                    // left at default, the language is that of Windows (i18n::initialize)
+                    Target::Language => larp_core::i18n::text("menu.default.system_language").to_owned(),
                     _ => display_choice(self.def.target, ours),
                 };
                 format!("{default_word} ({ours_label})")

@@ -263,27 +263,27 @@ pub fn status() -> String {
     // for frame generation wait until a run without it.
     if crate::xefg::presents() {
         if !crate::xefg::generating_named() {
-            return "Intel XeSS frame generation runs this session (its swap chain presents); the generator named now takes over at the next start.".to_owned();
+            return larp_core::i18n::text("fg.xess.session").to_owned();
         }
         if !crate::xefg::by_variable() {
             // Named in the menu: its frame generation entry is XeSS's multiplier, changed while it runs.
             return match crate::xefg::status() {
-                Some((version, shown)) => format!("Intel XeSS {version} {shown}x generates."),
+                Some((version, shown)) => larp_core::i18n::format("fg.xess.generates", &[&version, &shown]),
                 None if asked_count() == 0 => String::new(),
                 None if crate::dlss::told() == crate::dlss::OWN => {
-                    "Intel XeSS frame generation needs FSR or DLSS: set the upscaler to one of them.".to_owned()
+                    larp_core::i18n::text("fg.xess.needs_upscaler").to_owned()
                 }
-                None => "Intel XeSS frame generation is waiting for the upscaler's frames.".to_owned(),
+                None => larp_core::i18n::text("fg.xess.waiting").to_owned(),
             };
         }
         return match crate::xefg::status() {
             Some((version, shown)) => {
-                format!("Intel XeSS {version} {shown}x generates (chosen in the launcher); these entries count in a run without it.")
+                larp_core::i18n::format("fg.xess.launcher_generates", &[&version, &shown])
             }
             None if crate::dlss::told() == crate::dlss::OWN => {
-                "Intel XeSS frame generation is on (chosen in the launcher), but needs FSR or DLSS: set the upscaler to one of them.".to_owned()
+                larp_core::i18n::text("fg.xess.launcher_needs_upscaler").to_owned()
             }
-            None => "Intel XeSS frame generation is on (chosen in the launcher), waiting for the upscaler's frames; these entries count in a run without it.".to_owned(),
+            None => larp_core::i18n::text("fg.xess.launcher_waiting").to_owned(),
         };
     }
     if xess_named() {

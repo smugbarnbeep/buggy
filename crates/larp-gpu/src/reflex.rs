@@ -153,7 +153,7 @@ pub fn status() -> String {
     let wanted = WANTED.load(Relaxed);
     if crate::xefg::on() && !reflex_with_xefg() {
         return if wanted != Mode::Off as u8 {
-            "Paused while XeSS frame generation uses Intel XeLL.".to_owned()
+            larp_core::i18n::text("reflex.paused_xell").to_owned()
         } else {
             String::new()
         };
