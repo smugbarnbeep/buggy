@@ -2514,7 +2514,9 @@ fn leave_out() -> &'static [String] {
 /// quotes and backticks around a hash, as in a list copied from a comment
 /// (`(b5640b1075483a54,d42a2d8a9d2c954a)` or `` `38ad582f523fd7cf` ``), are
 /// dropped. What is still not a 16-digit hash is given back to be warned about,
-/// where it used to be dropped without a word.
+/// where it used to be dropped without a word. `none`, `off`, `0` and `default`
+/// (any case) name no program and are skipped without a word, as a whole value
+/// or as an entry: `leave_out = none` is the default line of options.ini.
 fn split_leave_out(value: &str) -> (Vec<String>, Vec<String>) {
     let mut hashes = Vec::new();
     let mut unusable = Vec::new();
@@ -2522,7 +2524,7 @@ fn split_leave_out(value: &str) -> (Vec<String>, Vec<String>) {
         let hash = entry
             .trim_matches(|c: char| c.is_whitespace() || "()[]{}\"'`".contains(c))
             .to_ascii_lowercase();
-        if hash.is_empty() {
+        if hash.is_empty() || matches!(hash.as_str(), "none" | "off" | "0" | "default") {
             continue;
         }
         if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -2681,6 +2683,12 @@ mod tests {
         assert_eq!(unusable, ["38ad582f", "[xyz]"]);
         assert_eq!(split_leave_out(""), (Vec::new(), Vec::new()));
         assert_eq!(split_leave_out(" , "), (Vec::new(), Vec::new()));
+        for nothing in ["none", " NONE ", "off", "Off", "0", "default", "Default", "  "] {
+            assert_eq!(split_leave_out(nothing), (Vec::new(), Vec::new()), "{nothing:?}");
+        }
+        let (hashes, unusable) = split_leave_out("none, 38ad582f523fd7cf, off, xyz");
+        assert_eq!(hashes, ["38ad582f523fd7cf"]);
+        assert_eq!(unusable, ["xyz"]);
     }
 
     #[test]
