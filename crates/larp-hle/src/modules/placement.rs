@@ -241,12 +241,12 @@ enum Mode {
     /// more alike cores ([`console_split`]): the title's threads and the
     /// layer's frame threads on all of its cores but the last, as the
     /// console gives the title seven cores of eight, and the layer's
-    /// background workers (storage decoding, pipeline builds) on the last
-    /// core's hardware threads, as the console's own units and system do
+    /// storage decoding workers on the last core's hardware threads
+    /// (pipeline builds are not moved), as the console's own units and system do
     /// that work beside the title's cores.
     Console,
-    /// `console-bg` (experimental): only the background workers on the last
-    /// core; nothing else is bound.
+    /// `console-bg` (experimental): only the storage decoding workers on the
+    /// last core; nothing else is bound.
     ConsoleBackground,
 }
 
@@ -335,8 +335,8 @@ fn console_split() -> Option<u64> {
         title = listed(title),
         background = listed(*background),
         title_bound = mode() == Mode::Console,
-        "thread placement: the console's shape (LARP_CORES=console or console-bg): the layer's background workers \
-         on the last core"
+        "thread placement: the console's shape (LARP_CORES=console or console-bg): the layer's storage decoding \
+         workers on the last core"
     );
     Some(title)
 }
@@ -399,7 +399,7 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
             ecores = listed(bg_mask as u64),
             count = bg_mask.count_ones(),
             "thread placement: background decompression & in-world pipeline workers offloaded to E-cores (LARP_BG_ECORES=1), \
-             or to the last core (LARP_CORES=console or console-bg)"
+             or the storage decoding workers to the last core (LARP_CORES=console or console-bg)"
         );
     }
 }
