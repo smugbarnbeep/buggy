@@ -8263,6 +8263,12 @@ impl State {
             }
             self.sent.forget(true, param);
         } else {
+            // `LARP_MESH_DRAIN`: the pipe drained between a listed program's
+            // executions too.
+            if exec_kind == MESH && crate::meshdrain::on() {
+                let hashes = p.stages.iter().map(|s| s.shader.hash.as_str());
+                crate::meshdrain::before_indirect(list, &mut self.mesh_drained, hashes, max);
+            }
             unsafe {
                 list.list.ExecuteIndirect(
                     signature,
