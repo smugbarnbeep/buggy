@@ -556,19 +556,30 @@ struct Job {
 unsafe impl Send for Job {}
 
 #[cfg(windows)]
-fn total_ram_gib() -> Option<u64> {
+fn ram_bytes() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut mem = MEMORYSTATUSEX {
         dwLength: size_of::<MEMORYSTATUSEX>() as u32,
         ..Default::default()
     };
     // SAFETY: `dwLength` is initialized to the struct size and Windows fills the buffer.
-    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullTotalPhys >> 30)
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some((mem.ullTotalPhys, mem.ullAvailPhys))
 }
 
 #[cfg(not(windows))]
-fn total_ram_gib() -> Option<u64> {
+fn ram_bytes() -> Option<(u64, u64)> {
     None
+}
+
+fn total_ram_gib() -> Option<u64> {
+    ram_bytes().map(|(total, _)| total >> 30)
+}
+
+fn storage_report() {
+    stats::report();
+    if let Some((_, free)) = ram_bytes() {
+        inflate_cache::note_headroom(free);
+    }
 }
 
 /// Physical-RAM worker tiers matching `larp_gpu::pipeline::make::memory_cap`.
@@ -650,9 +661,9 @@ fn scheduler() -> Option<&'static Scheduler> {
             .count();
         tracing::info!(workers = started, "dstorage: workers");
         #[cfg(not(feature = "diagnostics"))]
-        larp_gpu::on_every_report(stats::report);
+        larp_gpu::on_every_report(storage_report);
         #[cfg(feature = "diagnostics")]
-        larp_gpu::on_report(stats::report);
+        larp_gpu::on_report(storage_report);
     });
     Some(scheduler)
 }
@@ -1426,30 +1437,36 @@ thread_local! {
 struct ScratchBuf {
     slot: &'static std::thread::LocalKey<Cell<Vec<u8>>>,
     buf: Vec<u8>,
+    len: usize,
 }
 
 impl ScratchBuf {
     fn take(slot: &'static std::thread::LocalKey<Cell<Vec<u8>>>, len: usize) -> Self {
         let mut buf = slot.with(Cell::take);
-        buf.resize(len, 0);
-        Self { slot, buf }
+        // Keep the initialized high-water mark across small reads. File
+        // reads overwrite the entire slice or fail. Inflate exposes only
+        // the prefix it actually produced, as on same-size reuse.
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        Self { slot, buf, len }
     }
 
     fn truncate(&mut self, len: usize) {
-        self.buf.truncate(len);
+        self.len = self.len.min(len);
     }
 }
 
 impl Deref for ScratchBuf {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
-        &self.buf
+        &self.buf[..self.len]
     }
 }
 
 impl DerefMut for ScratchBuf {
     fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.buf
+        &mut self.buf[..self.len]
     }
 }
 
@@ -1459,6 +1476,24 @@ impl Drop for ScratchBuf {
             self.slot.with(|cell| cell.set(std::mem::take(&mut self.buf)));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn scratch_reuses_initialized_storage_without_exposing_the_tail() {
+    let mut large = ScratchBuf::take(&SCRATCH_A, 65536);
+    large.fill(42);
+    large.truncate(17);
+    assert_eq!(large.len(), 17);
+    drop(large);
+    let mut small = ScratchBuf::take(&SCRATCH_A, 5);
+    small.copy_from_slice(b"hello");
+    assert_eq!(&*small, b"hello");
+    assert!(small.buf.len() >= 65536);
+    small.truncate(10);
+    assert_eq!(small.len(), 5);
+    drop(small);
+    assert!(ScratchBuf::take(&SCRATCH_A, 0).is_empty());
 }
 
 enum SourceBytes {

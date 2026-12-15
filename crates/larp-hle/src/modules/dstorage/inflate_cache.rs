@@ -10,6 +10,28 @@ const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
 const MAX_ENTRIES: usize = 4096;
 
+// Sample memory at report frequency. Workers reclaim the cold side of a
+// shard on its next use, never walking the cache on the presenting thread.
+static TIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn pressure(tight: bool, free: u64) -> bool {
+    free < if tight { 1024 << 20 } else { 512 << 20 }
+}
+
+pub(super) fn note_headroom(free: u64) {
+    let old = TIGHT.load(Relaxed);
+    let new = pressure(old, free);
+    if old != new {
+        TIGHT.store(new, Relaxed);
+        tracing::info!(free_mb = free >> 20, cache_ceiling_mb = ceiling(budget(), new) * SHARDS / MIB,
+            "dstorage: adjusted decoded zlib cache");
+    }
+}
+
+fn ceiling(limit: usize, tight: bool) -> usize {
+    if tight { limit.min(32 * MIB / SHARDS) } else { limit }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Source {
     File {
@@ -47,7 +69,14 @@ impl Shard {
         if cost > budget || self.data.contains_key(&key) {
             return;
         }
-        while self.used + cost > budget || self.order.len() >= MAX_ENTRIES {
+        self.make_room(budget - cost, MAX_ENTRIES - 1);
+        self.order.push_back(key);
+        self.used += cost;
+        self.data.insert(key, (value, false));
+    }
+
+    fn make_room(&mut self, budget: usize, entries: usize) {
+        while self.used > budget || self.order.len() > entries {
             let Some(old) = self.order.pop_front() else {
                 return;
             };
@@ -61,9 +90,6 @@ impl Shard {
                 self.used -= old.capacity();
             }
         }
-        self.order.push_back(key);
-        self.used += cost;
-        self.data.insert(key, (value, false));
     }
 }
 
@@ -133,7 +159,7 @@ fn count(hit: bool, size: usize, memory: bool) {
 /// handle. A new open always receives a fresh generation, even at the same
 /// path and object address. Memory sources can be overwritten between reads.
 pub(super) fn serve(request: &Request) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
-    serve_with_limit(request, budget())
+    serve_with_limit(request, ceiling(budget(), TIGHT.load(Relaxed)))
 }
 
 fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
@@ -166,7 +192,14 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8
     };
     let key = Key { source, size };
     let bucket = shard(&key);
-    let hit = bucket.lock().unwrap_or_else(|e| e.into_inner()).get(&key);
+    let hit = {
+        let mut cache = bucket.lock().unwrap_or_else(|e| e.into_inner());
+        let hit = cache.get(&key);
+        if cache.used > limit {
+            cache.make_room(limit, MAX_ENTRIES);
+        }
+        hit
+    };
     count(hit.is_some(), size as usize, memory);
     if let Some(data) = hit {
         return Some(Ok(data));
@@ -192,6 +225,27 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pressure_preserves_inflight_reads_and_respects_smaller_limits() {
+        assert!(pressure(false, 511 << 20));
+        assert!(pressure(true, 800 << 20));
+        assert!(!pressure(false, 800 << 20));
+        assert!(!pressure(true, 1024 << 20));
+        assert_eq!(ceiling(6 * MIB, true), 2 * MIB);
+        assert_eq!(ceiling(MIB, true), MIB);
+        assert_eq!(ceiling(0, false), 0);
+        let mut cache = Shard::default();
+        for i in 0..4 {
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 32);
+        }
+        let held = cache.get(&key(1)).unwrap();
+        cache.make_room(8, MAX_ENTRIES);
+        assert_eq!(cache.used, 8);
+        assert!(cache.get(&key(1)).is_some());
+        cache.make_room(0, MAX_ENTRIES);
+        assert_eq!(cache.used, 0);
+        assert_eq!(held.as_slice(), &[1; 8]);
+    }
     fn key(i: u64) -> Key {
         Key {
             source: Source::File {
