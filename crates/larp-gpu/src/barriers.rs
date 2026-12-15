@@ -59,6 +59,9 @@
 //!   the twin to the depth texture ([`Read::twins`]). The entry's sync
 //!   and access are also passed as a global barrier, which orders the
 //!   twin's writes and reads: the texture barrier does not name the twin.
+//! - A sync D3D12 does not take, NONE with an access other than NO_ACCESS
+//!   or ALL with other bits, becomes ALL alone, which waits for more,
+//!   never for less.
 //! - Everything else, the subresource range and the flags, is the title's.
 //!
 //! What the layer records of its own on a title texture outside these: at
@@ -248,6 +251,9 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
+    // A title scope that breaks that is ALL (LarpCity PR 2389). Whether an
+    // access is NO_ACCESS is the same before and after the match below.
+    let sync = if sync & SYNC_ALL != 0 || (sync == SYNC_NONE && access != ACCESS_NO_ACCESS) { SYNC_ALL } else { sync };
     match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
         LAYOUT_UNORDERED_ACCESS if depth_unordered => {
@@ -2467,6 +2473,66 @@ mod tests {
         let mut single = vec![a];
         dedup_globals(&mut single);
         assert_eq!(single, vec![a]);
+    }
+}
+
+#[cfg(test)]
+mod sync_scope_tests {
+    use super::*;
+
+    #[test]
+    fn sync_none_goes_with_no_access_only() {
+        // A real access with sync NONE: ALL, the access as before.
+        let cases = [
+            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, false, LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE),
+            (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, true, LAYOUT_COMMON, ACCESS_COMMON),
+            (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, false, LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS),
+            (LAYOUT_COPY_DEST, ACCESS_COPY_DEST, false, LAYOUT_COPY_DEST, ACCESS_COPY_DEST),
+            (LAYOUT_RENDER_TARGET, ACCESS_COMMON, false, LAYOUT_RENDER_TARGET, ACCESS_COMMON),
+            (LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, false, LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS),
+        ];
+        for (layout, access, depth_unordered, host_layout, host_access) in cases {
+            assert_eq!(
+                side(layout, access, SYNC_NONE, depth_unordered),
+                (host_layout, host_access, SYNC_ALL),
+                "layout {layout} access {access:#x}"
+            );
+        }
+        // NONE with NO_ACCESS stays: an entry that ends or begins a use.
+        for (layout, depth_unordered, host_layout) in [
+            (LAYOUT_SHADER_RESOURCE, false, LAYOUT_GENERIC_READ),
+            (LAYOUT_UNDEFINED, false, LAYOUT_UNDEFINED),
+            (LAYOUT_UNORDERED_ACCESS, true, LAYOUT_COMMON),
+            (LAYOUT_DEPTH_STENCIL_WRITE, false, LAYOUT_DEPTH_STENCIL_WRITE),
+        ] {
+            assert_eq!(
+                side(layout, ACCESS_NO_ACCESS, SYNC_NONE, depth_unordered),
+                (host_layout, ACCESS_NO_ACCESS, SYNC_NONE)
+            );
+        }
+    }
+
+    #[test]
+    fn sync_all_stands_alone() {
+        assert_eq!(
+            side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL | SYNC_COPY, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_ALL)
+        );
+        assert_eq!(
+            side(LAYOUT_RENDER_TARGET, ACCESS_COMMON, SYNC_ALL | SYNC_RENDER_TARGET, false),
+            (LAYOUT_RENDER_TARGET, ACCESS_COMMON, SYNC_ALL)
+        );
+        assert_eq!(side(LAYOUT_COPY_DEST, ACCESS_NO_ACCESS, SYNC_ALL | SYNC_COPY, false).2, SYNC_ALL);
+        // Scopes D3D12 takes are the title's, as before.
+        assert_eq!(
+            side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_PIXEL_SHADING | SYNC_COPY)
+        );
+        assert_eq!(
+            side(LAYOUT_RENDER_TARGET, ACCESS_COMMON, SYNC_RENDER_TARGET, false),
+            (LAYOUT_RENDER_TARGET, ACCESS_COMMON, SYNC_RENDER_TARGET)
+        );
+        assert_eq!(side(LAYOUT_COPY_DEST, ACCESS_COPY_DEST, SYNC_ALL, false), (LAYOUT_COPY_DEST, ACCESS_COPY_DEST, SYNC_ALL));
     }
 }
 
