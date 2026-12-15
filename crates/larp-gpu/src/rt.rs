@@ -1073,14 +1073,91 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
     })
 }
 
-/// Maps `s` at `at`.
-fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
+/// Maps `s` at `at`; the structure mapped there before, if any.
+#[must_use = "a list that builds over a structure keeps the one it replaces (`keep_replaced`)"]
+fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) -> Option<Structure> {
     let new = bottom(&s);
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
     let old = m.insert(at, s);
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Release);
+    }
+    old
+}
+
+/// What a list that builds or copies structures replaced or took out of the map (a structure;
+/// what a top level built in place held before), kept by the list until it is reset and then
+/// retired behind the submissions started by then. A list submitted before that list can be
+/// translated after it (deferred lists, `crate::list::thin`: a build waits only for its own
+/// list's recording, `crate::list::thin::for_external`), and keeps only what the map and the
+/// heap slots hold at its translation; it runs before the builds, so the top levels it traces
+/// still name the bottom levels of before. Dropped at the build's recording, or retired
+/// behind only the submissions started then, their memory could go before that list ran
+/// (larp-amd issue 1184; vodka-rdna commit 9cd83d0 keeps them on the building list too).
+struct Replaced<T: Send + 'static>(Option<T>);
+
+impl<T: Send + 'static> Drop for Replaced<T> {
+    fn drop(&mut self) {
+        if let Some(old) = self.0.take() {
+            crate::host::retire(old);
+        }
+    }
+}
+
+/// `l` keeps `old` until it is reset ([`Replaced`]).
+fn keep_replaced<T: Send + 'static>(l: &HostList, old: Option<T>) {
+    if let Some(old) = old {
+        l.hold(Box::new(Replaced(Some(old))));
+    }
+}
+
+#[cfg(test)]
+mod replaced_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// Drops of a [`Counted`], by the counter it was made with (one per test).
+    struct Counted(&'static AtomicUsize);
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Let go of with nothing on the card's queues, what a list kept goes at once.
+    #[test]
+    fn a_replaced_structure_let_go_with_nothing_running_goes() {
+        if crate::host::started() > crate::host::finished() {
+            return;
+        }
+        static DROPPED: AtomicUsize = AtomicUsize::new(0);
+        let kept = vec![Box::new(Replaced(Some(Counted(&DROPPED)))) as Box<dyn std::any::Any + Send>];
+        assert_eq!(DROPPED.load(Ordering::SeqCst), 0);
+        drop(kept);
+        assert_eq!(DROPPED.load(Ordering::SeqCst), 1);
+    }
+
+    /// What a list's build replaces lives until that list is reset, not only until the
+    /// submissions running at its recording have finished (larp-amd issue 1184): a list
+    /// submitted before it, translated after it, may still trace it.
+    #[test]
+    #[ignore = "requires the host D3D12 device"]
+    fn what_a_build_replaces_lives_until_its_list_is_reset() {
+        let host = crate::host::host().expect("the host D3D12 device");
+        let list = host.new_list().unwrap();
+        static DROPPED: AtomicUsize = AtomicUsize::new(0);
+        keep_replaced(&list, Some(Counted(&DROPPED)));
+        keep_replaced::<Counted>(&list, None);
+        assert_eq!(DROPPED.load(Ordering::SeqCst), 0, "dropped while the list may still run");
+        list.close();
+        let idle = crate::host::started() <= crate::host::finished();
+        list.release();
+        if idle {
+            // Retired with nothing running: it goes at once.
+            assert_eq!(DROPPED.load(Ordering::SeqCst), 1, "not given back at the list's reset");
+        }
     }
 }
 
@@ -2136,18 +2213,15 @@ fn shown_built(
             && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
         {
             // Built in place: the slots show this buffer already, and keep what it holds now
-            // (the bottom levels of before go once the submissions running now have finished;
-            // a list that binds the slots keeps them too, `heap_structures`).
+            // (the bottom levels of before go with this list, [`Replaced`]: a list submitted
+            // before it still traces them, and one translated after this keeps only the new
+            // ones; a list that binds the slots keeps them too, `heap_structures`).
             let shown = s.built.get_mut(&dest).into_iter().chain(
                 s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
             );
             for now in shown.filter(|n| n.gpu == gpu) {
-                if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
-                }
-                if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
-                }
+                keep_replaced(l, std::mem::replace(&mut now.holds, holds.clone()));
+                keep_replaced(l, std::mem::replace(&mut now.span, span.clone()));
             }
             return;
         }
@@ -2718,7 +2792,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let m = m.get_or_insert_with(BTreeMap::new);
         let Some(from) = m.get(&source) else {
             C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
-            gone(m, dest);
+            keep_replaced(l, gone(m, dest));
             return;
         };
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
@@ -2739,7 +2813,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
-            gone(m, dest);
+            keep_replaced(l, gone(m, dest));
             return;
         };
         // Sizing and recording take separate map locks. Never use a replacement
@@ -2749,7 +2823,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             || compact.unwrap_or(from.size) != size
             || (compact.is_some() && (!from.compactable || from.compacted_size() != compact))
         {
-            gone(m, dest);
+            keep_replaced(l, gone(m, dest));
             return;
         }
         for held in from.lease.iter().chain(lease.iter()) {
@@ -2764,7 +2838,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         });
         if top && from_range.is_some() && range.is_none() {
             // No room for the instance array: no host structure.
-            gone(m, dest);
+            keep_replaced(l, gone(m, dest));
             return;
         }
         let how = if compact.is_some() {
@@ -2821,7 +2895,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         l.keep(&resource);
         keep_span(l, &from_span);
         keep_span(l, &span);
-        put(
+        let old = put(
             m,
             dest,
             Structure {
@@ -2842,6 +2916,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 updated,
             },
         );
+        keep_replaced(l, old);
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         if top {
@@ -3406,7 +3481,7 @@ fn place_transforms(l: &HostList, jobs: &mut Vec<Job>) {
             if j.transforms.is_empty() {
                 return true;
             }
-            m.as_mut().and_then(|m| gone(m, j.dest));
+            keep_replaced(l, m.as_mut().and_then(|m| gone(m, j.dest)));
             false
         });
         return;
@@ -3645,7 +3720,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if j.decodes.is_empty() && j.positions.is_empty() {
                 return true;
             }
-            map().as_mut().and_then(|m| gone(m, j.dest));
+            keep_replaced(l, map().as_mut().and_then(|m| gone(m, j.dest)));
             false
         });
     }
@@ -3758,12 +3833,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let instances = next_indexed(&tables, &mut table_cursor, k);
             if job.top && job.count > 0 && job.array.is_none() {
                 // No room for its instance array (counted).
-                map().as_mut().and_then(|m| gone(m, job.dest));
+                keep_replaced(l, map().as_mut().and_then(|m| gone(m, job.dest)));
                 continue;
             }
             if job.top && job.count > 0 && instances.is_none() {
                 Refusal::NoCopy.count();
-                map().as_mut().and_then(|m| gone(m, job.dest));
+                keep_replaced(l, map().as_mut().and_then(|m| gone(m, job.dest)));
                 continue;
             }
             // The structure mapped there now (its level, whether it takes updates, its size,
@@ -3825,11 +3900,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let mut m = map();
             let m = m.get_or_insert_with(BTreeMap::new);
             let Some((resource, gpu, lease)) = placed else {
-                gone(m, job.dest);
+                keep_replaced(l, gone(m, job.dest));
                 continue;
             };
             if updating && !m.get(&job.dest).is_some_and(|s| s.gpu == gpu && s.top == job.top && s.updatable) {
-                gone(m, job.dest);
+                keep_replaced(l, gone(m, job.dest));
                 continue;
             }
             // In a reserved block the build writes only bytes its span was taken for at the call
@@ -3841,7 +3916,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
                 if writes > *spanned {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
+                    keep_replaced(l, gone(m, job.dest));
                     continue;
                 }
             }
@@ -3851,7 +3926,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 // than the title gave it)
                 Some((_, range)) if need > range => {
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
-                    gone(m, job.dest);
+                    keep_replaced(l, gone(m, job.dest));
                     continue;
                 }
                 Some((at, _)) => Ok(at),
@@ -3934,7 +4009,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 (slot, None, false)
             };
             let stored_compactable = compactable_after_build(flags, updating, prev_compactable);
-            put(
+            let old = put(
                 m,
                 job.dest,
                 Structure {
@@ -3955,6 +4030,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     updated,
                 },
             );
+            keep_replaced(l, old);
             descs.push((
                 D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: gpu,
@@ -4030,7 +4106,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _) in &descs {
-                m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
+                keep_replaced(l, m.as_mut().and_then(|m| gone(m, jobs[*k].dest)));
             }
             if !instances_prepared.arrays.is_empty() {
                 // SAFETY: an open list with instance array writes to finish.
