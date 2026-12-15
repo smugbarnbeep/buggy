@@ -2980,12 +2980,14 @@ pub(super) fn image_int_loads() -> bool {
 
 /// Whether `v_mul_legacy_f32` / `v_mad_legacy_f32` / `v_mac_legacy_f32` emit
 /// plain IEEE `fmul`/`fmad` instead of the 5-instruction `0 * x == 0` select
-/// guard: off by default (opt-in via `LARP_FAST_LEGACY_MUL=1`), since plain
-/// `fmul` turns `0 * inf` and `0 * NaN` into `NaN` rather than `+0`.
-pub(super) fn fast_legacy_mul() -> bool {
+/// guard: on by default on AMD GPUs, off elsewhere, and overrideable via
+/// `LARP_FAST_LEGACY_MUL=0|1`. Not exact: plain `fmul` turns `0 * inf` and
+/// `0 * NaN` into `NaN` rather than `+0`.
+pub fn fast_legacy_mul() -> bool {
     match std::env::var("LARP_FAST_LEGACY_MUL").ok().as_deref().map(str::trim) {
         Some("1") => true,
-        _ => false,
+        Some("0") => false,
+        _ => host_is_amd(),
     }
 }
 

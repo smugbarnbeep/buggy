@@ -137,7 +137,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
 pub use lower::{
-    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_float_bits, host_is_rdna4,
+    bvh_fences_enabled, defer_pixel_discards, fast_legacy_mul, heap_first_lane, heap_nonuniform_programs, host_float_bits, host_is_rdna4,
     host_max_wave, host_nvidia, host_uses_wave32, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2, set_host_rdna4,
 };
 pub use rect::rect_list_gs;
@@ -272,7 +272,8 @@ pub(crate) const FAST_FP: u32 = 512;
 
 /// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
-/// - unset: every pass but 512 (fast math, not exact: asked for by number).
+/// - unset: every pass, 512 (fast math, not exact) only on AMD cards; on others it is asked
+///   for by number.
 /// - `0`: disable all optional passes.
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -297,13 +298,19 @@ pub(crate) const FAST_FP: u32 = 512;
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
-    static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+    // (both defaults kept, and the host's vendor read at each ask: it is set when the host
+    // device is made)
+    static PASSES: std::sync::OnceLock<[u32; 2]> = std::sync::OnceLock::new();
+    let passes = PASSES.get_or_init(|| {
+        let asked = std::env::var("LARP_SHADER_OPT").ok();
+        [false, true].map(|amd| parse_shader_opt(asked.as_deref(), amd))
+    });
+    passes[usize::from(lower::host_is_amd())]
 }
 
-/// `LARP_SHADER_OPT`'s value; every pass when it is unset or
-/// unreadable.
-fn parse_shader_opt(value: Option<&str>) -> u32 {
+/// `LARP_SHADER_OPT`'s value; when it is unset or unreadable every pass, the
+/// fast-math one only where the host's card is AMD's (`amd`).
+fn parse_shader_opt(value: Option<&str>, amd: bool) -> u32 {
     let parsed = value
         .map(str::trim)
         .and_then(|v| match v.strip_prefix("0x") {
@@ -311,31 +318,34 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             None => v.parse().ok(),
         });
     let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
-    // Unset: every pass but the fast-math one (512, vodka's default): it is not exact, and the
-    // picture here is kept as the console's until it is measured and compared on this host.
-    parsed.map_or(all & !FAST_FP, |n| n & all)
+    // Unset: the fast-math one (512) is not exact. Measured and its picture compared on an
+    // RX 7900 XTX; elsewhere the picture is kept as the console's until that is done there.
+    parsed.map_or(if amd { all } else { all & !FAST_FP }, |n| n & all)
 }
 
 #[cfg(test)]
 #[test]
 fn fast_legacy_mul_is_on_by_default_and_can_be_disabled() {
-    assert_ne!(parse_shader_opt(None) & FAST_MUL_LEGACY, 0);
-    assert_ne!(parse_shader_opt(Some("invalid")) & FAST_MUL_LEGACY, 0);
-    assert_eq!(parse_shader_opt(Some("0x100")), FAST_MUL_LEGACY);
-    assert_eq!(parse_shader_opt(Some("256")), FAST_MUL_LEGACY);
-    assert_eq!(parse_shader_opt(Some("0")), 0);
-    assert_eq!(parse_shader_opt(Some("255")) & FAST_MUL_LEGACY, 0);
+    assert_ne!(parse_shader_opt(None, false) & FAST_MUL_LEGACY, 0);
+    assert_ne!(parse_shader_opt(Some("invalid"), false) & FAST_MUL_LEGACY, 0);
+    assert_eq!(parse_shader_opt(Some("0x100"), false), FAST_MUL_LEGACY);
+    assert_eq!(parse_shader_opt(Some("256"), false), FAST_MUL_LEGACY);
+    assert_eq!(parse_shader_opt(Some("0"), false), 0);
+    assert_eq!(parse_shader_opt(Some("255"), false) & FAST_MUL_LEGACY, 0);
 }
 
 #[cfg(test)]
 #[test]
-fn fast_fp_is_off_by_default_and_can_be_asked_for() {
-    assert_eq!(parse_shader_opt(None) & FAST_FP, 0);
-    assert_eq!(parse_shader_opt(Some("invalid")) & FAST_FP, 0);
-    assert_eq!(parse_shader_opt(Some("0x200")), FAST_FP);
-    assert_eq!(parse_shader_opt(Some("512")), FAST_FP);
-    assert_eq!(parse_shader_opt(Some("0")), 0);
-    assert_eq!(parse_shader_opt(Some("511")) & FAST_FP, 0);
+fn fast_fp_is_the_default_on_amd_only_and_can_be_asked_for_or_left_out() {
+    assert_eq!(parse_shader_opt(None, false) & FAST_FP, 0);
+    assert_eq!(parse_shader_opt(Some("invalid"), false) & FAST_FP, 0);
+    assert_eq!(parse_shader_opt(Some("0x200"), false), FAST_FP);
+    assert_eq!(parse_shader_opt(Some("512"), false), FAST_FP);
+    assert_eq!(parse_shader_opt(Some("0"), false), 0);
+    assert_eq!(parse_shader_opt(Some("511"), false) & FAST_FP, 0);
+    assert_ne!(parse_shader_opt(None, true) & FAST_FP, 0);
+    assert_eq!(parse_shader_opt(Some("0"), true), 0);
+    assert_eq!(parse_shader_opt(Some("511"), true) & FAST_FP, 0);
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,
