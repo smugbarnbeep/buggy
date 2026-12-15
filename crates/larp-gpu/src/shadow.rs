@@ -4631,11 +4631,14 @@ impl OwnedSend {
 /// The uploads waiting, and the upload memory they are cut from.
 struct Sends {
     sends: Vec<OwnedSend>,
+    // Shared by all producers under OWNED_SENDS, never referenced by the GPU.
+    readback_scratch: Vec<u8>,
     staging: crate::staging::Staging,
 }
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
+    readback_scratch: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
 });
 
@@ -4791,12 +4794,19 @@ fn owned_upload_held(
             // A readback object: what goes up is what the layer left on the
             // card, hashed beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
-                let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                // Reuse CPU memory for hashing. Don't keep unusually large
+                // uploads around and never hash write-combined memory.
+                let mut large = Vec::new();
+                let scratch = if len <= 512 << 10 { &mut sends.readback_scratch } else { &mut large };
+                if scratch.len() < len as usize {
+                    scratch.resize(len as usize, 0);
+                }
+                let beside = &mut scratch[..len as usize];
+                if !crate::host::read_title(shadow.start as *const u8, beside) {
                     beside.fill(0);
                 }
-                into.copy_from_slice(&beside);
-                crate::copyback::readbacks::sent_up(rb, &beside);
+                into.copy_from_slice(beside);
+                crate::copyback::readbacks::sent_up(rb, beside);
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);

@@ -70,6 +70,16 @@ const MOST: u64 = 32 << 20;
 /// one left in a heap keeps the whole heap: the smaller the heaps, the less a
 /// few such pieces hold.
 fn heap_size(kind: Kind) -> u64 {
+    // On the 16 GiB profile these two pools typically have only 3-6 MiB
+    // live each. Keep bursty upload and card pools at their regular size.
+    if matches!(kind, Kind::ReadBack | Kind::Shared) {
+        static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *SMALL.get_or_init(|| crate::sysreport::memory_status()
+            .is_some_and(|[total, ..]| total > 0 && total <= 17 << 30))
+        {
+            return 16 << 20;
+        }
+    }
     if kind != Kind::Zeroed {
         return HEAP;
     }
@@ -235,6 +245,11 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 /// [`Kind::Zeroed`] heap.
 #[track_caller]
 fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64, Option<*mut u8>)> {
+    // All callers, including reserved tiles, must fall back before size - len.
+    let size = heap_size(kind);
+    if len > size {
+        return None;
+    }
     {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -267,7 +282,6 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
             return None;
         }
     }
-    let size = heap_size(kind);
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {

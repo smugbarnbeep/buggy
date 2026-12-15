@@ -17,7 +17,7 @@
 //! and none is free, or the piece is a buffer of its own, it says what is
 //! wanted ([`Want`]). The user lets its lock go, has it made
 //! ([`Want::make`]), takes the lock again and cuts the piece from what was
-//! made ([`Staging::cut_with`]). Arenas are only ever added: one made by a
+//! made ([`Staging::cut_with`]). A new arena made by a
 //! thread that another thread's arena overtook meanwhile is a spare.
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
@@ -33,8 +33,9 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// Maximum number of idle spare arenas retained per [`Staging`] after each sweep (#1403).
-const MAX_IDLE_ARENAS: usize = 4;
+const MAX_IDLE_ARENAS: usize = 2;
 const IDLE_MS: u64 = 5_000;
+const CURRENT_IDLE_MS: u64 = 15_000;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -96,19 +97,24 @@ unsafe impl<B: Send> Send for Staging<B> {}
 
 impl<B> Staging<B> {
     /// Takes spare arenas beyond [`MAX_IDLE_ARENAS`] or unused for [`IDLE_MS`].
-    /// Keeps the current arena ready for the next cut. The caller drops the
+    /// Give the current arena a longer grace period. The caller drops the
     /// returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<B> {
         let mut idle = 0usize;
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) == self.current {
-                continue;
-            }
             let Some(arena) = slot.as_mut() else {
                 continue;
             };
             if arena.usage.reusable(finished) {
+                if Some(i) == self.current {
+                    let since = *arena.usage.idle_since.get_or_insert(now);
+                    if now.saturating_sub(since) >= CURRENT_IDLE_MS {
+                        self.current = None;
+                        released.push(slot.take().unwrap().buffer);
+                    }
+                    continue;
+                }
                 if arena.usage.expired(finished, now) || idle >= MAX_IDLE_ARENAS {
                     released.push(slot.take().unwrap().buffer);
                 } else {
@@ -312,9 +318,14 @@ mod tests {
             made: |_, _| {},
         };
         let released = staging.trim(10, IDLE_MS + 1);
-        assert_eq!(released, vec![4, 9, 10]);
-        assert_eq!(staging.arenas.len(), 9);
+        assert_eq!(released, vec![4, 7, 8, 9, 10]);
+        assert_eq!(staging.arenas.len(), 7);
         assert!(staging.arenas[0].is_none());
         assert!(staging.arenas[4].is_none());
+        assert_eq!(staging.current, Some(3));
+        assert_eq!(staging.trim(10, CURRENT_IDLE_MS), vec![3, 5, 6]);
+        assert_eq!(staging.current, None);
+        assert_eq!(staging.trim(11, CURRENT_IDLE_MS + 1), vec![2]);
+        assert!(staging.arenas[1].is_some());
     }
 }

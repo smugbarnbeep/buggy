@@ -237,6 +237,17 @@ enum Mode {
     Fast,
     Title,
     Free,
+    /// `console` (experimental): the console's shape on a host of eight or
+    /// more alike cores ([`console_split`]): the title's threads and the
+    /// layer's frame threads on all of its cores but the last, as the
+    /// console gives the title seven cores of eight, and the layer's
+    /// background workers (storage decoding, pipeline builds) on the last
+    /// core's hardware threads, as the console's own units and system do
+    /// that work beside the title's cores.
+    Console,
+    /// `console-bg` (experimental): only the background workers on the last
+    /// core; nothing else is bound.
+    ConsoleBackground,
 }
 
 /// The mode, read when first asked ([`start`]).
@@ -246,9 +257,13 @@ fn mode() -> Mode {
         let mode = match std::env::var("LARP_CORES").as_deref().map(str::trim) {
             Ok("title") => Mode::Title,
             Ok("free") => Mode::Free,
+            Ok("console") => Mode::Console,
+            Ok("console-bg") => Mode::ConsoleBackground,
             Ok("fast") | Err(_) => Mode::Fast,
             Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
+                tracing::warn!(
+                    "thread placement: LARP_CORES={other} is none of fast, title, free, console and console-bg; fast is used"
+                );
                 Mode::Fast
             }
         };
@@ -264,14 +279,66 @@ fn mode() -> Mode {
 /// start ([`frame_thread`]). Called once, before any title code runs.
 pub fn start() {
     larp_gpu::on_frame_thread(frame_thread);
-    if let Some(mask) = bound_to() {
+    let bound = bound_to();
+    if let Some(mask) = bound {
         larp_gpu::set_frame_threads(mask.count_ones() as usize);
-        if background_ecores_mask().is_some() {
-            larp_gpu::on_background_thread(bind_background_ecores);
-        }
-        #[cfg(feature = "diagnostics")]
+    }
+    // (In the console modes the background core is chosen with the rest,
+    // and in `console-bg` with nothing bound.)
+    if (bound.is_some() || mode() == Mode::ConsoleBackground) && background_ecores_mask().is_some() {
+        larp_gpu::on_background_thread(bind_background_ecores);
+    }
+    #[cfg(feature = "diagnostics")]
+    if bound.is_some() {
         larp_gpu::on_report(report);
     }
+}
+
+/// The console's shape (`LARP_CORES=console` and `console-bg`): of the
+/// host's cores of its fastest kind within the process's processors, in the
+/// host's order, the last core's processors for the layer's background
+/// workers (kept in [`BACKGROUND_MASK`]) and the other cores' for the title;
+/// `None` (and no background core) where the host has fewer than eight such
+/// cores, as the console's seven for the title and one beside them.
+fn console_split() -> Option<u64> {
+    const LEAST: usize = 8;
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+    let (mut allowed, mut system) = (0usize, 0usize);
+    if get(process, &mut allowed, &mut system) == 0 {
+        tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
+        return None;
+    }
+    let Ok(found) = classed_cores() else {
+        tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
+        return None;
+    };
+    let fastest = found.iter().map(|core| core.0).max()?;
+    let mut masks: Vec<u64> = found
+        .iter()
+        .filter(|core| core.0 == fastest)
+        .map(|core| core.1 & allowed as u64)
+        .filter(|&mask| mask != 0)
+        .collect();
+    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
+    if masks.len() < LEAST {
+        tracing::info!(
+            cores = masks.len(),
+            "thread placement: LARP_CORES=console needs {LEAST} cores of the host's fastest kind; nothing is bound"
+        );
+        return None;
+    }
+    let (background, title) = masks.split_last()?;
+    let title = title.iter().fold(0, |all, mask| all | mask);
+    BACKGROUND_MASK.store(*background, Relaxed);
+    tracing::info!(
+        title = listed(title),
+        background = listed(*background),
+        title_bound = mode() == Mode::Console,
+        "thread placement: the console's shape (LARP_CORES=console or console-bg): the layer's background workers \
+         on the last core"
+    );
+    Some(title)
 }
 
 static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
@@ -295,7 +362,9 @@ fn background_ecores_mask() -> Option<usize> {
         return None;
     }
     let bg = BACKGROUND_MASK.load(Relaxed);
-    if bg.count_ones() >= 4 {
+    // (A hybrid host's E-cores from four; the console modes' one core.)
+    let least = if matches!(mode(), Mode::Console | Mode::ConsoleBackground) { 1 } else { 4 };
+    if bg.count_ones() >= least {
         Some(bg as usize)
     } else {
         None
@@ -329,7 +398,8 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
         tracing::info!(
             ecores = listed(bg_mask as u64),
             count = bg_mask.count_ones(),
-            "thread placement: background decompression & in-world pipeline workers offloaded to E-cores (LARP_BG_ECORES=1)"
+            "thread placement: background decompression & in-world pipeline workers offloaded to E-cores (LARP_BG_ECORES=1), \
+             or to the last core (LARP_CORES=console or console-bg)"
         );
     }
 }
@@ -340,7 +410,15 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    *BOUND.get_or_init(|| match mode() {
+        Mode::Fast => chosen(),
+        Mode::Console => console_split().map(|mask| mask as usize),
+        Mode::ConsoleBackground => {
+            console_split();
+            None
+        }
+        Mode::Title | Mode::Free => None,
+    })
 }
 
 fn chosen() -> Option<usize> {
@@ -668,6 +746,14 @@ fn raise_room(logical: usize, all: bool) -> usize {
     if all { usize::MAX } else { logical.saturating_sub(TASK_WORKERS + LEFT_FOR_OTHERS) }
 }
 
+// Limit priority boosts only. Windows can still schedule every worker
+// on any eligible CPU, and the mixer's time-critical priority is unchanged.
+fn recording_limit(logical: usize, all: bool, cap: Option<&str>) -> usize {
+    let room = raise_room(logical, all);
+    if all { return room; }
+    cap.and_then(|s| s.trim().parse::<usize>().ok()).map_or(room, |n| n.min(room))
+}
+
 /// Whether the recording thread `thread` is among those raised: each thread
 /// once, however often it is placed, and only as many as [`raise_room`]
 /// gives. Raised busy threads on every processor starved Windows' audio
@@ -680,7 +766,8 @@ fn room_for(thread: *mut c_void) -> bool {
     let room = *ROOM.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(1, |n| n.get());
         let all = std::env::var("LARP_RECORD_PRIORITY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("all"));
-        raise_room(logical, all)
+        let cap = std::env::var("LARP_RECORD_BOOST_LIMIT").ok();
+        recording_limit(logical, all, cap.as_deref())
     });
     let id = host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread);
     let mut ids = IDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -691,7 +778,7 @@ fn room_for(thread: *mut c_void) -> bool {
         if RAISED[3].fetch_add(1, Relaxed) == 0 {
             tracing::info!(
                 raised = ids.len(),
-                "recording threads: no more raised, so two processors stay free for threads below highest (Windows' audio among them); LARP_RECORD_PRIORITY=all raises every one"
+                "recording threads: priority boost limit reached, leaving time for audio and other workers"
             );
         }
         return false;
@@ -1041,10 +1128,14 @@ mod tests {
 
 #[cfg(test)]
 mod raise_tests {
-    use super::raise_room;
+    use super::{raise_room, recording_limit};
 
     #[test]
     fn raised_recording_threads_leave_a_core_free() {
+        assert_eq!(recording_limit(16, false, Some("4")), 4);
+        assert_eq!(recording_limit(12, false, Some("4")), 2);
+        assert_eq!(recording_limit(16, false, None), 6);
+        assert_eq!(recording_limit(16, true, Some("4")), usize::MAX);
         // 16 processors: 8 task workers, 6 recording threads, 2 left.
         assert_eq!(raise_room(16, false), 6);
         // The title's own 5 all fit on 16; on 12 only 2 do.
