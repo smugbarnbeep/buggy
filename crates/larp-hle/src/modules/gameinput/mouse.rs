@@ -3725,6 +3725,47 @@ mod tests {
     }
 
     #[test]
+    fn cinematic_camera_gives_shift_and_ctrl_their_on_foot_buttons() {
+        let mut cfg = default_bindings();
+        // The Classic profile's reload = CTRL (Xbox B), which the title's
+        // "Enable Auto Drive" prompt names in Cinematic Camera.
+        cfg.buttons.push((0x11, B));
+        let ctrl = [ks(0x11)];
+        // Normal driving: Ctrl leans back and sends no button.
+        let mut buttons = eval_buttons(&cfg, &ctrl, 0, true, false, false);
+        let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+        apply_driving_overrides(
+            &cfg,
+            &ctrl,
+            0,
+            false,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_eq!((buttons & B, ly), (0, -1.0));
+        // Cinematic Camera: Ctrl is Xbox B again, and nothing leans.
+        let mut buttons = eval_buttons(&cfg, &ctrl, 0, true, true, false);
+        let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+        apply_driving_overrides(
+            &cfg,
+            &ctrl,
+            0,
+            false,
+            true,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_eq!((buttons & B, ly), (B, 0.0));
+        // Shift too: its on-foot binding (Xbox A in these bindings).
+        assert_eq!(eval_buttons(&cfg, &[ks(0x10)], 0, true, true, false) & A, A);
+    }
+
+    #[test]
     fn driving_handbrake_sends_a_normally_and_yields_to_x_in_cinematic_mode() {
         let mut cfg = default_bindings();
         cfg.buttons.push((b'G', X));
