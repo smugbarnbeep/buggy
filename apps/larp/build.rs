@@ -37,7 +37,9 @@ fn main() {
     // LARP_RELEASE_VERSION for a build whose sources have no git (a release
     // zip); and nothing, read as "source", otherwise. A rebuild picks up a
     // new tag: cargo watches .git/HEAD, not the tags.
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
+    if let Some(head) = git_head(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")) {
+        println!("cargo:rerun-if-changed={}", head.display());
+    }
     println!("cargo:rerun-if-env-changed=LARP_RELEASE_VERSION");
     let version = std::env::var("LARP_RELEASE_VERSION")
         .ok()
@@ -58,6 +60,24 @@ fn main() {
     }
     replacements();
     build_id();
+}
+
+/// The file holding the checkout's HEAD, for `rerun-if-changed`: `.git/HEAD`
+/// in a plain checkout, the HEAD in the git dir a linked worktree's `.git`
+/// file names (`gitdir: ...`), and none without git (a release zip). Cargo
+/// counts a watched file that does not exist as changed on every build, so
+/// watching `.git/HEAD` in a worktree rebuilt and relinked `larp` at each
+/// cargo command. The same as `git_head` in `crates/larp-gpu/build.rs`.
+fn git_head(checkout: &Path) -> Option<PathBuf> {
+    let dot_git = checkout.join(".git");
+    let head = if dot_git.is_dir() {
+        dot_git.join("HEAD")
+    } else {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let dir = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+        checkout.join(dir).join("HEAD")
+    };
+    head.is_file().then_some(head)
 }
 
 /// Embeds `VODKA_BUILD_ID` (set by `scripts/build-release.ps1` to the commit
