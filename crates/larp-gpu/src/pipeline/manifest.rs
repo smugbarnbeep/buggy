@@ -129,6 +129,18 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_MMCSS_RELAY",
     "LARP_ALIAS_TILED",
     "LARP_LATEWARP_PATH",
+    // Frame pacing, latency, the swap chain and the display: when frames
+    // begin and are shown, never what a pipeline is described as. Kept out
+    // so an A/B run of one of them does not also redo the manifest.
+    "LARP_EVEN_PACING",
+    "LARP_JOIN_WAKE",
+    "LARP_JOIN_WAKE_MS",
+    "LARP_ANTILAG2",
+    "LARP_REFLEX",
+    "LARP_FRAME_RATE",
+    "LARP_SWAP_BUFFERS",
+    "LARP_KEEP_DISPLAY_ON",
+    "LARP_HEAP_SPARE_SECS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -728,6 +740,28 @@ mod tests {
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
         }
+    }
+
+    #[test]
+    fn pacing_and_latency_switches_keep_the_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in [
+            "LARP_EVEN_PACING", "LARP_JOIN_WAKE", "LARP_JOIN_WAKE_MS", "LARP_ANTILAG2", "LARP_REFLEX",
+            "LARP_FRAME_RATE", "LARP_SWAP_BUFFERS", "LARP_KEEP_DISPLAY_ON", "LARP_HEAP_SPARE_SECS",
+            "LARP_HEAP_DIRECT",
+        ] {
+            for value in ["0", "1", "all", "report", "250"] {
+                let mut changed = base.clone();
+                changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(changed.identity(), base.identity(), "{key}={value} changed the identity");
+                let entries = decode(&bytes, &changed.identity()).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
+                assert_eq!(entries.get(&name(1)), Some(&name(2)));
+            }
+        }
+        // A name that only starts like one of them stays in.
+        assert!(affects_blobs(OsStr::new("LARP_JOIN_WAKE_X")));
+        assert!(affects_blobs(OsStr::new("LARP_EVEN_PACING2")));
     }
 
     #[test]
