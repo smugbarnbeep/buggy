@@ -230,6 +230,25 @@ fn windows_switch(name: &str) -> bool {
     }
 }
 
+/// `LARP_ACCESS_CLAMP`: every buffer access's offset or element index that may reach 2 GiB of
+/// bytes is clamped below it ([`shader::Shader::op`]), for a host that adds an offset to a
+/// view's address without bounding it (NVIDIA under vkd3d-proton, base project pull requests
+/// 526 and 542). On by default except on AMD cards under Windows, whose own D3D12 driver bounds
+/// every access by the view (zeros past the end either way, D3D11.3 functional spec 22.4.10):
+/// the clamp is only a `UMin` an access there. Under Wine it stays, whatever the card. `0` / `1`
+/// say otherwise. Part of the translation: the shader cache keys on it ([`crate::SWITCHES`], and
+/// its value as this host takes it). Ported from VIctory Bogdy 36e54ed.
+pub fn access_clamp() -> bool {
+    // (the host's vendor is read at each ask: it is set when the host device is made)
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let set = *ENV.get_or_init(|| match std::env::var("LARP_ACCESS_CLAMP").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    set.unwrap_or_else(|| on_wine() || !lower::host_is_amd())
+}
+
 /// `LARP_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
 /// branch whose other side leaves the loop) meets its iteration limit ([`loop_limit`]) in that
 /// branch and leaves through the loop's own exit, as a loop whose branch goes straight back
