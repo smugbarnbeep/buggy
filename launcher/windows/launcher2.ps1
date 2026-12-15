@@ -1321,11 +1321,12 @@ function Add-PageFile {
     if (-not @($keep | Where-Object { $_.ToUpperInvariant().StartsWith("$sys\") }).Count) { $keep = @("$sys\pagefile.sys 0 0") + $keep }
     $list = @($keep) + "$d\pagefile.sys 0 0"
     $quoted = (@($list | ForEach-Object { "'" + $_.Replace("'", "''") + "'" })) -join ','
-    $helper = Join-Path $env:TEMP 'larp-pagefile.ps1'
-    [IO.File]::WriteAllText($helper, "Set-ItemProperty -Path '$memoryKey' -Name PagingFiles -Type MultiString -Value @($quoted)`r`n", $utf8)
-    try { [void](Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$helper`"") }
+    # The one command goes to the elevated PowerShell encoded on its command line: no script file is written that
+    # another program of this user could swap before the administrator prompt runs it.
+    $command = "Set-ItemProperty -Path '$memoryKey' -Name PagingFiles -Type MultiString -Value @($quoted)"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    try { [void](Start-Process powershell -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList "-NoProfile -NonInteractive -EncodedCommand $encoded") }
     catch { Say 'Windows did not give administrator rights: nothing was changed.'; return }
-    finally { Remove-Item -LiteralPath $helper -ErrorAction SilentlyContinue }
     if (-not @(Page-Files | Where-Object { $_ -like "$d\pagefile.sys*" }).Count) { Say 'The page file could not be set: nothing was changed.'; return }
     if (Ask 'The page file is set. Restart Windows now? Save your work in other programs first.') { Start-Process shutdown.exe -ArgumentList '/r', '/t', '30' }
     else { Say 'Restart Windows before the game''s next start: the new limit counts only then.' }
