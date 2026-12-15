@@ -218,6 +218,8 @@ options: {}
     }
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
+    #[cfg(larp_pgo)]
+    write_profile();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
     #[cfg(feature = "diagnostics")]
@@ -677,4 +679,21 @@ pub fn menu_choices(exe: &Path) {
             println!("settings       menu: {var}={to}");
         }
     }
+}
+
+/// The profile of a build made with `-C profile-generate --cfg larp_pgo`
+/// (docs/profile-guided-builds.md), written over its file every 10 seconds:
+/// the game is ended from outside, so nothing of ours runs at its exit.
+#[cfg(larp_pgo)]
+fn write_profile() {
+    unsafe extern "C" {
+        fn __llvm_profile_write_file() -> i32;
+    }
+    let _ = std::thread::Builder::new().name("larp-pgo".into()).spawn(|| {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            // SAFETY: the profiling runtime's own function; it takes its own lock.
+            unsafe { __llvm_profile_write_file() };
+        }
+    });
 }

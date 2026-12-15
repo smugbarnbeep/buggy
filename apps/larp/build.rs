@@ -28,6 +28,8 @@ use std::time::SystemTime;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Set by the profile-guided build (docs/profile-guided-builds.md).
+    println!("cargo::rustc-check-cfg=cfg(larp_pgo)");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");

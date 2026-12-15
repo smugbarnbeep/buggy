@@ -1,4 +1,7 @@
 /target/
+/target-pgo/
+/target-pgo-gen/
+/pgo-profile/
 /dist/
 /Run-Bench.ps1
 node_modules/
