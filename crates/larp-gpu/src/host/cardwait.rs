@@ -33,6 +33,55 @@ fn bound() -> Option<Duration> {
     (seconds != 0).then(|| Duration::from_secs(seconds))
 }
 
+/// A wait that ended after this long is said in the log ("card wait
+/// ended"), and with [`removed_check`] the device is asked whether it was
+/// removed. A GPU timeout is found by Windows after its `TdrDelay` (2 s
+/// by default), so a wait that ended because the card was reset has
+/// lasted about that long or more; a wait in a working run that long is
+/// rare, so the question costs nothing in a frame that was not already
+/// held up.
+const LATE: Duration = Duration::from_secs(1);
+
+fn late(elapsed: Duration) -> bool {
+    elapsed >= LATE
+}
+
+/// `LARP_CARD_WAIT_REMOVED=1`: after a wait that ended late ([`LATE`]),
+/// ask the device whether it was removed, with a log line before and after
+/// the question, and on a removal end the run through `fail` (the removal
+/// reason, device-removed data, the flights still in the line, the learned
+/// list). Off by default. When a GPU timeout ends a wait, the card's
+/// fences are set and the wait ends as if the work were done; what the
+/// thread does next is a D3D12 call. On RX 7900 cards (larp-amd issues
+/// 1431, 1333, 1176) the relay's next call did not return before the
+/// title's watchdog, and nothing named the programs.
+fn removed_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_CARD_WAIT_REMOVED"))
+}
+
+/// [`removed_check`] after a wait for `what` that ended after `elapsed`.
+fn ask_removed(what: &str, elapsed: Duration) {
+    let Some(host) = super::host() else {
+        return;
+    };
+    tracing::warn!(what, "card wait ended late: asking the device whether it was removed (LARP_CARD_WAIT_REMOVED)");
+    let asked = Instant::now();
+    // SAFETY: a plain query on the live device, as in the wait's slices.
+    let reason = unsafe { host.device.GetDeviceRemovedReason() };
+    let ms = asked.elapsed().as_millis() as u64;
+    match reason {
+        Ok(()) => tracing::warn!(what, ms, "card wait ended late: the device was not removed"),
+        Err(e) => {
+            tracing::error!(what, ms, "card wait ended late: the device was removed ({e})");
+            super::fail(format_args!(
+                "host GPU device removed while waiting for {what} (the wait ended after {} ms)",
+                elapsed.as_millis()
+            ));
+        }
+    }
+}
+
 /// Waits in one-second slices so removal and a stuck GPU are recognized
 /// before the title's own watchdog times out.
 pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
@@ -50,8 +99,11 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
         let result = unsafe { WaitForSingleObject(event, slice) };
         if result == WAIT_OBJECT_0 {
             let elapsed = start.elapsed();
-            if elapsed >= Duration::from_secs(1) {
+            if late(elapsed) {
                 tracing::warn!(what, ms = elapsed.as_millis() as u64, "card wait ended");
+                if removed_check() {
+                    ask_removed(what, elapsed);
+                }
             }
             return;
         }
@@ -85,5 +137,20 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
         {
             on_slow();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_wait_of_a_second_or_more_is_late() {
+        assert!(!late(Duration::ZERO));
+        assert!(!late(Duration::from_millis(999)));
+        assert!(late(Duration::from_secs(1)));
+        // The waits of the reports: the relay's, ended by a GPU timeout.
+        assert!(late(Duration::from_millis(6857)));
+        assert!(late(Duration::from_millis(12484)));
     }
 }
