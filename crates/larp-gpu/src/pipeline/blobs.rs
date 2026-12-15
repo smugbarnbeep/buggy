@@ -1521,9 +1521,22 @@ mod tests {
             assert!(on_disk(name));
             std::fs::remove_file(path)?;
         }
-        std::fs::remove_dir(dir.join("00"))?;
-        std::fs::remove_dir(dir)?;
-        std::fs::remove_dir(root)
+        // A removed file can briefly keep its parent nonempty on Windows.
+        // Retry only cleanup, after all payload and queue assertions. Never
+        // delete unexpected entries or mask a directory that stays nonempty.
+        for path in [dir.join("00"), dir.to_owned(), root] {
+            let mut attempts = 0;
+            loop {
+                match std::fs::remove_dir(&path) {
+                    Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::DirectoryNotEmpty && attempts < 5 => {
+                        attempts += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(10 * attempts));
+                    }
+                    result => break result?,
+                }
+            }
+        }
+        Ok(())
     }
 
     const MIB: u64 = 1 << 20;

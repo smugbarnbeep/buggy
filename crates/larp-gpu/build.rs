@@ -63,6 +63,12 @@ fn main() {
         return;
     }
     let mut build = cc::Build::new();
+    // shim.cpp catches allocation failures across std::lock_guard scopes.
+    // MSVC needs synchronous exception unwinding to release those locks
+    // before a placement retry. The separate C SEH guard is unchanged.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        build.flag("/EHsc");
+    }
     build
         .cpp(true)
         .std("c++17")
