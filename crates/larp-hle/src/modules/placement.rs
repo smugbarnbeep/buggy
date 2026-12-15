@@ -10,6 +10,12 @@
 //! cores of a faster class.
 //!
 //! `LARP_CORES` says what is done:
+//! - `split`: as `fast`, and on a host with a second group of
+//!   equally fast cores under a third-level cache of their own (a 7950X3D's
+//!   other chiplet; [`others`]) the title's task workers are bound to those
+//!   instead ([`apart`]), and the title keeps its own five recording threads
+//!   with its own asynchronous compute ([`workers_apart`]). Elsewhere the
+//!   same as `fast`. Not the default.
 //! - `fast`, the default: the threads that run the title are bound to the
 //!   host's better cores ([`better`]), with the layer's threads that do a
 //!   frame's work beside them, and the title's masks are not passed on: the
@@ -235,6 +241,8 @@ fn better() -> Option<(u64, u64)> {
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Fast,
+    /// As `Fast`, with the title's task workers on the other cores ([`apart`]).
+    Split,
     Title,
     Free,
 }
@@ -247,8 +255,9 @@ fn mode() -> Mode {
             Ok("title") => Mode::Title,
             Ok("free") => Mode::Free,
             Ok("fast") | Err(_) => Mode::Fast,
+            Ok("split") => Mode::Split,
             Ok(other) => {
-                tracing::warn!("thread placement: LARP_CORES={other} is none of fast, title and free; fast is used");
+                tracing::warn!("thread placement: LARP_CORES={other} is none of split, fast, title and free; fast is used");
                 Mode::Fast
             }
         };
@@ -259,7 +268,7 @@ fn mode() -> Mode {
     })
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
+/// Reads the mode and, in [`Mode::Fast`] and [`Mode::Split`], which processors threads are
 /// bound to, and has the layer's frame threads bound and raised as they
 /// start ([`frame_thread`]). Called once, before any title code runs.
 pub fn start() {
@@ -340,7 +349,56 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
     static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    *BOUND.get_or_init(|| if matches!(mode(), Mode::Fast | Mode::Split) { chosen() } else { None })
+}
+
+/// The cores of [`Mode::Split`] for the threads kept apart from those of
+/// [`bound_to`]: the process's other processors of the fastest class, where
+/// they are as many as the title has task workers with a core each.
+fn others() -> Option<usize> {
+    static OTHERS: OnceLock<Option<usize>> = OnceLock::new();
+    *OTHERS.get_or_init(|| {
+        let bound = bound_to()? as u64;
+        let (_, fast) = better()?;
+        let other = fast & !bound;
+        (other.count_ones() as usize >= 2 * TASK_WORKERS).then_some(other as usize)
+    })
+}
+
+/// Whether the title's task workers run on cores of their own ([`apart`]).
+/// The title's five recording threads then have a chiplet to themselves, and
+/// its own asynchronous compute, which more recording threads turn off, is
+/// worth more than they are.
+pub fn workers_apart() -> bool {
+    mode() == Mode::Split && others().is_some()
+}
+
+/// The console processors the title keeps its task workers on.
+const TASK_PROCESSORS: u64 = 0xFF;
+
+/// The title places its task workers and its recording threads on processors
+/// apart ([`recording_priority`]). On a host with two groups of fast cores
+/// ([`others`]) they are kept apart too: together on one group's, both busy
+/// at once, they share cores and each runs at a hardware thread's pace while
+/// the other group's cores idle.
+fn apart(thread: *mut c_void, mask: u64) {
+    if mode() != Mode::Split || mask == 0 || mask & !TASK_PROCESSORS != 0 {
+        return;
+    }
+    let Some(other) = others() else { return };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let done = set(thread, other) != 0;
+    static SAID: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.contains(&mask) {
+        said.push(mask);
+        tracing::info!(
+            console = listed(mask),
+            host = listed(other as u64),
+            done,
+            "thread placement: a thread the title keeps apart runs on the other fast cores"
+        );
+    }
 }
 
 fn chosen() -> Option<usize> {
@@ -843,6 +901,7 @@ pub extern "system" fn SetThreadGroupAffinity(
     // SAFETY: the title passes a `GROUP_AFFINITY`.
     let asked = unsafe { affinity.read_unaligned() };
     recording_priority(thread, asked.mask as u64);
+    apart(thread, asked.mask as u64);
     let placed = if mode() == Mode::Title { placed(asked.mask as u64) } else { Placed::Dropped };
     match placed {
         Placed::AsItIs => set(thread, affinity, previous),

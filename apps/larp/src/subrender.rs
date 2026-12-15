@@ -741,9 +741,14 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` asks for, else `most`; the build's own where `LARP_CORES=split`
+/// keeps its task workers apart at a 4K output.
 fn asked(most: usize) -> Option<usize> {
     let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
+        if larp_hle::modules::placement::workers_apart() && large_output(larp_hle::settings::requested_resolution()) {
+            tracing::info!("recording threads: the title's {BUILT}, with its asynchronous compute; LARP_SUBRENDER_WORKERS={most} adds to them and turns it off");
+            return None;
+        }
         return (most > BUILT).then_some(most);
     };
     match text.trim().parse::<usize>() {
@@ -763,6 +768,11 @@ fn asked(most: usize) -> Option<usize> {
             (most > BUILT).then_some(most)
         }
     }
+}
+
+/// Whether the output (`None`: the title's own 3840x2160) is nearer 4K than 3440x1440.
+fn large_output(size: Option<(u32, u32)>) -> bool {
+    size.is_none_or(|(w, h)| u64::from(w) * u64::from(h) >= 6_600_000)
 }
 
 /// Gives the title in the image at `base` the recording threads
