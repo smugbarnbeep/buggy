@@ -309,18 +309,6 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             InterlockedAdd(budget[5], changed_count, was);
         }
     }
-    GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && n > 0) {
-        uint was;
-        if (rkind > 2 && all_asked != 0) {
-            InterlockedMax(budget[1], largest_asked, was);
-            InterlockedAdd(budget[2], all_asked, was);
-        }
-        InterlockedAdd(budget[6], n, was);
-        if (changed_count != 0) {
-            InterlockedAdd(budget[5], changed_count, was);
-        }
-    }
     if (!active) {
         return;
     }
@@ -885,8 +873,16 @@ mod clamp_shader_tests {
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
-        assert!(SOURCE.contains("InterlockedAdd(budget[6], n, was)"));
-        assert!(SOURCE.contains("InterlockedAdd(budget[5], changed_count, was)"));
+        // Each group adds its counts once (a second copy of the block counted words 2, 5 and 6
+        // twice).
+        for once in [
+            "InterlockedMax(budget[1], largest_asked, was)",
+            "InterlockedAdd(budget[2], all_asked, was)",
+            "InterlockedAdd(budget[6], n, was)",
+            "InterlockedAdd(budget[5], changed_count, was)",
+        ] {
+            assert_eq!(SOURCE.matches(once).count(), 1, "{once}");
+        }
         assert!(!SOURCE.contains("InterlockedAdd(budget[6], 1u"));
         assert!(!SOURCE.contains("InterlockedAdd(budget[5], 1u"));
         assert!(SOURCE.contains("if (c > BUDGET - total_cost) {\n                total_cost = BUDGET + 1u;\n                break;\n            }"));
