@@ -207,15 +207,53 @@ struct Interface {
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     // The upstream facial replacement is validated on AMD and the portable
     // heap build names its null slot directly. Use the translator otherwise.
-    if hash == "0aa7934094794dbf"
-        && (larp_shader::emit::view_heap_limit() != crate::descriptor::host::portable_view_limits().0
-            || !crate::host::on_wine()
-            || !crate::host::host().is_some_and(|h| h.is_amd()))
-    {
-        return None;
+    if hash == FACE {
+        let portable = larp_shader::emit::view_heap_limit() == crate::descriptor::host::portable_view_limits().0;
+        let wine = crate::host::on_wine();
+        let amd = crate::host::host().is_some_and(|h| h.is_amd());
+        if !(portable && wine && amd) {
+            if wine {
+                face_skipped(stage, portable, amd);
+            }
+            return None;
+        }
     }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     files().get(&(ReplacementHash::parse(hash)?, stage))
+}
+
+/// The upstream facial replacement (see [`file`]).
+const FACE: &str = "0aa7934094794dbf";
+
+/// Says once, when the facial replacement is in the folder but not used, which
+/// condition kept it out: without the line a run that skips it (a card reported as
+/// another vendor, a view heap other than the portable one) looks the same in
+/// play.log as one that never had the file (#1324). Only on Wine/Proton: on
+/// Windows the file is never used, by design, so a line there would only alarm.
+fn face_skipped(stage: &str, portable: bool, amd: bool) {
+    static SAID: OnceLock<()> = OnceLock::new();
+    let in_folder = STAGES
+        .iter()
+        .find(|s| s.0 == stage)
+        .zip(ReplacementHash::parse(FACE))
+        .is_some_and(|(s, h)| files().contains_key(&(h, s.0)));
+    if !in_folder || SAID.set(()).is_err() {
+        return;
+    }
+    let why = face_skip_reason(portable, amd);
+    tracing::warn!(hash = FACE, stage, "shader replacement not used: {why}; the translation is used");
+}
+
+/// Which of the facial replacement's conditions failed, for [`face_skipped`].
+fn face_skip_reason(portable: bool, amd: bool) -> String {
+    let mut why = Vec::new();
+    if !amd {
+        why.push("the card is not reported as AMD (a DXGI wrapper such as OptiScaler can report another vendor)");
+    }
+    if !portable {
+        why.push("the view heap is not the portable one (LARP_VIEW_HEAP)");
+    }
+    why.join(", ")
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -988,5 +1026,19 @@ mod tests {
         for invalid in ["0000CAED66EEA3B1", "0000caed66eea3", "0000caed66eea3bZ"] {
             assert!(ReplacementHash::parse(invalid).is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod face_skip_tests {
+    use super::face_skip_reason;
+
+    #[test]
+    fn names_each_failed_condition() {
+        let r = face_skip_reason(true, false);
+        assert!(r.contains("not reported as AMD") && !r.contains("view heap"));
+        let r = face_skip_reason(false, true);
+        assert!(r.contains("view heap") && !r.contains("AMD"));
+        assert_eq!(face_skip_reason(false, false).matches(", ").count(), 1);
     }
 }
